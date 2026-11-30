@@ -706,7 +706,10 @@ async def portfolio_page(request: Request):
                                         fx_rates, _base_ccy) for h in holdings}
             # Unlocked crash-reserve FRACTION (the state key is a percent) — without it the
             # targets here allocate reserve the buyer keeps back. See build_signals_from_watchlist.
-            _unlocked = float(_get_state("compounder_reserve_unlocked_pct") or 0) / 100.0
+            # The SIZING fraction (released share counts only while the crash switch is on, 2026-11-30);
+            # falls back to the tranche release until the buyer has written the new key.
+            _unlocked = float(_get_state("compounder_sizing_unlocked_pct")
+                              or _get_state("compounder_reserve_unlocked_pct") or 0) / 100.0
             # Laggard re-fill gate inputs — mirror the buyer (avg cost in LOCAL ccy, same unit as
             # the row price; the buyer's own reached-target map; crash lifts the gate).
             _avg_cost = {h.symbol: float(h.avg_cost or 0) for h in holdings}

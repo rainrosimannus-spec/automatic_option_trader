@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from src.portfolio.venues import is_untradable_currency
 
+import math
 import bisect
 import re
 from dataclasses import dataclass
@@ -366,6 +367,38 @@ def park_hold_after_crash(tranches_fired: int, dd: float, first_tranche: float,
 def unreleased_reserve(investable: float, base_pct: float, released_frac: float) -> float:
     """The part of the reserve the current drawdown has NOT released — ring-fenced in the park."""
     return reserve_total(investable, base_pct) * max(0.0, 1.0 - max(0.0, min(1.0, released_frac)))
+
+
+def sizing_release(unlocked_dd: float, backstop: float, crash_active: bool) -> float:
+    """The reserve fraction the SIZING may count (targets, ring-fence, budget).
+
+    Rain, 2026-11-30: a crash release has a clear ending. The fired tranche's share counts only while
+    the drawdown is still at or over the first line (`crash_active`); back inside it, only the slow
+    backstop remains. The tranche stays fired, so the same share re-opens if the line is crossed again."""
+    bs = max(0.0, min(1.0, backstop))
+    return max(bs, max(0.0, min(1.0, unlocked_dd))) if crash_active else bs
+
+
+def member_invest(live_invest: float, frozen_capital: float) -> float:
+    """Capital the current members share: the live sleeve LESS what frozen drop-outs still hold.
+
+    Rain, 2026-11-30: frozen names are inside the budget — they stay invested until Rain sells, so
+    their capital cannot also be handed to the members on top. Without this the target total exceeded
+    the investable capital and the daily pace never stopped."""
+    return max(0.0, live_invest - max(0.0, frozen_capital))
+
+
+def park_sellable(parked: float, reserve_floor: float) -> float:
+    """Base-currency value of the park that may be sold without breaching the un-released reserve."""
+    return max(0.0, max(0.0, parked) - max(0.0, reserve_floor))
+
+
+def park_sellable_shares(held_shares: int, price: float, reserve_floor: float) -> int:
+    """Shares of the park ETF that may be sold while keeping >= reserve_floor of value parked."""
+    if held_shares <= 0 or not price or price <= 0:
+        return 0
+    keep = int(math.ceil(max(0.0, reserve_floor) / price))
+    return max(0, int(held_shares) - keep)
 
 
 def reserve_spend_today(deployed_today: float, base_pace: float) -> float:
@@ -715,7 +748,10 @@ def build_signals_from_watchlist(rows, held: dict, nlv: float, cc, tier_alloc: d
                 if is_untradable_currency(getattr(w, "currency", None))}
     alloc = [r for r in ranked if r.symbol not in frozen and r.symbol not in _blocked]
     leaders = leader_symbols(alloc, getattr(cc, "leader_top_frac", 0.0))
-    targets = target_weights(alloc, tier_alloc, live_invest, cc.per_name_cap_pct,
+    # Frozen drop-outs are INSIDE the budget (Rain, 2026-11-30): the members share the live sleeve
+    # less the frozen names' invested value — mirrors buyer.run_compounder's member_invest.
+    _member_invest = member_invest(live_invest, sum(held.get(_s, 0.0) for _s in frozen))
+    targets = target_weights(alloc, tier_alloc, _member_invest, cc.per_name_cap_pct,
                              leader_syms=leaders,
                              leader_cap_pct=getattr(cc, "leader_cap_pct", None),
                              conviction_power=getattr(cc, "conviction_power", 1.0),

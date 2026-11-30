@@ -160,7 +160,8 @@ async def watchlist_page(request: Request):
         # row price; the buyer's own reached-target map; a live crash tranche lifts the gate).
         signals = cmp.build_signals_from_watchlist(
             rows, held, nlv, cc, tier_alloc,
-            unlocked=_num("compounder_reserve_unlocked_pct") / 100.0,
+            unlocked=(_num("compounder_sizing_unlocked_pct") if _state("compounder_sizing_unlocked_pct")
+                      else _num("compounder_reserve_unlocked_pct")) / 100.0,
             avg_cost={h.symbol: float(h.avg_cost or 0) for h in holds},
             reached=cmp.parse_target_reached(_state("compounder_target_reached")),
             crash_active=(_state("market_status") == "crash"),

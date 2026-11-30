@@ -1266,6 +1266,13 @@ class PortfolioBuyer:
         self._store_state("compounder_backstop_last_date", _today.isoformat())
         backstop = cmp.backstop_accrued_fraction(eff_days, cc.backstop_bleed_days)
         unlocked = max(unlocked_dd, backstop)
+        # Rain, 2026-11-30: a fired tranche is spendable ONLY while the drawdown is still at or over the
+        # line. Once SPY is back inside -10% the released third drops out of the SIZING (targets, the
+        # park ring-fence, the budget) and only the slow backstop remains — a crash release has a clear
+        # ending. The tranche itself stays fired (one-way), so the same leg re-opens the moment the line
+        # is crossed again. Before this the released third stayed in live_invest for good, and the base
+        # pace spent it at -6% drawdown (2026-11-25..30, EUR 200k/day out of the park).
+        sizing_unlocked = cmp.sizing_release(unlocked_dd, backstop, crash_active)
 
         # ── Leverage gate (margin account) ───────────────────────────────────────────────
         # Cash-FIRST: the deployable base is genuine SETTLED cash (TotalCashValue), NOT the broker's
@@ -1411,7 +1418,7 @@ class PortfolioBuyer:
         # nlv is left untouched because it is the denominator of both safety gates (see config.py).
         _crash_lev = cmp.crash_leverage(dd, getattr(cc, "crash_leverage_ladder", None),
                                         getattr(cc, "crash_leverage_enabled", False))
-        live_invest = investable * (cc.base_pct + (1 - cc.base_pct) * unlocked) * (1.0 + _crash_lev)
+        live_invest = investable * (cc.base_pct + (1 - cc.base_pct) * sizing_unlocked) * (1.0 + _crash_lev)
         if _crash_lev > 0:
             log.warning("compounder_crash_leverage_armed", leverage_pct=round(_crash_lev * 100, 2),
                         drawdown_pct=round(dd * 100, 1), target_uplift=round(investable * _crash_lev),
@@ -1422,7 +1429,15 @@ class PortfolioBuyer:
             "dividend": cc.tier_dividend,
             "growth": cc.tier_growth,
         }
-        targets = cmp.target_weights(alloc_ranked, tier_budgets, live_invest, cc.per_name_cap_pct,
+        held = self._get_holdings_map()           # symbol -> FILLED market value (excludes the park ETF)
+        # Rain, 2026-11-30: frozen drop-outs are INSIDE the budget. Their capital stays invested until
+        # Rain sells (TENB: dropped by the screen, +50% and growing), so the members share what is left
+        # of live_invest AFTER it — not the whole sleeve on top of it. Before this the 36 frozen names
+        # (~EUR 1.9M) sat outside the tier budgets: the target total ran 11.65M on 10.41M investable,
+        # and that unfundable "gap" is what kept the daily pace alive with the base already full.
+        frozen_capital = sum(held.get(_s, 0.0) for _s in frozen_dropouts)
+        member_invest = cmp.member_invest(live_invest, frozen_capital)
+        targets = cmp.target_weights(alloc_ranked, tier_budgets, member_invest, cc.per_name_cap_pct,
                                      leader_syms=leaders, leader_cap_pct=cc.leader_cap_pct,
                                      conviction_power=cc.conviction_power,
                                      abs_ceiling=cc.per_name_abs_ceiling)
@@ -1436,7 +1451,6 @@ class PortfolioBuyer:
         # blocked deployment below ~$4M. See compounder.single_buy_bounds.
         min_buy, max_buy = cmp.single_buy_bounds(nlv, cc)
 
-        held = self._get_holdings_map()           # symbol -> FILLED market value (excludes the park ETF)
         # Pin each frozen drop-out's target to its currently-invested value: with target == current MV the
         # buy loop's `cur >= tgt*0.98` test always holds, so it's never bought up — and nothing here sells,
         # so the position is simply held flat until the screener re-admits it (which clears the freeze).
@@ -1519,7 +1533,9 @@ class PortfolioBuyer:
         # base pace nor the first leg can spend the deeper legs' powder.
         _base_ccy = (getattr(self.cfg, "base_currency", "EUR") or "EUR").upper()
         _park_open = _market_open(_base_ccy)
-        _unreleased = cmp.unreleased_reserve(investable, cc.base_pct, unlocked)
+        _unreleased = cmp.unreleased_reserve(investable, cc.base_pct, sizing_unlocked)
+        # The floor every park SALE honours (parker refill AND the just-in-time un-park before a buy).
+        self._store_state("compounder_reserve_floor", str(round(_unreleased)))
         free_cash = cmp.fundable_cash(deployable_cash, parked, _park_open, _unreleased,
                                       crash_margin, soft_scale)
         if parked > 0 and not _park_open:
@@ -1613,7 +1629,7 @@ class PortfolioBuyer:
                      room=round(reserve_room), base_pace=round(_base_pace_today),
                      unreleased=round(_unreleased), park_open=_park_open)
         budget = cmp.daily_deploy_budget(
-            investable, cc.base_pct, cc.dca_horizon_days, unlocked,
+            investable, cc.base_pct, cc.dca_horizon_days, sizing_unlocked,
             deployed_eff, target_total, crash_active, free_cash,
             deployed_today=deployed_today,
             lump_horizon_days=cc.lump_horizon_days, pace_throttle=pace_throttle,
@@ -1680,6 +1696,9 @@ class PortfolioBuyer:
         self._store_state("compounder_tranches_fired", str(rstate.tranches_fired))
         self._store_state("compounder_reserve_unlocked_pct", str(round(unlocked * 100, 1)))
         self._store_state("compounder_backstop_pct", str(round(backstop * 100, 1)))
+        self._store_state("compounder_sizing_unlocked_pct", str(round(sizing_unlocked * 100, 1)))
+        self._store_state("compounder_frozen_capital", str(round(frozen_capital)))
+        self._store_state("compounder_member_invest", str(round(member_invest)))
         self._store_state("compounder_investable", str(round(investable)))
         self._store_state("compounder_live_target", str(round(target_total)))
         self._store_state("compounder_deployed", str(round(deployed)))
@@ -1991,7 +2010,8 @@ class PortfolioBuyer:
                      hold_days=getattr(cc, "park_hold_days_after_crash", 10), drawdown_pct=round(dd * 100, 1))
         self._park_compounder_excess(nlv, spent, deposit_runway=self._deposit_runway(cc),
                                      day_budget=_day_budget, crash_active=crash_active,
-                                     reserve_room=reserve_room, park_hold=_park_hold)
+                                     reserve_room=reserve_room, park_hold=_park_hold,
+                                     parked=parked, reserve_floor=_unreleased)
 
         self._store_state("compounder_last_spent", str(round(spent)))
         # deployed_today is computed live from actual fills each scan (see above) — just persist the
@@ -2379,8 +2399,15 @@ class PortfolioBuyer:
                                 day_budget: float = 0.0,
                                 crash_active: bool = False,
                                 reserve_room: float = 0.0,
-                                park_hold: bool = False) -> None:
+                                park_hold: bool = False,
+                                parked: float | None = None,
+                                reserve_floor: float = 0.0) -> None:
         """Hold the base-currency cash line at the deploy runway, parking or un-parking the ETF to suit.
+
+        `parked` / `reserve_floor` (Rain, 2026-11-30: "it should not have touched the tier-2 reserve at
+        all"): the un-park leg never sells the park below `reserve_floor`, the UNRELEASED crash reserve.
+        The ring-fence used to hold only inside one scan's budget; this refill then sold the very same
+        shares the next morning to pre-fund the day (9,662 → 4,308 XEON in a week at -6% drawdown).
 
         `park_hold` (Rain, 2026-11-23) suspends the PARK leg only — after a crash tranche has fired, cash
         raised from the park stays cash until the drawdown has been under the line for
@@ -2492,12 +2519,26 @@ class PortfolioBuyer:
             # The `_park_min` deadband on both sides stops a park→un-park round-trip on small drifts.
             if excess > -_park_min or not _market_open(base_ccy):
                 return
+            short = -excess
+            from src.portfolio import compounder as cmp
+            _parked = parked if parked is not None else self._get_parked_value()
+            allow = cmp.park_sellable(_parked, reserve_floor)
+            restore = min(short, allow)
+            if restore < _park_min:
+                log.info("compounder_runway_restore_blocked_reserve", base_ccy=base_ccy,
+                         short=round(short), parked=round(_parked), reserve_floor=round(reserve_floor),
+                         sellable=round(allow),
+                         note="the un-released crash reserve is ring-fenced — cash stays at the buffer "
+                              "and the budget runs dry rather than spend the deeper legs' powder")
+                return
             log.info("compounder_runway_restore", base_ccy=base_ccy, target=round(target),
-                     cash=round(base_cash), short=round(-excess), spent=round(spent_this_scan),
-                     day_budget=round(day_budget), deposit_runway=round(deposit_runway),
-                     reserve_room=round(reserve_room),
+                     cash=round(base_cash), short=round(short), restore=round(restore),
+                     spent=round(spent_this_scan), day_budget=round(day_budget),
+                     deposit_runway=round(deposit_runway), reserve_room=round(reserve_room),
+                     reserve_floor=round(reserve_floor),
                      note="pre-funds the next Asian session — Xetra is shut when Tokyo opens")
-            _unpark_yield(self.ib, self.cfg, target, settle_ccy=base_ccy)
+            _unpark_yield(self.ib, self.cfg, base_cash + restore, settle_ccy=base_ccy,
+                          reserve_floor=reserve_floor)
         except Exception as e:
             log.warning("compounder_park_excess_error", error=str(e))
 
@@ -4779,7 +4820,19 @@ def _ccy_cash(ib, ccy: str) -> float | None:
         return None
 
 
-def _unpark_yield(ib, cfg, needed: float, settle_ccy: str | None = None) -> bool:
+def _reserve_floor_from_state() -> float:
+    """The un-released crash reserve the last scan ring-fenced (compounder_reserve_floor, base ccy).
+    0 when unknown — then nothing is protected, exactly the pre-2026-11-30 behaviour."""
+    try:
+        with get_db() as db:
+            row = db.query(PortfolioState).filter(PortfolioState.key == "compounder_reserve_floor").first()
+            return max(0.0, float(row.value)) if row and row.value else 0.0
+    except Exception:
+        return 0.0
+
+
+def _unpark_yield(ib, cfg, needed: float, settle_ccy: str | None = None,
+                  reserve_floor: float | None = None) -> bool:
     """Sell enough of the cash-yield ETF (XEON) to raise ~`needed` of cash BEFORE a stock buy, so the
     buy is funded from the parked reserve instead of opening a margin loan. XEON is a EUR overnight-rate
     (€STR) money-market ETF (tight spreads, ~flat accruing NAV) so a sell is effectively a cash withdrawal.
@@ -4860,7 +4913,20 @@ def _unpark_yield(ib, cfg, needed: float, settle_ccy: str | None = None) -> bool
         price = float(bars[-1].close) if bars else None
         if not price or price <= 0:
             return not fatal_on_fail       # can't price the ETF; only fatal if its proceeds were required
-        shares = min(held_shares, int(shortfall / price) + 1)
+        # Rain, 2026-11-30: never sell below the UNRELEASED crash reserve. Every un-park path goes
+        # through here, so the ring-fence holds at the one place the park is actually sold.
+        from src.portfolio import compounder as cmp
+        floor = _reserve_floor_from_state() if reserve_floor is None else max(0.0, reserve_floor)
+        sellable_shares = cmp.park_sellable_shares(held_shares, price, floor)
+        want = int(shortfall / price) + 1
+        if sellable_shares <= 0:
+            log.info("portfolio_unpark_blocked_reserve_floor", symbol=sym, held_shares=held_shares,
+                     reserve_floor=round(floor), shortfall=round(shortfall), settle_ccy=settle_ccy)
+            return not fatal_on_fail
+        if want > sellable_shares:
+            log.info("portfolio_unpark_capped_reserve_floor", symbol=sym, wanted=want,
+                     sellable=sellable_shares, reserve_floor=round(floor))
+        shares = min(sellable_shares, want)
         if shares <= 0:
             return True
         # A marketable DAY LIMIT a hair under the last close, NOT a market IOC. IOC was chosen on
