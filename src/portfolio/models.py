@@ -144,6 +144,9 @@ class PortfolioWatchlist(Base):
     # protected slots this month — the buyer lifts only THEIR rank score to the tier median.
     durability_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     durability_pick: Mapped[bool] = mapped_column(Boolean, default=False)
+    # When the name first entered the universe (yellow-patience clock, 2026-11-30). NULL on rows that
+    # predate the column → the clock start date in config (the day the big deposit completed).
+    first_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     # Pending removal flag — set when stock drops off screened universe but has open position
     # Cleared automatically when position is closed or stock re-qualifies

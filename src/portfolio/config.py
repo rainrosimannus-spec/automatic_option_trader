@@ -270,6 +270,25 @@ class CompounderConfig(BaseModel):
     # XEON at 08:10 and bought EUR 183k back at 10:10 when SPY pre-market crossed back over -10%.
     # Un-parking (runway top-ups) is never held. 0 = off.
     park_hold_days_after_crash: int = 10
+    # ── Yellow patience (Rain, 2026-11-30) ─────────────────────────────────────────────────────────
+    # Ten of the strongest names in the universe were never bought: the fair-price gate kept them
+    # "yellow" (above trend) for five months, and a crash does not make them cheap — six of eight ROSE
+    # through the -11.5% SPY drawdown. The gate was measured return-neutral, so all it decided was
+    # which 9% of the plan is never owned. Rule: a yellow name may be bought up to HALF its target
+    # from day 0 and the OTHER HALF once it has been yellow-and-in-the-universe for yellow_stage_days
+    # trading days. The clock starts at yellow_clock_start_date (the day the EUR 10.96M deposit was
+    # complete) for every name already in the universe then, and at first_seen_at for later entrants.
+    # Yellows are filled after greens, in rank order, but yellow_budget_share of the daily budget is
+    # RESERVED for them while any has a gap — without it the "after greens" rule never reached them.
+    # Pricing is unchanged (low-urgency bids). A crash lifts the gate as before.
+    yellow_patience_enabled: bool = True
+    yellow_clock_start_date: str = "2026-07-07"
+    yellow_stage_days: int = 60              # trading days; half the target before, the whole after
+    yellow_budget_share: float = 0.25        # of the day's budget, reserved for yellows with a gap
+    # Rain, 2026-11-30: "stop the after-90-days reserve spending". The calendar backstop below used to
+    # bleed the crash reserve into the base from day 90 after compounder_start_date (2026-06-20) whether
+    # or not a crash had come, and kept bleeding after one had. OFF: the reserve is spent by tranches only.
+    backstop_enabled: bool = False
     backstop_start_days: int = 90      # if no crash within ~3mo, start bleeding the reserve in
     backstop_bleed_days: int = 180     # ...fully deployed over the following ~6mo (never idle long)
     # Entry-mode intensity thresholds

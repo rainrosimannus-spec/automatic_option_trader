@@ -1273,7 +1273,8 @@ class PortfolioBuyer:
                                            market_extended=market_extended)
         self._store_state("compounder_backstop_eff_days", str(eff_days))
         self._store_state("compounder_backstop_last_date", _today.isoformat())
-        backstop = cmp.backstop_accrued_fraction(eff_days, cc.backstop_bleed_days)
+        backstop = (cmp.backstop_accrued_fraction(eff_days, cc.backstop_bleed_days)
+                    if getattr(cc, "backstop_enabled", True) else 0.0)   # Rain 2026-11-30: OFF
         unlocked = max(unlocked_dd, backstop)
         # Rain, 2026-11-30: a fired tranche is spendable ONLY while the drawdown is still at or over the
         # line. Once SPY is back inside -10% the released third drops out of the SIZING (targets, the
@@ -1468,6 +1469,28 @@ class PortfolioBuyer:
         if frozen_dropouts:
             log.info("compounder_froze_dropouts", count=len(frozen_dropouts),
                      symbols=sorted(frozen_dropouts)[:20])
+        # Yellow patience (Rain, 2026-11-30): a yellow name may be bought up to HALF its target from
+        # day 0 and the other half once it has been in the universe yellow_stage_days trading days
+        # (clock from the big-deposit date for names present then, else first_seen_at). The cap is
+        # applied to the TARGET so target_total, the gap and the queue all see the same number — and
+        # the dashboard twin (build_signals_from_watchlist) applies the identical cap.
+        _ypat = bool(getattr(cc, "yellow_patience_enabled", False))
+        _yellow_capped = 0
+        if _ypat:
+            import datetime as _dt
+            _fs = {s.symbol: getattr(s, "first_seen_at", None) for s in watch}
+            _ytoday = _dt.date.today()
+            for r in alloc_ranked:
+                _t = targets.get(r.symbol, 0.0)
+                if _t <= 0:
+                    continue
+                _att = cmp.fair_price_attractiveness(r.price, r.sma200, r.high_52w)
+                _age = cmp.yellow_age_days(_fs.get(r.symbol), getattr(cc, "yellow_clock_start_date", None), _ytoday)
+                _capped = cmp.yellow_target_cap(_t, _att, _age, getattr(cc, "yellow_stage_days", 60), True)
+                if _capped < _t:
+                    _yellow_capped += 1
+                targets[r.symbol] = _capped
+        self._store_state("compounder_yellow_half_capped", str(_yellow_capped))
         deployed = sum(held.values())
         parked = self._get_parked_value()         # cash reserve parked in the park ETF (XEON, sellable on demand)
         # Re-price every scan: cancel the prior scan's still-resting compounder BUY orders so each
@@ -1901,17 +1924,45 @@ class PortfolioBuyer:
         # (unless a crash tranche bypasses it, or the priority gate is off), so it is skipped here too.
         # A green merely waiting for its late-session window is NOT skipped: that's a defer inside the
         # same day, and it still holds the claim on today's budget. Empty when nothing can trade now.
-        _yellow_blocked = (not crash_active) and cc.late_session_only_green and greens_outstanding
+        # Yellow patience: reserve a share of today's budget for yellows with a gap, so the "after
+        # greens" rule actually reaches them (it never did — some green is always outstanding).
+        _ygap_total = sum(max(0.0, c[3] - c[4]) for c in queue if c[0] < 0)
+        yellow_reserved = cmp.yellow_reserved_budget(
+            budget, float(getattr(cc, "yellow_budget_share", 0.0) or 0.0), _ygap_total,
+            crash_active, greens_outstanding, enabled=_ypat,
+            hard_floor=float(getattr(cc, "min_single_buy_floor", 2000.0) or 0.0))
+        self._store_state("compounder_yellow_reserved", str(round(yellow_reserved)))
+        _yellow_blocked = ((not crash_active) and cc.late_session_only_green and greens_outstanding
+                           and yellow_reserved <= 0)
         self._store_state("compounder_next_buy_now",
                           next((c[2].symbol for c in queue if c[0] >= 0 or not _yellow_blocked), ""))
 
         spent = 0.0
+        spent_green = spent_yellow = 0.0
+        greens_exhausted = False       # the greens' share of today's budget is used up (yellow reserve on)
         cash_room = free_cash          # bounds total resting notional placed this scan
         for attractiveness, uw, r, tgt, cur in queue:
             if spent >= budget:
                 break
             stock, a = analyses[r.symbol]
-            brick = min(max_buy, tgt - cur, budget - spent)
+            green = attractiveness >= 0
+            # Yellow patience gate: a yellow behind outstanding greens may use only the reserved share;
+            # a green may not eat into it. A crash lifts both, as it lifts every gate.
+            _ygated = (not crash_active) and cc.late_session_only_green and greens_outstanding and not green
+            if green and greens_exhausted:
+                continue
+            budget_left = budget - spent
+            if _ygated:
+                budget_left = min(budget_left, yellow_reserved - spent_yellow)
+                if budget_left <= 0:
+                    log.info("compounder_hold_yellow_greens_underweight", symbol=stock.symbol)
+                    continue
+            elif green and yellow_reserved > 0:
+                budget_left = min(budget_left, (budget - yellow_reserved) - spent_green)
+                if budget_left <= 0:
+                    greens_exhausted = True
+                    continue
+            brick = min(max_buy, tgt - cur, budget_left)
             # The min-order floor must never make a name PERMANENTLY unbuyable. min_buy is 0.4% of
             # NLV and SCALES WITH IT, while a per-name target is a slice of the tier budget — so on a
             # large book the floor overtakes the smallest targets and those names are skipped every
@@ -1932,13 +1983,16 @@ class PortfolioBuyer:
             # smaller, lower-ranked name, which is the one thing the queue order exists to
             # prevent. Foreign names keep their session-window advantage: the budget is ample on
             # those scans, so their US-deferred seniors return "skip", not "stop".
-            _verdict = cmp.floor_verdict(brick, _eff_floor, budget - spent)
+            _verdict = cmp.floor_verdict(brick, _eff_floor, budget_left)
             if _verdict == "stop":
                 log.info("compounder_budget_held_for_leader", symbol=r.symbol,
                          rank=rank_idx.get(r.symbol, 0), gap=round(_gap),
-                         eff_floor=round(_eff_floor), budget_left=round(budget - spent),
+                         eff_floor=round(_eff_floor), budget_left=round(budget_left),
                          note="today's allowance cannot fund the leader — banking it rather "
                               "than spending it further down the queue")
+                if green and yellow_reserved > 0:
+                    greens_exhausted = True     # bank the greens' share, still serve the yellow reserve
+                    continue
                 break
             if _verdict == "skip":
                 continue
@@ -1976,9 +2030,6 @@ class PortfolioBuyer:
                                  symbol=stock.symbol, currency=stock.currency,
                                  runway_floor_min=_runway if _too_late else None)
                         continue
-                elif greens_outstanding:
-                    log.info("compounder_hold_yellow_greens_underweight", symbol=stock.symbol)
-                    continue
             a.signal_type = "compounder_direct"
             # Conviction: green-underweight names, leaders, and crash tranches bid near market so the
             # position actually fills (Rain is stagnation-averse); extended (yellow) names that aren't
@@ -2003,6 +2054,10 @@ class PortfolioBuyer:
             if total_placed > 0:
                 bought.append(stock.symbol)
                 spent += core_placed        # throttle base pace by the core rung only
+                if green:
+                    spent_green += core_placed
+                else:
+                    spent_yellow += core_placed
                 cash_room -= total_placed    # dips draw extra cash/reserve, not the base budget
 
         # Park any standing idle cash (the crash reserve + undeployed slack) into the park ETF (XEON) for yield;
@@ -4130,7 +4185,7 @@ class PortfolioBuyer:
                             rationale=permanent_rationale(m), durability_pick=True,
                             growth_score=0.0, valuation_score=0.0, quality_score=0.0,
                             forward_growth_score=0.0, fundamentals_complete=False,
-                            screened_at=datetime.utcnow()))
+                            screened_at=datetime.utcnow(), first_seen_at=datetime.utcnow()))
                         inserted.append(sym)
                         unpriced.append((sym, exch, ccy))
                         log.info("compounder_permanent_member_added", symbol=sym,

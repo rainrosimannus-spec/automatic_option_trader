@@ -813,6 +813,7 @@ def _job_portfolio_monthly_screen(cfg: PortfolioConfig, attempt: int = 1):
                             dividend_total_return_score=score.dividend_total_return_score if score.tier == "dividend" else None,
                             category=new_category,
                             screened_at=datetime.utcnow(),
+                            first_seen_at=datetime.utcnow(),
                         ))
                         added.append(sym)
                     else:

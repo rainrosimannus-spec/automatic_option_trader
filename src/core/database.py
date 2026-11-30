@@ -143,6 +143,8 @@ def _migrate_columns(engine):
         # Durability picks — scarce-human-labour index + the five protected growth slots (Oct 2026)
         ("portfolio_watchlist", "durability_score", "REAL"),
         ("portfolio_watchlist", "durability_pick", "BOOLEAN DEFAULT 0"),
+        # Yellow-patience clock (Nov 2026): NULL = in the universe since the big deposit
+        ("portfolio_watchlist", "first_seen_at", "DATETIME"),
     ]
     from sqlalchemy import text
     with engine.connect() as conn:

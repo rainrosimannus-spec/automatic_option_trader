@@ -670,6 +670,73 @@ def queue_band(attractiveness: float, once_full: bool, prefer_yellow_over_refill
     return 2 if (prefer_yellow_over_refill and once_full) else 0
 
 
+def weekdays_between(d0, d1) -> int:
+    """Mon-Fri days from d0 (exclusive) to d1 (inclusive); 0 when d1 <= d0. Holidays ignored."""
+    import datetime as _dt
+    if isinstance(d0, _dt.datetime): d0 = d0.date()
+    if isinstance(d1, _dt.datetime): d1 = d1.date()
+    if d1 <= d0:
+        return 0
+    days = (d1 - d0).days
+    full_weeks, rem = divmod(days, 7)
+    n = full_weeks * 5
+    wd = d0.weekday()
+    for i in range(1, rem + 1):
+        if (wd + i) % 7 < 5:
+            n += 1
+    return n
+
+
+def yellow_age_days(first_seen, clock_start: str | None, today) -> int:
+    """Trading days a name has been in the universe for the yellow-patience rule.
+
+    Rain, 2026-11-30: the clock counts from the day the EUR 10.96M deposit was complete
+    (`clock_start`) for every name already in the universe then; a later entrant counts from its own
+    first_seen_at. So: start = max(first_seen, clock_start); first_seen None → clock_start."""
+    import datetime as _dt
+    start = None
+    if clock_start:
+        try:
+            start = _dt.date.fromisoformat(str(clock_start)[:10])
+        except Exception:
+            start = None
+    fs = first_seen.date() if isinstance(first_seen, _dt.datetime) else first_seen
+    if fs is not None and (start is None or fs > start):
+        start = fs
+    if start is None:
+        return 0
+    return weekdays_between(start, today)
+
+
+def yellow_target_frac(age_days: int, stage_days: int, enabled: bool = True) -> float:
+    """Share of a YELLOW name's target that may be bought: half until `stage_days` trading days have
+    passed, all of it after. Disabled → 0.0 (the pre-2026-11-30 rule: yellows only after every green)."""
+    if not enabled:
+        return 0.0
+    return 1.0 if int(age_days) >= int(stage_days) else 0.5
+
+
+def yellow_target_cap(target: float, attractiveness: float, age_days: int, stage_days: int,
+                      enabled: bool = True) -> float:
+    """A green name keeps its target; a yellow one is capped at yellow_target_frac × target. With the
+    rule disabled the target is returned unchanged (the old gate decides who is buyable)."""
+    if not enabled or attractiveness >= 0:
+        return max(0.0, target)
+    return max(0.0, target) * yellow_target_frac(age_days, stage_days, True)
+
+
+def yellow_reserved_budget(budget: float, share: float, yellow_gap_total: float,
+                           crash_active: bool, greens_outstanding: bool, enabled: bool = True,
+                           hard_floor: float = 0.0) -> float:
+    """Part of today's budget held back from the greens for yellows with a gap. 0 when the rule is
+    off, in a crash (every gate is lifted), when no green is outstanding (yellows get the rest
+    anyway), when no yellow has a gap, or when the share would be under the absolute order floor."""
+    if not enabled or crash_active or not greens_outstanding:
+        return 0.0
+    r = min(max(0.0, budget) * max(0.0, min(1.0, share)), max(0.0, yellow_gap_total))
+    return r if r >= max(0.0, hard_floor) else 0.0
+
+
 def green_blocks_yellow(attractiveness: float, cur: float, tgt: float, once_full: bool,
                         prefer_yellow_over_refill: bool, full_frac: float = TARGET_FULL_FRAC) -> bool:
     """Does this name, as an outstanding green, block every yellow buy? True only for an underweight
@@ -824,6 +891,19 @@ def build_signals_from_watchlist(rows, held: dict, nlv: float, cc, tier_alloc: d
                                 getattr(cc, "sector_cap_pct", 0.0) * max(0.0, nlv))
     for _s in frozen:
         targets[_s] = held.get(_s, 0.0)   # pin to invested MV → target==current, "hold"
+    # Yellow patience (2026-11-30) — mirror the buy path: a yellow name's target is capped at half
+    # until it has been in the universe yellow_stage_days trading days, then whole.
+    if getattr(cc, "yellow_patience_enabled", False):
+        import datetime as _dt
+        _today = _dt.date.today()
+        _fs = {getattr(w, "symbol", ""): getattr(w, "first_seen_at", None) for w in rows}
+        for r in ranked:
+            if r.symbol in frozen or targets.get(r.symbol, 0.0) <= 0:
+                continue
+            _age = yellow_age_days(_fs.get(r.symbol), getattr(cc, "yellow_clock_start_date", None), _today)
+            targets[r.symbol] = yellow_target_cap(
+                targets[r.symbol], fair_price_attractiveness(r.price, r.sma200, r.high_52w),
+                _age, getattr(cc, "yellow_stage_days", 60), True)
     avg_cost = avg_cost or {}
     reached = reached or {}
     review_sold = review_sold or {}
