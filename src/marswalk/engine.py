@@ -359,6 +359,10 @@ class Params:
     # an early-close A/B isn't rigged against the thing it fixes. Fidelity fix, not a
     # strategy knob (parity-exempt).
     margin_interest_annual: float = 0.0
+    # 2026-11-30 (Rain's question): carry the margin interest a lot has accrued INTO its net basis.
+    # "off" = byte-identical; "unwind" = the package-unwind rule only; "all" = unwind + the CC strike
+    # floor. Each day's charge is split over the held lots pro rata to their cost (carry_ps $/share).
+    carry_in_basis: str = "off"
     # ── Portfolio ──
     start_capital: float = 220_000.0     # 2026-11-24: the live account's scale (was 4M: flat 2-lot sizing there, regimes barely reacted to pricing)
     max_positions: int = 50           # live risk.max_portfolio_positions
@@ -1221,6 +1225,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     # _assignment_strike); inert for every rule that does not read it
                     prev_k = st.get("assign_strike") or p["strike"]
                     st["assign_strike"] = (prev_k * st["shares"] + p["strike"] * add) / tot if tot else p["strike"]
+                    st["carry_ps"] = (st.get("carry_ps", 0.0) * st["shares"]) / tot if tot else 0.0
                     st["shares"] = tot
                     st["assigned_idx"] = day_idx     # for coverage-lag gating
                     n_assign += 1
@@ -1411,8 +1416,9 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                 spot, iv = q
                 ask = pricing.value_call_ask(spot, c["strike"], c["expiry"].strftime("%Y%m%d"),
                                              d, iv, params.short_dte_uplift_k)
+                carry = st.get("carry_ps", 0.0) if params.carry_in_basis in ("unwind", "all") else 0.0
                 if not wheel_rules.package_unwind_triggered(
-                        spot, ask, st["cost_basis"], st.get("realized_cc", 0.0), c["premium"],
+                        spot, ask, st["cost_basis"], st.get("realized_cc", 0.0) - carry, c["premium"],
                         min_profit_pct=params.cc_package_unwind_min_profit_pct,
                         fees_per_share=params.cc_early_close_fees_per_share, pad=0.05):
                     keep.append(c)
@@ -1564,6 +1570,8 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     continue
             cb = st["cost_basis"]
             net_cb = cb - st.get("realized_cc", 0.0)
+            if params.carry_in_basis == "all":
+                net_cb += st.get("carry_ps", 0.0)
             # Regime-specific CC selection — mirrors live src/strategy/wheel.py
             # (2026-06-23). crash_active is the running detector state (prior-day,
             # no lookahead). DEFAULT = VELOCITY-ALWAYS in every regime: deep-ITM
@@ -2512,6 +2520,12 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
             charge = -cash * (params.margin_interest_annual / 365.0)
             cash -= charge
             margin_interest_total += charge
+            if params.carry_in_basis != "off" and stocks:
+                tot_cost = sum(v["shares"] * v["cost_basis"] for v in stocks.values() if v["shares"] > 0)
+                if tot_cost > 0:
+                    for v in stocks.values():
+                        if v["shares"] > 0:
+                            v["carry_ps"] = v.get("carry_ps", 0.0) + charge * (v["cost_basis"] / tot_cost)
 
     final = points[-1]
     return {
