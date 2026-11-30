@@ -265,12 +265,22 @@ def crash_leverage(dd: float, ladder, enabled: bool = False) -> float:
 
 
 def reserve_update(state: ReserveState, market_price: float,
-                   thresholds: tuple[float, ...] = (0.10, 0.20, 0.30)) -> tuple[ReserveState, float]:
-    """Update trailing peak and fire tranches as drawdown crosses thresholds. Monotonic:
-    tranches never un-fire (we don't re-lock dry powder once committed)."""
-    peak = max(state.peak, market_price) if state.peak else market_price
+                   thresholds: tuple[float, ...] = (0.10, 0.20, 0.30),
+                   rearm_on_new_high: bool = True) -> tuple[ReserveState, float]:
+    """Update trailing peak and fire tranches as drawdown crosses thresholds. Monotonic inside a
+    cycle: tranches never un-fire while the drawdown lasts (we don't re-lock dry powder mid-crash).
+
+    Rain, 2026-11-30 ("make it work in each case"): a cycle ENDS when the market makes a new high —
+    the tranches re-arm at 0 so the next -10% fires a fresh first leg of whatever reserve is left.
+    Without this the first -10% after a full recovery would find tranche 1 already "fired", its
+    spent counter still charged, and release nothing. `rearm_on_new_high=False` keeps the old
+    once-only behaviour."""
+    prev_peak = state.peak or 0.0
+    peak = max(prev_peak, market_price) if prev_peak else market_price
     dd = (peak - market_price) / peak if peak > 0 else 0.0
     should_fire = sum(1 for t in thresholds if dd >= t)
+    if rearm_on_new_high and prev_peak and market_price >= prev_peak and state.tranches_fired > 0:
+        return ReserveState(peak, should_fire), dd          # new high → new cycle (should_fire is 0)
     fired = max(state.tranches_fired, should_fire)
     return ReserveState(peak, fired), dd
 
@@ -388,6 +398,53 @@ def member_invest(live_invest: float, frozen_capital: float) -> float:
     return max(0.0, live_invest - max(0.0, frozen_capital))
 
 
+def next_leg_fraction(fired: int, schedule=None, n_tranches: int = 3) -> float:
+    """Share of the reserve the NEXT tranche would release on top of what is released now.
+    0 once every tranche has fired (nothing left to stage)."""
+    n = len(schedule) if schedule else int(n_tranches)
+    f = max(0, int(fired or 0))
+    if f >= n:
+        return 0.0
+    now = reserve_released_fraction(f, schedule, n_tranches)
+    nxt = reserve_released_fraction(f + 1, schedule, n_tranches)
+    return max(0.0, nxt - now)
+
+
+def reserve_staging(reserve_total_amt: float, fired: int, schedule=None, n_tranches: int = 3,
+                    enabled: bool = True) -> float:
+    """Base-currency reserve kept LIQUID (not in the park ETF) so the next tranche can be spent the
+    moment it fires, whatever the hour.
+
+    Rain, 2026-11-30: XEON trades on Xetra only (08:00-16:30 UTC). A tranche that fires in the US
+    afternoon or in Asia found the whole reserve parked and unsellable — 2026-11-20: 53 US cards,
+    nothing bought. So the NEXT leg's money sits in cash at all times: before any tranche the first
+    third; after the first tranche the rest (the -20% leg releases everything that remains). The cost
+    is the yield gap between the park ETF and the broker's interest on idle base-currency cash — a
+    fraction of a percent a year on the staged amount. It is NOT spendable outside its tranche: the
+    budget gate protects it as `protected_liquid`. `enabled=False` → nothing staged (pre-11-30)."""
+    if not enabled:
+        return 0.0
+    return max(0.0, reserve_total_amt) * next_leg_fraction(fired, schedule, n_tranches)
+
+
+def park_floor(reserve_total_amt: float, fired: int, schedule=None, n_tranches: int = 3,
+               unreleased: float = 0.0, staging_enabled: bool = True) -> float:
+    """Base-currency value the park ETF must never be sold below: the legs BEYOND the next one
+    (those may stay parked and earn yield). With staging off this is the whole un-released reserve."""
+    if not staging_enabled:
+        return max(0.0, unreleased)
+    n = len(schedule) if schedule else int(n_tranches)
+    f = max(0, int(fired or 0))
+    nxt_released = reserve_released_fraction(min(f + 1, n), schedule, n_tranches) if f < n else 1.0
+    return max(0.0, reserve_total_amt) * max(0.0, 1.0 - nxt_released)
+
+
+def protected_liquid(unreleased: float, parked: float) -> float:
+    """The un-released reserve that is NOT in the park ETF and therefore sits in liquid cash — the
+    budget gate must treat it as spoken for, or the base pace would quietly spend the staged leg."""
+    return max(0.0, max(0.0, unreleased) - max(0.0, parked))
+
+
 def park_sellable(parked: float, reserve_floor: float) -> float:
     """Base-currency value of the park that may be sold without breaching the un-released reserve."""
     return max(0.0, max(0.0, parked) - max(0.0, reserve_floor))
@@ -407,7 +464,8 @@ def reserve_spend_today(deployed_today: float, base_pace: float) -> float:
 
 
 def fundable_cash(deployable_cash: float, parked: float, park_open: bool,
-                  unreleased: float, crash_margin: float = 0.0, soft_scale: float = 1.0) -> float:
+                  unreleased: float, crash_margin: float = 0.0, soft_scale: float = 1.0,
+                  protected_liquid: float = 0.0) -> float:
     """Cash a scan may commit THIS session.
 
     Liquid cash above the operational buffer always counts. The park ETF counts ONLY while its venue
@@ -418,7 +476,10 @@ def fundable_cash(deployable_cash: float, parked: float, park_open: bool,
     legs' powder. Crash margin (capitulation-gated by the caller) is added last; soft_scale is the
     leverage de-rate."""
     park_avail = max(0.0, max(0.0, parked) - max(0.0, unreleased)) if park_open else 0.0
-    return (max(0.0, deployable_cash) + park_avail + max(0.0, crash_margin)) * max(0.0, soft_scale)
+    # `protected_liquid` (2026-11-30): un-released reserve held in CASH (the staged next leg) is not
+    # the scan's to spend — it is subtracted from the liquid line exactly as the park's share is.
+    liquid = max(0.0, max(0.0, deployable_cash) - max(0.0, protected_liquid))
+    return (liquid + park_avail + max(0.0, crash_margin)) * max(0.0, soft_scale)
 
 
 def burn_in_ceiling(armed_days: int, ramp_days: int, floor: float, investable: float) -> float:

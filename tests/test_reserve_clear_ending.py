@@ -193,3 +193,75 @@ def test_just_in_time_unpark_reads_the_floor_from_state_when_not_given(monkeypat
     assert B._unpark_yield(ib, cfg, 100_000.0, settle_ccy="EUR") is False and ib.orders == []
     monkeypatch.setattr(B, "_reserve_floor_from_state", lambda: 0.0)
     assert B._unpark_yield(ib, cfg, 100_000.0, settle_ccy="EUR") is True and len(ib.orders) == 1
+
+
+# ── 4. staging: the next leg is liquid, whatever the hour ────────────────────────────────────────
+SCHED = [1 / 3, 1.0, 1.0]
+R = 1_041_000.0
+
+
+def test_next_leg_fraction_walks_the_schedule():
+    assert cmp.next_leg_fraction(0, SCHED) == pytest.approx(1 / 3)
+    assert cmp.next_leg_fraction(1, SCHED) == pytest.approx(2 / 3)
+    assert cmp.next_leg_fraction(2, SCHED) == 0.0
+    assert cmp.next_leg_fraction(3, SCHED) == 0.0
+
+
+def test_staging_and_park_floor_before_and_after_the_first_tranche():
+    assert cmp.reserve_staging(R, 0, SCHED) == pytest.approx(R / 3)          # first third liquid
+    assert cmp.park_floor(R, 0, SCHED) == pytest.approx(2 * R / 3)           # the rest may stay in XEON
+    assert cmp.reserve_staging(R, 1, SCHED) == pytest.approx(2 * R / 3)      # the rest is the next leg
+    assert cmp.park_floor(R, 1, SCHED) == 0.0                                 # nothing beyond it
+    assert cmp.reserve_staging(R, 2, SCHED) == 0.0 and cmp.park_floor(R, 2, SCHED) == 0.0
+    assert cmp.reserve_staging(R, 0, SCHED, enabled=False) == 0.0
+    assert cmp.park_floor(R, 0, SCHED, unreleased=R * 0.8, staging_enabled=False) == pytest.approx(R * 0.8)
+
+
+def test_protected_liquid_is_the_unparked_part_of_the_ring_fence():
+    assert cmp.protected_liquid(827_000.0, 650_000.0) == pytest.approx(177_000.0)
+    assert cmp.protected_liquid(827_000.0, 900_000.0) == 0.0
+    assert cmp.protected_liquid(0.0, 650_000.0) == 0.0
+
+
+def test_us_hours_crash_can_spend_the_staged_leg_but_never_the_protected_cash():
+    # Xetra shut: the park counts for nothing. Liquid above the buffer is 400k, of which 300k is the
+    # un-released reserve sitting in cash → only 100k is the scan's to spend.
+    assert cmp.fundable_cash(400_000.0, 650_000.0, park_open=False, unreleased=950_000.0,
+                             protected_liquid=300_000.0) == pytest.approx(100_000.0)
+    # Tranche fired, the staged third is released (protected 0): the whole 400k is spendable at once.
+    assert cmp.fundable_cash(400_000.0, 650_000.0, park_open=False, unreleased=650_000.0,
+                             protected_liquid=0.0) == pytest.approx(400_000.0)
+    # Old call shape still works (protected defaults to 0).
+    assert cmp.fundable_cash(100_000.0, 0.0, False, 0.0) == 100_000.0
+
+
+def test_tranches_rearm_on_a_new_high_and_not_before():
+    st = cmp.ReserveState(781.28, 1)
+    still, dd = cmp.reserve_update(st, 740.0, (0.10, 0.20, 0.30))
+    assert still.tranches_fired == 1 and dd == pytest.approx((781.28 - 740) / 781.28)
+    fresh, dd = cmp.reserve_update(st, 790.0, (0.10, 0.20, 0.30))
+    assert fresh.tranches_fired == 0 and fresh.peak == 790.0 and dd == 0.0
+    kept, _ = cmp.reserve_update(st, 790.0, (0.10, 0.20, 0.30), rearm_on_new_high=False)
+    assert kept.tranches_fired == 1 and kept.peak == 790.0
+    deeper, _ = cmp.reserve_update(cmp.ReserveState(781.28, 1), 600.0, (0.10, 0.20, 0.30))
+    assert deeper.tranches_fired == 2                     # -23%: second leg fires inside the cycle
+
+
+def test_parker_keeps_the_staged_leg_liquid(monkeypatch):
+    # No tranche fired: runway = buffer 322k + budget 100k + staged third 347k = 769k. Cash 500k is
+    # short by 269k; the park (900k) may be sold down to the 694k floor → 206k restored, not 269k.
+    b, sells, events = _parker(monkeypatch, cash=500_000.0)
+    b._park_compounder_excess(NLV, 0.0, day_budget=100_000.0, crash_active=False,
+                              parked=900_000.0, reserve_floor=694_000.0, staging=347_000.0)
+    assert len(sells) == 1 and sells[0][0] == pytest.approx(500_000.0 + 206_000.0)
+
+
+def test_parker_does_not_park_the_staged_leg(monkeypatch):
+    import src.portfolio.buyer as B
+    b, sells, events = _parker(monkeypatch, cash=760_000.0)
+    parked = []
+    b._park_cash = lambda amount: parked.append(amount)
+    # runway 322k + 100k + 347k = 769k > cash → nothing to park, and the 9k gap is under park_min.
+    b._park_compounder_excess(NLV, 0.0, day_budget=100_000.0, crash_active=False,
+                              parked=694_000.0, reserve_floor=694_000.0, staging=347_000.0)
+    assert parked == [] and sells == []

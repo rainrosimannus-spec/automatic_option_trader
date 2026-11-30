@@ -1204,8 +1204,17 @@ class PortfolioBuyer:
         spy = self._get_market_price("SPY")
         rstate = self._load_reserve_state()
         if spy and spy > 0:
-            rstate, dd = cmp.reserve_update(rstate, spy, tuple(cc.drawdown_tranches))
+            _fired_before = rstate.tranches_fired
+            rstate, dd = cmp.reserve_update(rstate, spy, tuple(cc.drawdown_tranches),
+                                            rearm_on_new_high=getattr(cc, "reserve_rearm_on_new_high", True))
             self._save_reserve_state(rstate)
+            if rstate.tranches_fired < _fired_before:
+                # New SPY high → new cycle: the spent counter belongs to the old one.
+                log.info("compounder_reserve_rearmed", peak=round(rstate.peak, 2),
+                         tranches_before=_fired_before,
+                         spent_before=self._get_state_value("compounder_reserve_spent"))
+                self._store_state("compounder_reserve_spent", "0")
+                self._store_state("compounder_reserve_spend_today", "0")
             self._store_state("compounder_gauge_at", datetime.utcnow().isoformat(timespec="seconds"))
         else:
             # Gauge unavailable (2026-10-08: SPY history timed out on every scan for 16h while the
@@ -1534,10 +1543,25 @@ class PortfolioBuyer:
         _base_ccy = (getattr(self.cfg, "base_currency", "EUR") or "EUR").upper()
         _park_open = _market_open(_base_ccy)
         _unreleased = cmp.unreleased_reserve(investable, cc.base_pct, sizing_unlocked)
+        # Rain, 2026-11-30: the NEXT leg is staged in liquid cash (XEON sells on Xetra only, a US- or
+        # Asia-hours tranche found nothing to spend). Three figures follow from it:
+        #   _staging   — cash the parker keeps un-parked for that leg (joins the runway);
+        #   _park_floor— park value no sale may go below (the legs BEYOND the next one);
+        #   _protected — un-released reserve that is in cash rather than XEON: spoken for, not budget.
+        _sched = getattr(cc, "reserve_release_schedule", None)
+        _stage_on = bool(getattr(cc, "reserve_stage_next_leg_liquid", True))
+        _rtotal = cmp.reserve_total(investable, cc.base_pct)
+        _staging = cmp.reserve_staging(_rtotal, rstate.tranches_fired, _sched,
+                                       len(cc.drawdown_tranches), enabled=_stage_on)
+        _park_floor = cmp.park_floor(_rtotal, rstate.tranches_fired, _sched, len(cc.drawdown_tranches),
+                                     unreleased=_unreleased, staging_enabled=_stage_on)
+        _protected = cmp.protected_liquid(_unreleased, parked)
         # The floor every park SALE honours (parker refill AND the just-in-time un-park before a buy).
-        self._store_state("compounder_reserve_floor", str(round(_unreleased)))
+        self._store_state("compounder_reserve_floor", str(round(_park_floor)))
+        self._store_state("compounder_reserve_staging", str(round(_staging)))
+        self._store_state("compounder_reserve_protected_liquid", str(round(_protected)))
         free_cash = cmp.fundable_cash(deployable_cash, parked, _park_open, _unreleased,
-                                      crash_margin, soft_scale)
+                                      crash_margin, soft_scale, protected_liquid=_protected)
         if parked > 0 and not _park_open:
             log.info("compounder_park_not_fundable_now", parked=round(parked),
                      liquid_deployable=round(deployable_cash), free_cash=round(free_cash),
@@ -2011,7 +2035,7 @@ class PortfolioBuyer:
         self._park_compounder_excess(nlv, spent, deposit_runway=self._deposit_runway(cc),
                                      day_budget=_day_budget, crash_active=crash_active,
                                      reserve_room=reserve_room, park_hold=_park_hold,
-                                     parked=parked, reserve_floor=_unreleased)
+                                     parked=parked, reserve_floor=_park_floor, staging=_staging)
 
         self._store_state("compounder_last_spent", str(round(spent)))
         # deployed_today is computed live from actual fills each scan (see above) — just persist the
@@ -2401,7 +2425,8 @@ class PortfolioBuyer:
                                 reserve_room: float = 0.0,
                                 park_hold: bool = False,
                                 parked: float | None = None,
-                                reserve_floor: float = 0.0) -> None:
+                                reserve_floor: float = 0.0,
+                                staging: float = 0.0) -> None:
         """Hold the base-currency cash line at the deploy runway, parking or un-parking the ETF to suit.
 
         `parked` / `reserve_floor` (Rain, 2026-11-30: "it should not have touched the tier-2 reserve at
@@ -2467,9 +2492,12 @@ class PortfolioBuyer:
             # (deployable_cash = cash - buffer), so a runway equal to the buffer leaves deployable_cash at
             # zero exactly when the park is shut and cannot be sold. One day's pace (or the deposit
             # remainder, whichever is larger) sits ON TOP of it, plus any released crash reserve.
+            # `staging` (2026-11-30): the next tranche's money, kept liquid for a US- or Asia-hours
+            # crash. Additive like the buffer — the budget gate never counts it (protected_liquid).
             _reserve = (nlv * cc.cash_buffer_pct
                         + max(0.0, deposit_runway, day_budget)
-                        + max(0.0, reserve_room))
+                        + max(0.0, reserve_room)
+                        + max(0.0, staging))
             _park_min = getattr(cc, "cash_park_min", 5000.0)
 
             # Both legs key off the BASE-CURRENCY CASH LINE, never TotalCashValue. The park ETF is

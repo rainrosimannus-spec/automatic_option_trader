@@ -253,6 +253,17 @@ class CompounderConfig(BaseModel):
     # the full remaining gap capped only by cash on hand. The base keeps its normal DCA pace in a crash;
     # only the released reserve goes in fast.
     reserve_release_schedule: list[float] = [1.0 / 3.0, 1.0, 1.0]
+    # Rain, 2026-11-30 ("xeon can be sold only in European hours; when there is a crash in the US
+    # after this, there is nothing unparked to use"): the NEXT tranche's money is kept in liquid
+    # base-currency cash, never in the park ETF — the first third before any tranche, the rest after
+    # the first has fired — so a leg that fires in the US afternoon or in Asia can be spent at once.
+    # Ring-fenced from the budget (cmp.protected_liquid) until its tranche fires; the parker tops it
+    # up at every Xetra session. Cost: the park ETF's yield minus the broker's interest on idle cash,
+    # a fraction of a percent a year on the staged amount. False = everything parked (pre-11-30).
+    reserve_stage_next_leg_liquid: bool = True
+    # A new SPY high ends the cycle: tranches re-arm at 0 and the spent counter resets, so the next
+    # -10% fires a fresh first leg of whatever reserve is left (cmp.reserve_update).
+    reserve_rearm_on_new_high: bool = True
     # Rain, 2026-11-23: after a tranche has fired, cash raised from the park is not re-parked until the
     # drawdown has stayed under the first tranche line for this many consecutive calendar days. The
     # crash switch has no hysteresis (live gauge, per scan); without this the parker sold EUR 690k of
