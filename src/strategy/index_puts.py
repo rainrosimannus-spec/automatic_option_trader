@@ -384,6 +384,18 @@ class IndexPutSeller:
         self._spy_5d_cache = (today, chg)
         return chg
 
+    def dte_for(self, now_et: Optional[datetime] = None) -> int:
+        """Trading days to expiry for THIS scan: `afternoon_dte` at/after `afternoon_from_et` ET, else `dte`
+        (Rain 2026-12-01: the 14:10 scan sells the 2-DTE expiry; 0 keeps one dte for every scan)."""
+        pm = int(getattr(self.cfg, "afternoon_dte", 0) or 0)
+        if pm <= 0:
+            return int(self.cfg.dte)
+        if now_et is None:
+            import pytz
+            now_et = datetime.now(pytz.timezone("US/Eastern"))
+        hh, mm = [int(x) for x in str(getattr(self.cfg, "afternoon_from_et", "12:00")).split(":")]
+        return pm if (now_et.hour, now_et.minute) >= (hh, mm) else int(self.cfg.dte)
+
     def scan(self) -> dict | None:
         """One scan: returns the decision dict (also logged), or None when nothing to do."""
         ok, why = self._gates()
@@ -417,11 +429,12 @@ class IndexPutSeller:
                 log.warning("index_put_no_sigma", bars=len(closes))
                 return None
             exps, strikes, _cid = get_index_option_params(self.cfg.symbol, self.cfg.exchange)
-            expiry = pick_expiry(exps, date.today(), self.cfg.dte)
+            dte = self.dte_for()
+            expiry = pick_expiry(exps, date.today(), dte)
             if not expiry:
                 log.warning("index_put_no_expiry", have=len(exps))
                 return None
-            strike = index_put_strike(spot, sigma, dte=self.cfg.dte, sigma_k=self.cfg.sigma_k,
+            strike = index_put_strike(spot, sigma, dte=dte, sigma_k=self.cfg.sigma_k,
                                       otm_floor=self.cfg.otm_floor)
             if strikes:
                 below = [k for k in strikes if k <= strike]
@@ -495,7 +508,7 @@ class IndexPutSeller:
                 except Exception as e:
                     log.warning("index_put_worst_case_error", error=str(e))
             decision = {
-                "symbol": self.cfg.symbol, "expiry": expiry, "strike": strike, "spot": round(spot, 2),
+                "symbol": self.cfg.symbol, "expiry": expiry, "dte": dte, "strike": strike, "spot": round(spot, 2),
                 "sigma_daily": round(sigma, 5), "otm_pct": round((1 - strike / spot) * 100, 2),
                 "bid": bid, "ask": ask, "wing": wing, "wing_ask": wing_ask,
                 "net_credit": round(net_credit, 2),

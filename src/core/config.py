@@ -572,6 +572,15 @@ class IndexPutConfig(BaseModel):
     trading_class: str = "XSP"
     dte: int = 1                         # trading days to expiry for each new put
     max_open: int = 1                    # ladder: sell again while fewer than this are open
+    # Afternoon expiry (Rain 2026-12-01, scripts/xsp_afternoon_dte2_model.py): scans at/after afternoon_from_et ET
+    # sell `afternoon_dte` trading days out instead of `dte` (0 = same as dte). The 14:10 scan's 1-DTE bid is
+    # about a quarter of the morning's and under min_bid, and at max_open 2 the slot is taken anyway: the spread
+    # expiring TODAY counts as open until the 09:45 settlement next morning. Live: afternoon_dte 2 + max_open 3 →
+    # the afternoon sells the 2-DTE expiry about every third day (20-yr model 14.0 → 14.7 %/yr, max DD 10.7 → 9.6,
+    # 10% sleeve total unchanged = 3.33% per spread). MarsWalk has ONE daily scan at the close; the afternoon
+    # leg lives in that script only.
+    afternoon_dte: int = 0
+    afternoon_from_et: str = "12:00"
     strike_mode: str = "sigma"           # "sigma" | "delta" (delta = target_delta via BSM)
     sigma_k: float = 2.0
     sigma_lookback: int = 20             # daily closes for σ

@@ -78,7 +78,9 @@ def test_live_yaml_values():
     y = yaml.safe_load((ROOT / "config/settings.yaml").read_text())
     # 2026-11-25 (Rain): two overlapping 5% spreads → the sleeve's own dome is 10%
     assert y["worst_case_cap"]["index_carve_out_pct"] == 0.10
-    assert y["index_puts"]["max_open"] == 2 and y["index_puts"]["max_loss_pct"] == 0.10
+    # 2026-12-01 (Rain): three spreads at 3.33% each (the 14:10 scan sells the 2-DTE expiry) — total still 10%
+    assert y["index_puts"]["max_open"] == 3 and y["index_puts"]["max_loss_pct"] == 0.10
+    assert y["index_puts"]["afternoon_dte"] == 2
     assert y["risk"]["wheel_stop_intraday_enabled"] is True
 
 
