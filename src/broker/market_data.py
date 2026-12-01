@@ -1251,31 +1251,48 @@ def get_option_live_price(
 
 
 # ── Phase 2 (2026-11-04): index-option helpers for the XSP sleeve ────────────────────────
-def get_index_spot(symbol: str = "XSP", exchange: str = "CBOE") -> Optional[float]:
+_INDEX_SPOT_WAITS = (3.0, 5.0, 8.0)
+
+
+def _index_spot_once(sym: str, exchange: str, wait: float) -> Optional[float]:
+    """One market-data request for a CBOE index; None when nothing usable arrives in `wait` s."""
+    try:
+        with get_ib_lock():
+            _ensure_market_data_type()
+            ib = get_ib()
+            c = Index(sym, exchange, "USD")
+            if not ib.qualifyContracts(c):
+                return None
+            t = ib.reqMktData(c, "", False, False)
+            ib.sleep(wait)
+            ib.cancelMktData(c)
+            for v in (t.last, t.close, (t.bid + t.ask) / 2 if t.bid and t.ask else None):
+                if v and v > 0:
+                    return float(v)
+    except Exception as e:
+        log.debug("index_spot_error", symbol=sym, error=str(e))
+    return None
+
+
+def get_index_spot(symbol: str = "XSP", exchange: str = "CBOE", waits=_INDEX_SPOT_WAITS) -> Optional[float]:
     """Live/last value of a CBOE index (XSP, SPX). Falls back to SPX/10 for XSP when the
-    mini index itself has no quote. None when nothing usable comes back."""
-    def _one(sym):
-        try:
-            with get_ib_lock():
-                _ensure_market_data_type()
-                ib = get_ib()
-                c = Index(sym, exchange, "USD")
-                if not ib.qualifyContracts(c):
-                    return None
-                t = ib.reqMktData(c, "", False, False)
-                ib.sleep(3)
-                ib.cancelMktData(c)
-                for v in (t.last, t.close, (t.bid + t.ask) / 2 if t.bid and t.ask else None):
-                    if v and v > 0:
-                        return float(v)
-        except Exception as e:
-            log.debug("index_spot_error", symbol=sym, error=str(e))
-        return None
-    v = _one(symbol)
-    if v is None and symbol == "XSP":
-        spx = _one("SPX")
-        v = spx / 10.0 if spx else None
-    return v
+    mini index itself has no quote. None when nothing usable comes back.
+
+    Retries (2026-12-01): the 10:10 ET XSP scan lost its single 3 s request to a transient
+    Error 354 and the sleeve sold nothing that morning, while both indexes answered a
+    read-only client minutes later. Each attempt waits longer than the last (3, 5, 8 s) and
+    tries the index then SPX/10 before the next one; ~30 s worst case, once or twice a day."""
+    for i, wait in enumerate(waits):
+        v = _index_spot_once(symbol, exchange, wait)
+        if v is None and symbol == "XSP":
+            spx = _index_spot_once("SPX", exchange, wait)
+            v = spx / 10.0 if spx else None
+        if v is not None:
+            if i:
+                log.info("index_spot_retry_ok", symbol=symbol, attempt=i + 1, spot=v)
+            return v
+        log.warning("index_spot_retry", symbol=symbol, attempt=i + 1, attempts=len(waits), waited=wait)
+    return None
 
 
 def get_index_option_params(symbol: str = "XSP", exchange: str = "CBOE") -> tuple[list[str], list[float], Optional[int]]:
