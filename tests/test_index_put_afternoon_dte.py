@@ -45,7 +45,7 @@ def test_scan_prices_the_afternoon_expiry_and_widens_the_strike(monkeypatch):
     """The scan must hand its own dte to pick_expiry AND to the σ√dte strike rule."""
     import src.broker.market_data as md
     import src.portfolio.fmp as fmp
-    today = date(2026, 12, 1)                              # a Tuesday
+    today = date.today()                                   # scan() uses date.today() itself
     exps = [(today + timedelta(days=i)).strftime("%Y%m%d") for i in range(0, 10)]
     seen = {}
 
@@ -70,7 +70,7 @@ def test_scan_prices_the_afternoon_expiry_and_widens_the_strike(monkeypatch):
     monkeypatch.setattr(md, "get_index_option_quote", quote)
 
     assert s.scan() is None
-    assert seen["expiry"] == ip.pick_expiry(exps, today, 2) == "20261203"   # 2 trading days out, not tomorrow
+    assert seen["expiry"] == ip.pick_expiry(exps, today, 2) != ip.pick_expiry(exps, today, 1)   # 2 trading days out, not tomorrow
     want = ip.index_put_strike(700.0, 0.01, dte=2, sigma_k=2.0, otm_floor=0.01)   # 2σ√2 ≈ 2.83% → 680
     assert seen["strike"] == want == 680.0
     assert seen["strike"] < ip.index_put_strike(700.0, 0.01, dte=1, sigma_k=2.0, otm_floor=0.01)

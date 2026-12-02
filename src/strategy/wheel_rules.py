@@ -131,15 +131,17 @@ def reentry_cooldown_active(sale_date, today, cooldown_days: int) -> bool:
     return int(np.busday_count(sd, td)) < int(cooldown_days)
 
 
-def cc_lot_is_fresh(opened_at_utc, now_utc, holidays=frozenset()) -> bool:
+def cc_lot_is_fresh(opened_at_utc, now_utc, holidays=None) -> bool:
     """Rain 2026-12-02 (his son's rule): an assigned lot gets NO covered call until it has been through one
     full pre-market exit window — i.e. until the first 09:30 ET session open that follows its booking
     (weekends and `holidays` skipped). The pre-market exit checks (07:30–09:15 ET) sell it at/above the
     assignment strike first; only if that fails does the 09:30 scan write the call. A lot booked mid-session
     (THC 2026-11-20 10:06 ET got a 56-day call seven seconds later) therefore waits for the next morning.
-    Unknown opened_at → not fresh (legacy behaviour)."""
+    Unknown opened_at → not fresh (legacy behaviour). `holidays` None = the NYSE list the XSP sleeve keeps."""
     if opened_at_utc is None:
         return False
+    if holidays is None:
+        from src.strategy.index_puts import US_INDEX_HOLIDAYS as holidays   # the wheel itself never imports the index module
     from datetime import datetime, time, timedelta
     import pytz
     et = pytz.timezone("US/Eastern")
