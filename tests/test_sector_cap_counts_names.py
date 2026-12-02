@@ -82,3 +82,17 @@ def test_names_floor_allows_a_second_name_per_sector_at_thirty_percent(monkeypat
     chk = rm.check_sector_exposure("MSCI", extra_open_symbols=["ADSK"])  # 3rd tech name: 3 of 6 = 50% > 30%
     assert not chk.allowed and "3 of 6 names" in chk.reason
     assert RiskConfig().min_sector_names == 2
+
+
+def test_sim_sector_gate_matches_live_arithmetic(monkeypatch):
+    """MarsWalk mirrors risk.check_sector_exposure: names, floor, same verdicts on the 12-02 book."""
+    from src.marswalk.engine import sector_names_blocked
+    open_syms = {"MSFT", "THC", "META", "V"}
+    rm = _rm(monkeypatch, BOOK, SECTORS, max_sector_pct=0.30, min_sector_names=2)
+    for sym in ("ADSK", "HCA", "MSCI", "GOOG", "MSFT"):
+        live = rm.check_sector_exposure(sym).allowed
+        sim = not sector_names_blocked(sym, open_syms, SECTORS, 0.30, 2)
+        assert live == sim, sym
+    assert sector_names_blocked("MSCI", open_syms | {"ADSK"}, SECTORS, 0.30, 2)      # 3 of 6 = 50%
+    assert not sector_names_blocked("X", set(), SECTORS, 0.30, 0)                     # empty book
+    assert sector_names_blocked("ADSK", open_syms, SECTORS, 0.30, 0)                  # floor off: 2 of 5 = 40%

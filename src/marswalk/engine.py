@@ -701,6 +701,21 @@ def _commitment_multiple(nlv: float) -> float:
     return 4.0
 
 
+def sector_names_blocked(sym: str, open_syms, sectors: dict, limit: float, floor: int) -> bool:
+    """Live parity (risk.check_sector_exposure, Rain 2026-12-02): count open NAMES, not notional.
+    A sector may always hold `floor` names; above that it may not exceed `limit` of all open names.
+    A put on a name already open adds no name. Empty book → allowed."""
+    open_names = set(open_syms)
+    if not open_names:
+        return False
+    sec = sectors.get(sym, "Other")
+    sector_names = {n for n in open_names if sectors.get(n, "Other") == sec}
+    new_name = 0 if sym in open_names else 1
+    if len(sector_names) + new_name <= int(floor or 0):
+        return False
+    return (len(sector_names) + new_name) / max(len(open_names) + new_name, 1) > limit
+
+
 def _sector_cap(nlv: float, target: float) -> float:
     """Max fraction of the book any one sector may hold, scaled by NLV. Mirrors
     live risk._get_adaptive_sector_limit(): permissive for tiny accounts that
@@ -2214,17 +2229,13 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         continue
                     if not small_account and reserved + need > exposure_cap:
                         continue                          # collateral cap (% of NLV)
-                # Sector cap: once the book is large enough to diversify (>=3 names),
-                # no sector may exceed max_sector_pct of committed put collateral.
-                if len(short_puts) >= 3:
-                    sec = _SECTORS.get(sym, "Other")
-                    sec_names = {p["sym"] for p in short_puts if _SECTORS.get(p["sym"], "Other") == sec} | {sym}
-                    sec_committed = sum(p["strike"] * 100 * p["qty"] for p in short_puts
-                                        if _SECTORS.get(p["sym"], "Other") == sec)
-                    # Rain 2026-12-02: names floor mirrors live RiskConfig.min_sector_names
-                    if len(sec_names) > int(getattr(rcfg, "min_sector_names", 0) or 0) and \
-                            (sec_committed + need) / (reserved + need) > _sector_cap(prev_nlv, rcfg.max_sector_pct):
-                        continue
+                # Sector cap — live parity (Rain 2026-12-02): open NAMES (puts + stock lots), floor
+                # min_sector_names, adaptive limit by NLV. Was: share of committed put collateral
+                # once >= 3 puts were open.
+                if sector_names_blocked(sym, {p["sym"] for p in short_puts} | set(stocks.keys()), _SECTORS,
+                                        _sector_cap(prev_nlv, rcfg.max_sector_pct),
+                                        int(getattr(rcfg, "min_sector_names", 0) or 0)):
+                    continue
                 # Portfolio delta cap: block new entries once total delta is at
                 # or above the NLV-tier max (mirrors live, src/strategy/risk.py:744).
                 if delta_cap_on and portfolio_delta >= max_delta_cap:
