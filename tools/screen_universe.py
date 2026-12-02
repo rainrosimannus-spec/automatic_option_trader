@@ -4099,7 +4099,7 @@ class UniverseScreener:
         growth_count: int = 60,
         dividend_count: int = 15,
         breakthrough_count: int = 25,
-        options_count: int = 50,
+        options_count: int = 0,     # 0 = every gate-passer (Rain 2026-12-02); the options-side filter cuts
         durability_protect_count: int = 5,
         permanent_members: list[dict] | None = None,
     ) -> tuple[list[StockScore], list[StockScore]]:
@@ -4881,14 +4881,27 @@ class UniverseScreener:
         print(f"  Total:        {len(portfolio_universe)}")
 
         print(f"\n{'='*60}")
-        print(f"PHASE 4: Building options universe (top {options_count})")
+        print(f"PHASE 4: Building options universe ({'top ' + str(options_count) if options_count else 'all gate-passers'})")
         print(f"{'='*60}")
 
         # Aliased names stay out of the options universe: the options side builds its contracts
         # from the bare symbol and knows nothing of aliases.
-        options_eligible = [s for s in portfolio_universe if s.options_available and not is_aliased(s.symbol)]
+        # 2026-12-02 (Rain): the pool is no longer a slice of the compounder's 100. Every growth
+        # candidate that passed the growth gate and every dividend candidate is handed over (plus the
+        # selected breakthrough names, as before); the options-side quality filter
+        # (src/strategy/universe_filter.py) does the cut. On the 11-04 run this is ~150 names of
+        # which ~22 survive the filter, against 12 from the old 75.
+        _pool_seen: set[str] = set()
+        _options_pool: list[StockScore] = []
+        for s in list(selected_breakthrough) + list(growth_candidates) + list(dividend_candidates):
+            if s.symbol in _pool_seen:
+                continue
+            _pool_seen.add(s.symbol)
+            _options_pool.append(s)
+        options_eligible = [s for s in _options_pool if s.options_available and not is_aliased(s.symbol)]
         options_eligible.sort(key=lambda s: s.options_score, reverse=True)
-        options_universe = options_eligible[:options_count]
+        options_universe = options_eligible[:options_count] if options_count and options_count > 0 else options_eligible
+        self._options_pool_size = len(_options_pool)
 
         print(f"  Options-eligible: {len(options_eligible)}")
         print(f"  Options universe: {len(options_universe)}")
@@ -5438,22 +5451,34 @@ def option_venue_works(exchange: str, currency: str) -> bool:
     return currency == "USD" or (exchange or "") in WORKING_OPTION_VENUES
 
 
-def resolve_us_twin(ib, symbol: str) -> Optional[str]:
-    """Return the US primary exchange when `symbol` has a US-listed twin with
-    tradable options (same ticker on SMART/USD), else None. NO orders — a
-    qualifyContracts + reqSecDefOptParams probe only."""
+def resolve_us_twin(ib, symbol: str, company_name: str = "") -> Optional[tuple[str, str]]:
+    """(us_symbol, primary_exchange) when the SAME COMPANY has a US listing (SMART/USD) with
+    tradable options, else None. NO orders — symbol search + qualifyContracts + reqSecDefOptParams.
+
+    2026-12-02: matched by company NAME, not ticker. The ticker probe put Dollar General into the
+    options universe as 'VINCI SA' (DG on Paris), Autoliv as 'ALLIANZ SE' (ALV on Xetra) and Tsakos
+    as 'TENARIS SA' (TEN on Milan); the account sold Dollar General puts for a month. Same rule
+    as the stock-venue reroute (resolve_us_listing / _same_company): equal word count, same first
+    word, prefix match on the rest; a doubtful match is dropped, never substituted. Without a
+    company name the lookup refuses (returns None) rather than fall back to the ticker."""
+    if not (company_name or "").strip():
+        log.info("us_twin_no_company_name", symbol=symbol, note="name required — ticker match refused")
+        return None
     try:
-        stk = Stock(symbol, "SMART", "USD")
+        hit = resolve_us_listing(ib, symbol, company_name, allow_otc=False)
+        if not hit:
+            return None
+        us_sym, prim = hit
+        if (prim or "").upper() not in US_PRIMARY_EXCHANGES:
+            return None
+        stk = Stock(us_sym, "SMART", "USD")
         q = ib.qualifyContracts(stk)
         if not q or not stk.conId:
-            return None
-        prim = (stk.primaryExchange or "").upper()
-        if prim not in US_PRIMARY_EXCHANGES:
             return None
         chains = ib.reqSecDefOptParams(stk.symbol, "", stk.secType, stk.conId)
         if not chains:
             return None
-        return prim
+        return us_sym, prim
     except Exception as e:  # pragma: no cover — IBKR hiccup, treat as no twin
         log.warning("us_twin_lookup_failed", symbol=symbol, error=str(e)[:120])
         return None
@@ -5468,10 +5493,12 @@ def substitute_us_twins(stocks: list[StockScore], ib) -> None:
     for s in stocks:
         if option_venue_works(s.exchange, s.currency):
             continue
-        prim = resolve_us_twin(ib, s.symbol)
-        if prim:
-            log.info("options_us_twin_substituted", symbol=s.symbol,
+        hit = resolve_us_twin(ib, s.symbol, s.name)
+        if hit:
+            us_sym, prim = hit
+            log.info("options_us_twin_substituted", symbol=s.symbol, us_symbol=us_sym, name=s.name,
                      was_currency=s.currency, was_exchange=s.exchange, us_primary=prim)
+            s.symbol = us_sym
             s.exchange = "SMART"
             s.currency = "USD"
         else:
@@ -5529,7 +5556,7 @@ def main():
     parser.add_argument("--growth", type=int, default=60)
     parser.add_argument("--dividend", type=int, default=15)
     parser.add_argument("--breakthrough", type=int, default=25)
-    parser.add_argument("--options-count", type=int, default=50)
+    parser.add_argument("--options-count", type=int, default=0, help="0 = every gate-passer (Rain 2026-12-02)")
     parser.add_argument("--universe-output", default="config/screened_universe.yaml")
     parser.add_argument("--options-output", default="config/options_universe.yaml")
     parser.add_argument("--dry-run", action="store_true")

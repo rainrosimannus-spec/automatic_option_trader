@@ -454,6 +454,13 @@ class PortfolioConfig(BaseModel):
     tier_count_dividend: int = 15
     tier_count_breakthrough: int = 25
     tier_count_growth: int = 60
+    # Options pool (Rain 2026-12-02). The options side used to receive only names from inside the
+    # compounder's 100, cut to 50/60/75 by NLV; its own quality filter then left 12 tradeable names.
+    # Now every scored name that passed the growth gate (plus the dividend candidates and the selected
+    # breakthrough names) is handed over, ranked by options_score, cut here. The options-side filter
+    # (vol/drawdown/gap/breach/price/weekly expiries) does the quality cut, so a longer list only
+    # adds names that pass the same rules. 0 = no cut.
+    options_pool_count: int = 0
     # Durability picks inside the growth tier (CompounderConfig.durability_rank_floor_quantile has
     # the thesis). The screen's AI pass scores every growth candidate 0-100 on durability; the top
     # `tier_count_durability_picks` are guaranteed a growth slot, displacing the lowest-scored

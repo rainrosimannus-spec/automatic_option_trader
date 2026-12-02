@@ -345,3 +345,23 @@ def test_displaced_members_are_the_lowest_scored_ordinary_names(dry_run):
     cache = yaml.safe_load(su.DURABILITY_INDEX_PATH.read_text())
     assert set(cache["picks"]) == {s.symbol for s in growth if s.durability_pick}
     assert DURABLE_NEW in cache["scores"]
+
+
+# ── options pool (Rain 2026-12-02): every gate-passer, not a slice of the 100 ──────────────────
+
+def test_options_pool_is_every_gate_passer_not_a_slice_of_the_hundred(dry_run):
+    r = dry_run("v2")
+    ranked = {sym for sym, _ in r.screener._tier_rankings["growth"]} | {sym for sym, _ in r.screener._tier_rankings["dividend"]}
+    eligible = {s.symbol for s in r.all_scores if s.symbol in ranked and s.options_available and not _is_aliased(s.symbol)}
+    got = {s.symbol for s in r.options}
+    assert eligible <= got, sorted(eligible - got)
+    assert len(r.options) >= len([s for s in r.universe if s.options_available and not _is_aliased(s.symbol) and s.tier != "breakthrough"])
+    scores = [s.options_score for s in r.options]
+    assert scores == sorted(scores, reverse=True)
+    assert r.screener._options_pool_size >= len(r.options)
+
+
+def _is_aliased(sym):
+    from src.portfolio.symbols import is_aliased
+    return is_aliased(sym)
+

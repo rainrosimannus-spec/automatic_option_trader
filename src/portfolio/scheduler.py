@@ -676,8 +676,10 @@ def _job_portfolio_monthly_screen(cfg: PortfolioConfig, attempt: int = 1):
             # already includes breakthrough. Inert at the current NLV (stays 50).
             from src.portfolio.connection import get_cached_portfolio_account
             _nlv = (get_cached_portfolio_account() or {}).get("nlv", 0) or 0
-            _opts_count = 75 if _nlv >= 4_000_000 else 60 if _nlv >= 2_000_000 else 50
-            log.info("options_universe_size_gated", nlv=round(_nlv), options_count=_opts_count)
+            # 2026-12-02 (Rain): the options pool is every gate-passer, not a slice of the 100 — the
+            # options-side quality filter does the cutting. options_pool_count 0 = no cut.
+            _opts_count = int(getattr(cfg, "options_pool_count", 0) or 0)
+            log.info("options_universe_pool", nlv=round(_nlv), options_pool_count=_opts_count or "all")
             portfolio_universe, options_universe, all_scores = screener.screen_all(
                 regions=regions,
                 min_market_cap=cfg.rescreen_min_market_cap,
