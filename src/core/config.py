@@ -664,11 +664,12 @@ class OptionsUniverseFilterConfig(BaseModel):
     max_breach_rate: float = 0.40       # trailing-120d share of days with a >2.5% 3-day decline
     # Rain 2026-12-02: a 0-3 DTE strategy needs weekly (or daily) expiries. APH/GRMN/TEN/ALV logged
     # no_put_contracts ~170x in 3 sessions (monthlies only). Keep a name only if its chain lists at
-    # least weekly_min_expiries expirations inside weekly_window_days. Chain read once per day,
-    # cached; fail-open when the chain cannot be read.
+    # least weekly_min_expiries expirations inside weekly_window_days (monthlies-only names always show
+    # exactly 1; weeklies show 3, so 2 is the robust cut). Chain read once per day, cached; fail-open
+    # when the chain cannot be read. 12-02: 11 of the 23 kept names were monthlies-only.
     require_weekly_expiries: bool = True
     weekly_window_days: int = 21
-    weekly_min_expiries: int = 3
+    weekly_min_expiries: int = 2
     expiry_cache_path: str = "data/options_universe_expiries.json"
     min_liquidity: float = 50.0         # screener's options_liquidity field
     max_share_price: float = 380.0      # one lot ≤ 20% of ~190k NLV; edit with the account

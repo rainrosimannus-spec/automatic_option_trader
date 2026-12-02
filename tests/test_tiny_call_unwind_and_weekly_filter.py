@@ -37,9 +37,9 @@ GOOD = dict(ann_vol=0.3, max_dd_1y=0.2, worst_day=-0.05, breach_rate=0.2, last_c
 
 def test_judge_drops_monthly_only_names_and_fails_open():
     cfg = OptionsUniverseFilterConfig(enabled=True, usd_only=True)
-    assert cfg.require_weekly_expiries and cfg.weekly_min_expiries == 3 and cfg.weekly_window_days == 21
+    assert cfg.require_weekly_expiries and cfg.weekly_min_expiries == 2 and cfg.weekly_window_days == 21
     ok, why = uf.judge(_entry("APH"), dict(GOOD, n_expiries_window=1), cfg)
-    assert not ok and why == ["no_weeklies:1<3in21d"]
+    assert not ok and why == ["no_weeklies:1<2in21d"]
     ok, _ = uf.judge(_entry("MSFT"), dict(GOOD, n_expiries_window=4), cfg)
     assert ok
     ok, _ = uf.judge(_entry("X"), dict(GOOD, n_expiries_window=None), cfg)      # chain unreadable → kept
