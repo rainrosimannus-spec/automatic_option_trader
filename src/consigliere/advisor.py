@@ -163,7 +163,17 @@ class Consigliere:
         if not holdings:
             return memos
 
-        total_value = sum(h.market_value or h.total_invested or 0 for h in holdings)
+        # 2026-12-02 (Rain): market_value is stored in each holding's LOCAL currency; summing raw
+        # values made three JPY breakthrough names (~¥92M) read as two thirds of the book
+        # ("breakthrough 67% (target 30%)") when the EUR split was 59/36/5. Convert to base first.
+        from src.portfolio.fx import load_fx_rates, to_base
+        try:
+            rates = load_fx_rates()
+        except Exception:
+            rates = None
+        def _base(h):
+            return to_base(h.market_value or h.total_invested or 0, h.currency, rates)
+        total_value = sum(_base(h) for h in holdings)
         if total_value <= 0:
             return memos
 
@@ -174,7 +184,7 @@ class Consigliere:
         tier_values: dict[str, float] = {}
         for h in holdings:
             tier = h.tier or "growth"
-            tier_values[tier] = tier_values.get(tier, 0) + (h.market_value or 0)
+            tier_values[tier] = tier_values.get(tier, 0) + (to_base(h.market_value or 0, h.currency, rates))
 
         drifted_tiers = []
         for tier, target in tier_targets.items():
