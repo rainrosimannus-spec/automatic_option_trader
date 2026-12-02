@@ -130,6 +130,16 @@ def job_scan_market(market: str):
     if _is_paused():
         log.info("trading_paused_skipping_scan", market=market)
         return
+    # Rain 2026-12-02: no option sells in the first minutes after the US open (opening quotes are
+    # $2-6 wide) — the 09:30 ET pass is skipped, the 10:00 pass runs.
+    if market == "SMART":
+        import pytz
+        from src.strategy.wheel_rules import in_us_opening_window
+        _skip = int(getattr(get_settings().strategy, "open_skip_minutes", 0) or 0)
+        _now_et = datetime.now(pytz.timezone("US/Eastern"))
+        if in_us_opening_window(_now_et, _skip):
+            log.info("scan_skipped_opening_window", market=market, now_et=_now_et.strftime("%H:%M"), skip_minutes=_skip)
+            return
 
     # Wait up to 5 minutes for other scan to finish, then give up
     acquired = _scan_lock.acquire(timeout=300)
@@ -413,7 +423,14 @@ def job_check_assignments():
                     s.status = "expired"
                     s.review_note = "Cancelled by next scan"
                     log.info("cc_scan_expiring_submitted_suggestion", id=s.id, symbol=s.symbol)
-        wheel.write_covered_calls()
+        # Rain 2026-12-02: no covered-call sells in the opening window either (09:30 pass → 10:00).
+        import pytz as _pytz
+        from src.strategy.wheel_rules import in_us_opening_window as _in_open
+        if _in_open(datetime.now(_pytz.timezone("US/Eastern")),
+                    int(getattr(get_settings().strategy, "open_skip_minutes", 0) or 0)):
+            log.info("covered_calls_skipped_opening_window")
+        else:
+            wheel.write_covered_calls()
     finally:
         _scan_lock.release()
 

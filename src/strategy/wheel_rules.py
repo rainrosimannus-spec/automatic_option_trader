@@ -160,3 +160,20 @@ def cc_lot_is_fresh(opened_at_utc, now_utc, holidays=None) -> bool:
             break
         d += timedelta(days=1)
     return n < cand
+
+
+def spread_too_wide(bid, ask, max_pct: float) -> bool:
+    """Rain 2026-12-02: reject an option sell when (ask - bid) / mid > max_pct. 0 = off; a one-sided
+    quote (no valid ask) is not judged here."""
+    if not max_pct or bid is None or ask is None or bid <= 0 or ask <= bid:
+        return False
+    mid = (bid + ask) / 2.0
+    return (ask - bid) / mid > max_pct
+
+
+def in_us_opening_window(now_et, minutes: int) -> bool:
+    """True from 09:30:00 ET for `minutes` minutes on a weekday — no option sells there (Rain 2026-12-02)."""
+    if not minutes or now_et.weekday() >= 5:
+        return False
+    secs = now_et.hour * 3600 + now_et.minute * 60 + now_et.second
+    return 9 * 3600 + 30 * 60 <= secs < 9 * 3600 + 30 * 60 + int(minutes) * 60

@@ -60,6 +60,12 @@ class StrategyConfig(BaseModel):
     contracts_per_stock: int = 2     # growth-mode 2026-05-26: double base size
     min_premium: float = 0.20          # call minimum ($0.20 for covered calls)
     min_premium_put: float = 0.50       # put minimum ($0.50 for puts)
+    # Rain 2026-12-02 (execution review): the 09:30 ET pass sold into $2-6 wide opening quotes (ISRG
+    # 0.40/6.30, DG 0.10/2.83, ADSK 2.95/7.00). No option sell in the first `open_skip_minutes` after
+    # the US open (the 09:30 scan pass is skipped; 10:00 runs), and a chosen contract is rejected when
+    # (ask - bid) / mid exceeds `max_option_spread_pct` (fills still go out at the bid).
+    open_skip_minutes: int = 10
+    max_option_spread_pct: float = 0.50
     # Short-put moneyness window for the 0-3 DTE selection path (the real
     # assignment-distance knob for USD names). Defaults reproduce the historical
     # hardcoded 2%/5%/12%. Raising put_otm_floor culls the nearest-ATM,

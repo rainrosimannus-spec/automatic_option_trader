@@ -187,6 +187,14 @@ def screen_puts(
 
             real_mid = round((real_bid + real_ask) / 2, 2) if valid_ask else real_bid
 
+            # Rain 2026-12-02: a quote wider than max_option_spread_pct of its mid is not sold into.
+            from src.strategy.wheel_rules import spread_too_wide
+            if valid_ask and spread_too_wide(real_bid, real_ask, float(getattr(cfg, "max_option_spread_pct", 0.0) or 0.0)):
+                log.info("option_candidate_spread_too_wide_trying_next", symbol=symbol, strike=candidate.strike,
+                         bid=round(real_bid, 2), ask=round(real_ask, 2), rank=idx + 1,
+                         max_pct=getattr(cfg, "max_option_spread_pct", None))
+                continue
+
             best = ScoredContract(
                 contract=candidate.contract,
                 strike=candidate.strike,
@@ -329,6 +337,14 @@ def screen_calls(
                 continue
 
             real_mid = round((real_bid + real_ask) / 2, 2) if valid_ask else real_bid
+
+            # Rain 2026-12-02: a quote wider than max_option_spread_pct of its mid is not sold into.
+            from src.strategy.wheel_rules import spread_too_wide
+            if valid_ask and spread_too_wide(real_bid, real_ask, float(getattr(cfg, "max_option_spread_pct", 0.0) or 0.0)):
+                log.info("option_candidate_spread_too_wide_trying_next", symbol=symbol, strike=candidate.strike,
+                         bid=round(real_bid, 2), ask=round(real_ask, 2), rank=idx + 1,
+                         max_pct=getattr(cfg, "max_option_spread_pct", None))
+                continue
 
             best = ScoredContract(
                 contract=candidate.contract,
