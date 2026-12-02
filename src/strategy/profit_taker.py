@@ -733,7 +733,8 @@ class ProfitTaker:
         symbol = pos.symbol
         # Rain 2026-11-24: bag rule — only while the call still has at least a week to run.
         min_dte = int(getattr(rc, "cc_package_unwind_min_dte", 7))
-        if not package_unwind_dte_ok(dte, min_dte):
+        tiny = float(getattr(rc, "cc_package_unwind_tiny_call_ask", 0.0) or 0.0)
+        if not package_unwind_dte_ok(dte, min_dte, call_ask=live_ask, tiny_ask=tiny):
             log.debug("cc_unwind_skip_short_dte", symbol=symbol, strike=pos.strike, dte=dte, min_dte=min_dte)
             return False
         stock_pos = db.query(Position).filter(

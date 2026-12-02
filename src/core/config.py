@@ -182,6 +182,10 @@ class RiskConfig(BaseModel):
     max_daily_positions_cap: int = 25      # hard cap regardless of portfolio size
     daily_position_step: float = 100000.0  # +1 trade per this amount above 100K
     max_sector_pct: float = 0.30
+    # Rain 2026-12-02: names floor — a sector may always hold up to this many NAMES regardless of the
+    # percentage (on a 4-name book 30% = one name per sector; at ≥7 names 30% allows two anyway).
+    # Mirrored by MarsWalk's sector gate, which reads this live RiskConfig.
+    min_sector_names: int = 2
     max_single_stock_pct: float = 0.05
     max_buying_power_usage: float = 0.80     # growth-mode 2026-05-26
     max_margin_usage: float = 0.80           # growth-mode 2026-05-26: top 33% of margin capacity reclaimed (was 60%)
@@ -433,6 +437,10 @@ class RiskConfig(BaseModel):
     # by hand); inside the last week the call-away is the exit, so Rule C does not fire (ADSK with
     # 3 days left paid $10.27/share of time value for nothing). Calendar days, fails closed.
     cc_package_unwind_min_dte: int = 7
+    # Rain 2026-12-02: a weekly token call (0.01Δ) makes a deep lot 'covered', so the next-morning sale
+    # skips it and the ≥7-day unwind rule never fires on it. When the call ask is at or under this,
+    # the dte rule is bypassed: the unwind buys the token back and sells the lot. 0 = off.
+    cc_package_unwind_tiny_call_ask: float = 0.10
     # 2026-11-24 (Rain): lot-sale EXECUTION. Every stop / unwind / exit sale used to be a DAY limit
     # at one bid snapshot, never touched again (ADSK exit rested unfilled into earnings). Now the
     # limit is a hair under the bid and every CC scan / stop pass re-prices a resting sale to the
@@ -654,6 +662,14 @@ class OptionsUniverseFilterConfig(BaseModel):
     max_drawdown_1y: float = 0.45       # worst peak-to-trough over the history window
     worst_day_floor: float = -0.15      # a single −15% day in the window = gap-prone, out
     max_breach_rate: float = 0.40       # trailing-120d share of days with a >2.5% 3-day decline
+    # Rain 2026-12-02: a 0-3 DTE strategy needs weekly (or daily) expiries. APH/GRMN/TEN/ALV logged
+    # no_put_contracts ~170x in 3 sessions (monthlies only). Keep a name only if its chain lists at
+    # least weekly_min_expiries expirations inside weekly_window_days. Chain read once per day,
+    # cached; fail-open when the chain cannot be read.
+    require_weekly_expiries: bool = True
+    weekly_window_days: int = 21
+    weekly_min_expiries: int = 3
+    expiry_cache_path: str = "data/options_universe_expiries.json"
     min_liquidity: float = 50.0         # screener's options_liquidity field
     max_share_price: float = 380.0      # one lot ≤ 20% of ~190k NLV; edit with the account
     history_days: int = 400             # calendar days of FMP history (~270 bars)

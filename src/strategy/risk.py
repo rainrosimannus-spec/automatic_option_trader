@@ -1284,6 +1284,9 @@ class RiskManager:
             return RiskCheck(True)
         sector_names = {n for n in open_names if n in sector_symbols}
         new_name = 0 if symbol in open_names else 1          # a put on a name already held adds no name
+        floor = int(getattr(self.cfg, "min_sector_names", 0) or 0)
+        if len(sector_names) + new_name <= floor:            # Rain 2026-12-02: names floor
+            return RiskCheck(True)
         sector_pct = (len(sector_names) + new_name) / max(len(open_names) + new_name, 1)
         if sector_pct > effective_limit:
             return RiskCheck(

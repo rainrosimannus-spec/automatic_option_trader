@@ -72,6 +72,10 @@ def judge(entry: dict, metrics: Optional[dict], cfg) -> tuple[bool, list[str]]:
         reasons.append(f"gap:{metrics['worst_day']:.1%}<{cfg.worst_day_floor:.0%}")
     if metrics["breach_rate"] is not None and metrics["breach_rate"] > cfg.max_breach_rate:
         reasons.append(f"breach:{metrics['breach_rate']:.0%}>{cfg.max_breach_rate:.0%}")
+    n_exp = metrics.get("n_expiries_window")
+    if getattr(cfg, "require_weekly_expiries", False) and n_exp is not None \
+            and n_exp < int(getattr(cfg, "weekly_min_expiries", 3)):
+        reasons.append(f"no_weeklies:{n_exp}<{int(cfg.weekly_min_expiries)}in{int(cfg.weekly_window_days)}d")
     if cfg.max_share_price and metrics["last_close"] > cfg.max_share_price:
         reasons.append(f"price:{metrics['last_close']:.0f}>{cfg.max_share_price:.0f}")
     return (not reasons), reasons
@@ -136,6 +140,64 @@ def build_metrics(symbols: list[str], cfg, today: Optional[str] = None) -> dict:
     return {s: cache.get(s) for s in symbols}
 
 
+def count_expiries_in_window(expirations, today: date, window_days: int) -> int:
+    """Distinct expiries (YYYYMMDD strings) from today through today + window_days."""
+    seen = set()
+    for e in expirations or []:
+        try:
+            d = date(int(str(e)[:4]), int(str(e)[4:6]), int(str(e)[6:8]))
+        except Exception:
+            continue
+        if today <= d <= today + timedelta(days=window_days):
+            seen.add(d)
+    return len(seen)
+
+
+def _fetch_expiry_count(symbol: str, cfg, today: date) -> Optional[int]:
+    """Chain expiries within the window via reqSecDefOptParams (all trading classes merged).
+    None when the broker is unavailable or the read fails (fail-open, retried next scan)."""
+    try:
+        from src.broker.connection import get_ib_lock, is_connected
+        from src.broker.market_data import get_option_chains
+        if not is_connected():
+            return None
+        with get_ib_lock():
+            chains = get_option_chains(symbol, "SMART", "USD")
+        exps = set()
+        for c in chains or []:
+            exps.update(getattr(c, "expirations", []) or [])
+        if not exps:
+            return None
+        return count_expiries_in_window(exps, today, int(cfg.weekly_window_days))
+    except Exception as e:
+        log.warning("universe_filter_expiries_failed", symbol=symbol, error=str(e))
+        return None
+
+
+def build_expiry_counts(symbols: list[str], cfg, today: Optional[str] = None) -> dict:
+    """{symbol: n_expiries_in_window|None} — cached per day in cfg.expiry_cache_path (Rain 2026-12-02)."""
+    today = today or date.today().isoformat()
+    path = Path(getattr(cfg, "expiry_cache_path", "data/options_universe_expiries.json"))
+    cache: dict = {}
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text())
+            if raw.get("date") == today:
+                cache = raw.get("counts", {})
+        except Exception:
+            cache = {}
+    missing = [s for s in symbols if s not in cache]
+    for s in missing:
+        cache[s] = _fetch_expiry_count(s, cfg, date.fromisoformat(today))
+    if missing:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"date": today, "counts": {k: v for k, v in cache.items() if v is not None}}, indent=1))
+        except Exception as e:
+            log.warning("universe_filter_expiry_cache_write_failed", error=str(e))
+    return {s: cache.get(s) for s in symbols}
+
+
 def load_raw_options_universe() -> list[dict]:
     import yaml
     from src.core.config import _CONFIG_DIR
@@ -154,6 +216,11 @@ def filtered_symbols(cfg) -> Optional[tuple[set[str], list[tuple[dict, list[str]
     entries = load_raw_options_universe()
     if not entries:
         return None
-    metrics = build_metrics([str(e["symbol"]) for e in entries], cfg)
+    syms = [str(e["symbol"]) for e in entries]
+    metrics = build_metrics(syms, cfg)
+    if getattr(cfg, "require_weekly_expiries", False):
+        counts = build_expiry_counts(syms, cfg)
+        metrics = {s_: (dict(m, n_expiries_window=counts.get(s_)) if m is not None else None)
+                   for s_, m in metrics.items()}
     kept, dropped = select_options_universe(entries, metrics, cfg)
     return {str(e["symbol"]) for e in kept}, dropped

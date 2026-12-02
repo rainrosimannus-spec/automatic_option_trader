@@ -262,6 +262,7 @@ class Params:
     cc_package_unwind_enabled: bool = False
     cc_package_unwind_min_profit_pct: float = 0.005
     cc_package_unwind_min_dte: int = 7   # 2026-11-24 (Rain): bag rule, calls with ≥ a week to run only
+    cc_package_unwind_tiny_call_ask: float = 0.0   # 2026-12-02 (Rain): bypass min_dte when the call ask ≤ this (live 0.10); 0 = off
     # ── Per-name strike floor from the realised 3-day move (rule 3; live StrategyConfig.put_otm_*) ──
     # "flat" = today's fixed window (default, byte-identical); "realized" = floor lifted to
     # max(put_otm_floor, k × pctl-quantile of trailing forward declines), target/cap ≥ floor.
@@ -1415,13 +1416,15 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                 if not st or not q or d >= c["expiry"]:
                     keep.append(c)
                     continue
-                if not wheel_rules.package_unwind_dte_ok((c["expiry"] - d).days,
-                                                         params.cc_package_unwind_min_dte):
-                    keep.append(c)
-                    continue
                 spot, iv = q
                 ask = pricing.value_call_ask(spot, c["strike"], c["expiry"].strftime("%Y%m%d"),
                                              d, iv, params.short_dte_uplift_k)
+                if not wheel_rules.package_unwind_dte_ok((c["expiry"] - d).days,
+                                                         params.cc_package_unwind_min_dte,
+                                                         call_ask=ask,
+                                                         tiny_ask=params.cc_package_unwind_tiny_call_ask):
+                    keep.append(c)
+                    continue
                 carry = st.get("carry_ps", 0.0) if params.carry_in_basis in ("unwind", "all") else 0.0
                 if not wheel_rules.package_unwind_triggered(
                         spot, ask, st["cost_basis"], st.get("realized_cc", 0.0) - carry, c["premium"],
@@ -2214,9 +2217,12 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                 # no sector may exceed max_sector_pct of committed put collateral.
                 if len(short_puts) >= 3:
                     sec = _SECTORS.get(sym, "Other")
+                    sec_names = {p["sym"] for p in short_puts if _SECTORS.get(p["sym"], "Other") == sec} | {sym}
                     sec_committed = sum(p["strike"] * 100 * p["qty"] for p in short_puts
                                         if _SECTORS.get(p["sym"], "Other") == sec)
-                    if (sec_committed + need) / (reserved + need) > _sector_cap(prev_nlv, rcfg.max_sector_pct):
+                    # Rain 2026-12-02: names floor mirrors live RiskConfig.min_sector_names
+                    if len(sec_names) > int(getattr(rcfg, "min_sector_names", 0) or 0) and \
+                            (sec_committed + need) / (reserved + need) > _sector_cap(prev_nlv, rcfg.max_sector_pct):
                         continue
                 # Portfolio delta cap: block new entries once total delta is at
                 # or above the NLV-tier max (mirrors live, src/strategy/risk.py:744).

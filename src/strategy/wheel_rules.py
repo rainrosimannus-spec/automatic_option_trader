@@ -99,12 +99,15 @@ def package_unwind_triggered(stock_bid: float | None, call_ask: float | None,
     return (package - net_basis) >= min_profit_pct * cost_basis
 
 
-def package_unwind_dte_ok(dte, min_dte: int) -> bool:
+def package_unwind_dte_ok(dte, min_dte: int, call_ask: float | None = None, tiny_ask: float = 0.0) -> bool:
     """Rain 2026-11-24: the unwind is a BAG rule — it pays the call's time value to leave a lot
     that is only transiently above net basis while the call still has weeks to run and the stock
     may well fall back under the strike. Inside the last `min_dte` calendar days the call-away
     (or Rule A at parity) is the exit; paying the time value there buys nothing (ADSK 260C with
     3 days left on earnings eve paid $10.27/share). Unknown dte fails CLOSED (no unwind)."""
+    # Rain 2026-12-02: a token call worth ≤ tiny_ask never blocks the unwind, whatever its dte.
+    if tiny_ask and call_ask is not None and 0 < call_ask <= tiny_ask:
+        return True
     if dte is None:
         return False
     try:

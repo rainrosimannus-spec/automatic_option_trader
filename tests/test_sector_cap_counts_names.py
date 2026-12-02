@@ -17,9 +17,9 @@ class _DB:
     def query(self, *a, **k): return _Q(self.rows)
 
 
-def _rm(monkeypatch, rows, sectors, max_sector_pct=0.30, nlv=186_000.0):
+def _rm(monkeypatch, rows, sectors, max_sector_pct=0.30, nlv=186_000.0, min_sector_names=0):
     rm = rk.RiskManager.__new__(rk.RiskManager)
-    rm.cfg = RiskConfig(max_sector_pct=max_sector_pct)
+    rm.cfg = RiskConfig(max_sector_pct=max_sector_pct, min_sector_names=min_sector_names)   # floor off = pure % tests
     rm.universe = SimpleNamespace(
         get_sector=lambda s: sectors.get(s),
         symbols_in_sector=lambda sec: [s for s, v in sectors.items() if v == sec])
@@ -40,7 +40,7 @@ def _row(sym, ptype="short_put"):
 BOOK = [_row("MSFT", "stock"), _row("MSFT", "covered_call"), _row("THC", "stock"), _row("THC", "covered_call"),
         _row("V", "short_put"), _row("META", "short_put"), _row("XSP", "index_put"), _row("XSP", "index_put_wing")]
 SECTORS = {"MSFT": "Technology", "ADSK": "Technology", "THC": "Consumer, Non-cyclical", "HCA": "Consumer, Non-cyclical",
-           "V": "Financial", "META": "Communications", "GOOG": "Communications"}
+           "V": "Financial", "META": "Communications", "GOOG": "Communications", "MSCI": "Technology"}
 
 
 def test_live_book_counts_four_names_not_six_rows(monkeypatch):
@@ -72,3 +72,13 @@ def test_inflight_symbols_count_once(monkeypatch):
     # third tech name with ADSK in flight: MSFT, ADSK, +1 = 3 of 6 = 50% → not > 50% → passes; at 0.30 blocked
     rm30 = _rm(monkeypatch, BOOK, SECTORS, max_sector_pct=0.30)
     assert not rm30.check_sector_exposure("ADSK", extra_open_symbols=["HCA"]).allowed
+
+
+def test_names_floor_allows_a_second_name_per_sector_at_thirty_percent(monkeypatch):
+    """Rain 2026-12-02: min_sector_names 2 — on the 4-name book a 2nd tech name passes, a 3rd is judged by the %."""
+    rm = _rm(monkeypatch, BOOK, SECTORS, max_sector_pct=0.30, min_sector_names=2)
+    assert rm.check_sector_exposure("ADSK").allowed                      # 2 of 5 names, floor
+    assert rm.check_sector_exposure("HCA").allowed
+    chk = rm.check_sector_exposure("MSCI", extra_open_symbols=["ADSK"])  # 3rd tech name: 3 of 6 = 50% > 30%
+    assert not chk.allowed and "3 of 6 names" in chk.reason
+    assert RiskConfig().min_sector_names == 2

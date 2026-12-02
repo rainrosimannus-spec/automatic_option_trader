@@ -100,6 +100,7 @@ def _build_params(form: dict) -> Params:
         cc_package_unwind_enabled=r.cc_package_unwind_enabled,
         cc_package_unwind_min_profit_pct=r.cc_package_unwind_min_profit_pct,
         cc_package_unwind_min_dte=r.cc_package_unwind_min_dte,
+        cc_package_unwind_tiny_call_ask=float(getattr(r, "cc_package_unwind_tiny_call_ask", 0.0) or 0.0),
         max_single_name_notional_pct=r.max_single_name_notional_pct,
         max_single_name_one_lot_pct=r.max_single_name_one_lot_pct,
         put_reentry_cooldown_days=r.put_reentry_cooldown_days,
