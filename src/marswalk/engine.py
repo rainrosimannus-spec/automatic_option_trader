@@ -267,6 +267,7 @@ class Params:
     # max(put_otm_floor, k × pctl-quantile of trailing forward declines), target/cap ≥ floor.
     put_otm_floor_mode: str = "flat"
     put_otm_realized_k: float = 1.0
+    put_otm_floor_max: float = 0.0        # >0: cap the realised floor (2026-12-02 analysis: 60-d window carries the crash → 3-5% floors at 2 DTE → nothing clears $0.50)
     put_otm_realized_lookback: int = 60
     put_otm_realized_pctl: float = 0.80
     put_otm_realized_horizon: int = 3
@@ -912,6 +913,11 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     flat_cap=params.put_otm_cap, k=params.put_otm_realized_k,
                     lookback=params.put_otm_realized_lookback, pctl=params.put_otm_realized_pctl,
                     horizon=params.put_otm_realized_horizon)
+                fmax = float(getattr(params, "put_otm_floor_max", 0.0) or 0.0)
+                if fmax > 0 and _move_cache[key]:
+                    f, t, c = _move_cache[key]
+                    f = min(f, fmax)
+                    _move_cache[key] = (f, max(t, f), max(c, f))
             return _move_cache[key]
 
         def _sym_breach_rate(sym, day):
