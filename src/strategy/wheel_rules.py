@@ -129,3 +129,29 @@ def reentry_cooldown_active(sale_date, today, cooldown_days: int) -> bool:
     if td < sd:
         return True
     return int(np.busday_count(sd, td)) < int(cooldown_days)
+
+
+def cc_lot_is_fresh(opened_at_utc, now_utc, holidays=frozenset()) -> bool:
+    """Rain 2026-12-02 (his son's rule): an assigned lot gets NO covered call until it has been through one
+    full pre-market exit window — i.e. until the first 09:30 ET session open that follows its booking
+    (weekends and `holidays` skipped). The pre-market exit checks (07:30–09:15 ET) sell it at/above the
+    assignment strike first; only if that fails does the 09:30 scan write the call. A lot booked mid-session
+    (THC 2026-11-20 10:06 ET got a 56-day call seven seconds later) therefore waits for the next morning.
+    Unknown opened_at → not fresh (legacy behaviour)."""
+    if opened_at_utc is None:
+        return False
+    from datetime import datetime, time, timedelta
+    import pytz
+    et = pytz.timezone("US/Eastern")
+    utc = pytz.utc
+    o = opened_at_utc if opened_at_utc.tzinfo else utc.localize(opened_at_utc)
+    n = now_utc if now_utc.tzinfo else utc.localize(now_utc)
+    o_et = o.astimezone(et)
+    d = o_et.date()
+    # first session open strictly after the booking instant
+    while True:
+        cand = et.localize(datetime.combine(d, time(9, 30)))
+        if cand > o_et and d.weekday() < 5 and d not in holidays:
+            break
+        d += timedelta(days=1)
+    return n < cand

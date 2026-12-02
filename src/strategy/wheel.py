@@ -1160,6 +1160,16 @@ class WheelManager:
                              note="stock at/above assignment level — sold directly instead of writing CC")
                     continue
 
+                # Rain 2026-12-02 (son's rule): a lot booked since the last 09:30 ET open has not had its
+                # pre-market exit window yet — sell-if-profitable comes first, the call only after.
+                if getattr(risk_cfg, "cc_wait_for_premarket_exit", True):
+                    from src.strategy.wheel_rules import cc_lot_is_fresh
+                    from src.strategy.index_puts import US_INDEX_HOLIDAYS
+                    newest = max((p.opened_at for p in all_stock if p.opened_at), default=None)
+                    if cc_lot_is_fresh(newest, datetime.utcnow(), US_INDEX_HOLIDAYS):
+                        log.info("covered_call_deferred_fresh_lot", symbol=symbol, opened_at=str(newest),
+                                 note="no call until the lot has been through one pre-market exit window")
+                        continue
                 try:
                     result = self._write_call(db, stock_pos, contracts=lots_to_cover, crash_active=crash_active)
                     if result:

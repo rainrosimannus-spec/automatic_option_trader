@@ -355,6 +355,11 @@ class RiskConfig(BaseModel):
     # on live reasoning. The price-relaxing DEEP-dump tier was REJECTED (locks
     # losses on names that recover — the one harm the sim CAN see, and real).
     cc_rescue_repair_enabled: bool = True         # rescue lots write 30-60 DTE above breakeven vs nothing; False = legacy 1-7 DTE band
+    # Rain 2026-12-02 (his son's rule): no covered call on a lot until it has been through one pre-market exit
+    # window (first 09:30 ET open after booking) — the 07:30–09:15 exit checks get to sell it at/above the
+    # assignment strike before any call locks it. Live yaml also sets cc_rescue_repair_enabled False: the
+    # 30–60 DTE repair wrote a 56-day THC 290C that ate the whole 270 → 287 rally (package never cleared net basis).
+    cc_wait_for_premarket_exit: bool = True
     cc_rescue_repair_dte_min: int = 30            # rescue repair: time-value OTM call DTE window floor
     cc_rescue_repair_dte_max: int = 60            # rescue repair: time-value OTM call DTE window ceiling
     cc_token_rescue_enabled: bool = True          # 2026-07-02 (Lever 3a): if a deep lot has no ≥-breakeven call in the 0.05Δ rescue band, retry at 0.01Δ so a far-OTM strike with a real fee-clearing bid still gets written (never below breakeven) instead of leaving the lot uncovered/dead-capital (e.g. IREN −20%)
