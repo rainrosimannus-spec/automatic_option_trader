@@ -1263,37 +1263,33 @@ class RiskManager:
         if effective_limit >= 1.0:
             return RiskCheck(True)
 
-        sector_symbols = self.universe.symbols_in_sector(sector)
-
+        sector_symbols = set(self.universe.symbols_in_sector(sector))
+        # Rain 2026-12-02: count NAMES, not rows. A stock lot and its covered call are one
+        # exposure (the old row count made MSFT stock + MSFT call = 2 of 6 → any new tech name
+        # 43% > 30%). The XSP sleeve has its own carve-out and no sector; it stays out of both counts.
         with get_db() as db:
-            sector_positions = (
+            rows = (
                 db.query(Position)
                 .filter(
                     Position.status == PositionStatus.OPEN,
-                    Position.symbol.in_(sector_symbols),
+                    Position.position_type.notin_(["index_put", "index_put_wing"]),
                 )
-                .count()
+                .all()
             )
-            total_positions = (
-                db.query(Position)
-                .filter(Position.status == PositionStatus.OPEN)
-                .count()
-            )
-
+        open_names = {r.symbol for r in rows}
         # Augment with in-flight working-order symbols (not yet Positions).
-        if extra_open_symbols:
-            extra_in_sector = sum(1 for s in extra_open_symbols if s in sector_symbols)
-            sector_positions += extra_in_sector
-            total_positions += len(extra_open_symbols)
-
-        if total_positions == 0:
+        for s_ in (extra_open_symbols or []):
+            open_names.add(s_)
+        if not open_names:
             return RiskCheck(True)
-
-        sector_pct = (sector_positions + 1) / max(total_positions + 1, 1)
+        sector_names = {n for n in open_names if n in sector_symbols}
+        new_name = 0 if symbol in open_names else 1          # a put on a name already held adds no name
+        sector_pct = (len(sector_names) + new_name) / max(len(open_names) + new_name, 1)
         if sector_pct > effective_limit:
             return RiskCheck(
                 False,
-                f"Sector {sector} at {sector_pct:.0%} > {effective_limit:.0%} adaptive limit",
+                f"Sector {sector} at {sector_pct:.0%} > {effective_limit:.0%} adaptive limit "
+                f"({len(sector_names) + new_name} of {len(open_names) + new_name} names)",
             )
         return RiskCheck(True)
 
