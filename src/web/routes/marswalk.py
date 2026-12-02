@@ -245,7 +245,9 @@ def marswalk_page(request: Request):
             final_annual_pct = None
             if (run and run.final_return_pct is not None
                     and days >= ANNUAL_MIN_DAYS):
-                final_annual_pct = ((1 + run.final_return_pct / 100.0) ** (365.0 / days) - 1) * 100.0
+                base = 1 + run.final_return_pct / 100.0
+                # 2026-12-02: a wiped account (ai_crash −107%) gave a negative base → complex → 500 page
+                final_annual_pct = -100.0 if base <= 0 else (base ** (365.0 / days) - 1) * 100.0
             cards.append({
                 "regime": reg, "run": run, "chart": chart,
                 "is_forward": is_forward, "has_analog": has_analog,
