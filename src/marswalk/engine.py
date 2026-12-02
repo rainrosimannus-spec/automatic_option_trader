@@ -308,6 +308,7 @@ class Params:
     index_put_sigma_k: float = 2.0
     index_put_otm_floor: float = 0.01
     index_put_sigma_lookback: int = 20
+    index_put_sigma_source: str = "realized"   # 2026-12-02 (Rain): "min_implied" = min(σ20, prior-day VIX/100/√252); live yaml min_implied
     index_put_iv_mult: float = 1.0        # VIX × this = pricing IV (1.0 flat; real 0-2 DTE skew is richer)
     index_put_budget_pct: float = 0.20    # share of NLV committed as margin to the sleeve
     index_put_max_contracts: int = 500
@@ -2344,6 +2345,10 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         if params.index_put_enabled and not halted and prev_nlv > 0:
             idx_spot = idx_closes.get(d)
             sig = _idx_sigma(d)
+            if sig and params.index_put_sigma_source == "min_implied":
+                _v = vix_prev if vix_prev is not None else vix_now         # prior close = known at decision time
+                if _v:
+                    sig = min(sig, _v / 100.0 / (252 ** 0.5))
             vix_ok = (vix_now is None) or (vix_now <= params.index_put_vix_max)
             if idx_spot and sig and vix_ok and len(index_puts) < params.index_put_max_open:
                 i_d = dates.index(d)

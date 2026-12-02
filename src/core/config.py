@@ -597,6 +597,12 @@ class IndexPutConfig(BaseModel):
     strike_mode: str = "sigma"           # "sigma" | "delta" (delta = target_delta via BSM)
     sigma_k: float = 2.0
     sigma_lookback: int = 20             # daily closes for σ
+    # Rain 2026-12-02 (re-decided after the post-crash idle): "realized" = trailing σ20 (the model's live
+    # row); "min_implied" = min(realised σ20, VIX/100/√252), so a calm market after a crash is priced at
+    # today's VIX, not at the crash days still inside the 20-day window (sleeve idle 12-01 → ~12-18).
+    # scripts/xsp_afternoon_dte2_model.py smode "min": 14.9 %/yr DD 9.8 vs 14.7 / 9.6 realised; 9 vs 15
+    # bid-skips a year. Falls back to realised when no VIX reading is available.
+    sigma_source: str = "realized"
     otm_floor: float = 0.01
     target_delta: float = 0.10
     budget_pct: float = 0.30             # share of NLV committed as initial margin to the sleeve

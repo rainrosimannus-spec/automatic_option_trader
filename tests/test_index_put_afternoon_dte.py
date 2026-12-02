@@ -74,3 +74,21 @@ def test_scan_prices_the_afternoon_expiry_and_widens_the_strike(monkeypatch):
     want = ip.index_put_strike(700.0, 0.01, dte=2, sigma_k=2.0, otm_floor=0.01)   # 2σ√2 ≈ 2.83% → 680
     assert seen["strike"] == want == 680.0
     assert seen["strike"] < ip.index_put_strike(700.0, 0.01, dte=1, sigma_k=2.0, otm_floor=0.01)
+
+
+def test_strike_sigma_source():
+    """Rain 2026-12-02: min(realised, VIX-implied); realised when VIX missing or source realized."""
+    from src.strategy.index_puts import strike_sigma, implied_daily_sigma
+    assert abs(implied_daily_sigma(19.0) - 0.19 / 252 ** 0.5) < 1e-9
+    assert implied_daily_sigma(None) is None and implied_daily_sigma(0) is None
+    assert strike_sigma(0.020, 19.0, "realized") == 0.020
+    assert abs(strike_sigma(0.020, 19.0, "min_implied") - 0.011968) < 1e-5    # crash window → VIX wins
+    assert strike_sigma(0.008, 19.0, "min_implied") == 0.008                  # calm window → realised wins
+    assert strike_sigma(0.020, None, "min_implied") == 0.020                  # no VIX → realised
+    assert strike_sigma(None, 19.0, "min_implied") is None
+    assert IndexPutConfig().sigma_source == "realized"
+
+
+def test_live_yaml_pins_min_implied():
+    from src.core.config import get_settings
+    assert get_settings().index_puts.sigma_source == "min_implied"

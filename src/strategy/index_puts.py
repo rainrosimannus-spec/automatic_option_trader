@@ -47,6 +47,25 @@ def daily_sigma(closes: list[float], lookback: int = 20) -> Optional[float]:
     return (sum((r - mu) ** 2 for r in rets) / len(rets)) ** 0.5
 
 
+def implied_daily_sigma(vix: Optional[float]) -> Optional[float]:
+    """VIX (annualised %, e.g. 19.0) → daily σ: VIX/100/√252. None when no reading."""
+    if vix is None or vix <= 0:
+        return None
+    return float(vix) / 100.0 / (252 ** 0.5)
+
+
+def strike_sigma(realized: Optional[float], vix: Optional[float], source: str = "realized") -> Optional[float]:
+    """σ that sets the short strike (Rain 2026-12-02). "realized": trailing σ20. "min_implied":
+    min(realised, VIX-implied) so a post-crash lull is priced at today's VIX rather than at the crash
+    days still inside the window; falls back to realised when VIX is unavailable."""
+    if realized is None:
+        return None
+    if (source or "realized") != "min_implied":
+        return realized
+    imp = implied_daily_sigma(vix)
+    return realized if imp is None else min(realized, imp)
+
+
 def index_put_strike(spot: float, sigma: float, *, dte: int, sigma_k: float, otm_floor: float,
                      grid: float = 1.0) -> float:
     """spot × (1 − max(otm_floor, sigma_k × σ × √DTE)), rounded DOWN to the strike grid."""
@@ -424,10 +443,18 @@ class IndexPutSeller:
                 log.warning("index_put_no_spot", symbol=self.cfg.symbol)
                 return None
             closes = get_price_history("SPY", int(self.cfg.sigma_lookback * 1.6) + 15) or []
-            sigma = daily_sigma(closes, self.cfg.sigma_lookback)
-            if sigma is None:
+            sigma_realized = daily_sigma(closes, self.cfg.sigma_lookback)
+            if sigma_realized is None:
                 log.warning("index_put_no_sigma", bars=len(closes))
                 return None
+            try:
+                vix_now = getattr(self.risk.get_regime(), "vix", None) if self.risk else None
+            except Exception:
+                vix_now = None
+            sigma = strike_sigma(sigma_realized, vix_now, getattr(self.cfg, "sigma_source", "realized"))
+            if sigma != sigma_realized:
+                log.info("index_put_sigma_implied_used", realized=round(sigma_realized, 5), used=round(sigma, 5),
+                         vix=vix_now, source=self.cfg.sigma_source)
             exps, strikes, _cid = get_index_option_params(self.cfg.symbol, self.cfg.exchange)
             dte = self.dte_for()
             expiry = pick_expiry(exps, date.today(), dte)
