@@ -253,6 +253,49 @@ def unsettled_expiries(rows: list[dict], today_yyyymmdd: str) -> list[str]:
     return sorted(e for e in have - done if e < today_yyyymmdd)
 
 
+def third_friday(y: int, m: int) -> date:
+    d = date(y, m, 1)
+    return d + timedelta(days=(4 - d.weekday()) % 7 + 14)
+
+
+def pick_monthly_expiry(expirations: list[str], today: date, min_dte: int = 7) -> Optional[str]:
+    """The CBOE PUT roll: this month's 3rd Friday unless it is closer than `min_dte` calendar days (then
+    next month's). Returns the listed expiry on that Friday, or the nearest listed one up to 3 days
+    earlier (a holiday Friday lists Thursday). None when the chain has nothing there."""
+    tf = third_friday(today.year, today.month)
+    if (tf - today).days < min_dte:
+        y, m = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+        tf = third_friday(y, m)
+    lo, hi = (tf - timedelta(days=3)).strftime("%Y%m%d"), tf.strftime("%Y%m%d")
+    cands = [e for e in expirations if lo <= e <= hi]
+    return max(cands) if cands else None
+
+
+def atm_strike(spot: float, strikes: list[float] | None) -> float:
+    """Highest listed strike at or below spot (PUT methodology); 1-point grid when the chain is unknown."""
+    if strikes:
+        below = [k for k in strikes if k <= spot]
+        if below:
+            return float(max(below))
+    return float(int(spot))
+
+
+def contracts_cash_secured(nlv: float, strike: float, notional_mult: float = 1.0, max_contracts: int = 50) -> int:
+    """Fully collateralised sizing: notional_mult × NLV / (strike × 100), whole contracts, capped."""
+    if not nlv or nlv <= 0 or not strike or strike <= 0:
+        return 0
+    return max(0, min(int(notional_mult * nlv / (strike * 100.0)), int(max_contracts)))
+
+
+def monthly_roll_slot_free(expiry: Optional[str], today: date, now_et: datetime, afternoon_from_et: str = "12:00") -> bool:
+    """A monthly put expiring TODAY no longer blocks the next sale once the afternoon scan runs: it settles
+    at tonight's close, and the PUT index sells the new month on expiry day too."""
+    if not expiry or expiry != today.strftime("%Y%m%d"):
+        return False
+    hh, mm = [int(x) for x in str(afternoon_from_et or "12:00").split(":")]
+    return (now_et.hour, now_et.minute) >= (hh, mm)
+
+
 def pick_expiry(expirations: list[str], today: date, dte: int) -> Optional[str]:
     """The expiry `dte` trading days out (Mon-Fri; holidays ignored — the chain only lists
     real expiries, so the next listed one at/after the target date is taken)."""
@@ -331,6 +374,11 @@ class IndexPutSeller:
         self.cfg = get_settings().index_puts
         self.risk = risk
 
+    @property
+    def monthly(self) -> bool:
+        """PUT-index shape (mode monthly_atm) — read from cfg each time so tests that swap cfg see it."""
+        return str(getattr(self.cfg, "mode", "spread") or "spread") == "monthly_atm"
+
     # -- state helpers
     def _open_positions(self, db) -> list[Position]:
         return db.query(Position).filter(
@@ -358,8 +406,12 @@ class IndexPutSeller:
             return False, f"session: {sess_why}"
         if self.risk is None:
             return True, ""
-        for name in ("check_vix_gate", "check_daily_circuit_breaker", "check_intraday_loss",
-                     "check_margin_usage", "check_buying_power"):
+        # monthly_atm (PUT-index shape): no VIX ceiling, no breaker, no intraday halt — the index sells
+        # through every shock; only the account's buying power can stop it
+        gates = ("check_buying_power",) if self.monthly else (
+            "check_vix_gate", "check_daily_circuit_breaker", "check_intraday_loss",
+            "check_margin_usage", "check_buying_power")
+        for name in gates:
             fn = getattr(self.risk, name, None)
             if fn is None:
                 continue
@@ -374,7 +426,7 @@ class IndexPutSeller:
             vix = self.risk.get_regime().vix if hasattr(self.risk, "get_regime") else None
         except Exception:
             vix = None
-        if vix is not None and vix > self.cfg.vix_max:
+        if not self.monthly and vix is not None and vix > self.cfg.vix_max:
             return False, f"VIX {vix:.1f} > {self.cfg.vix_max}"
         return True, ""
 
@@ -427,6 +479,8 @@ class IndexPutSeller:
             # which gate would have stopped it, so a breaker week still produces data
             blocked_by = why
             log.info("index_put_scan_gate_would_block", reason=why)
+        if self.monthly:
+            return self._scan_monthly(blocked_by)
         from src.broker.market_data import (get_index_spot, get_index_option_params,
                                             get_index_option_quote)
         from src.broker.orders import get_whatif_margin_index, sell_index_put, buy_index_put_open
@@ -593,6 +647,74 @@ class IndexPutSeller:
             db.add(Position(symbol=self.cfg.symbol, status=PositionStatus.OPEN, position_type=POSITION_TYPE,
                             strike=strike, expiry=expiry, entry_premium=net_credit, cost_basis=wing,
                             wheel_exit_mode=False, quantity=qty, total_premium_collected=net_credit * 100 * qty,
+                            realized_pnl=0.0, unrealized_pnl=0.0, is_wheel=False, opened_at=now))
+            db.commit()
+            log.info("index_put_sold", order_id=trade.order.orderId, **decision)
+            return decision
+
+    def _scan_monthly(self, blocked_by: Optional[str]) -> dict | None:
+        """PUT-index shape (Rain 2026-12-04): one ATM put, this/next month's 3rd Friday, contracts =
+        monthly_notional_mult × NLV / (strike × 100). No wing, no stop, no cut, no VIX gate, no worst-case
+        clamp (the instrument IS 1× the account by design — the −37% drawdown was accepted when chosen)."""
+        from src.broker.market_data import get_index_spot, get_index_option_params, get_index_option_quote
+        from src.broker.orders import sell_index_put
+        import pytz
+        now_et = datetime.now(pytz.timezone("US/Eastern"))
+        today = date.today()
+        with get_db() as db:
+            still_open = [p for p in self._open_positions(db)
+                          if not monthly_roll_slot_free(p.expiry, today, now_et, getattr(self.cfg, "afternoon_from_et", "12:00"))]
+            if still_open:
+                log.info("index_put_monthly_position_open",
+                         open=[(p.strike, p.expiry, p.quantity) for p in still_open])
+                return None
+            spot = get_index_spot(self.cfg.symbol, self.cfg.exchange)
+            if not spot:
+                log.warning("index_put_no_spot", symbol=self.cfg.symbol)
+                return None
+            exps, strikes, _cid = get_index_option_params(self.cfg.symbol, self.cfg.exchange)
+            expiry = pick_monthly_expiry(exps, today, int(getattr(self.cfg, "monthly_min_dte", 7) or 7))
+            if not expiry:
+                log.warning("index_put_no_monthly_expiry", have=len(exps))
+                return None
+            strike = atm_strike(spot, strikes)
+            bid, ask, con_id = get_index_option_quote(self.cfg.symbol, expiry, strike, "P",
+                                                      self.cfg.exchange, self.cfg.trading_class)
+            if not bid or bid < self.cfg.min_bid:
+                log.info("index_put_bid_too_small", strike=strike, expiry=expiry, bid=bid)
+                return None
+            nlv = self._nlv()
+            if not nlv:
+                return None
+            mult = float(getattr(self.cfg, "monthly_notional_mult", 1.0) or 1.0)
+            qty = contracts_cash_secured(nlv, strike, mult, self.cfg.max_contracts)
+            dte = (datetime.strptime(expiry, "%Y%m%d").date() - today).days
+            decision = {
+                "mode": "monthly_atm", "symbol": self.cfg.symbol, "expiry": expiry, "dte_calendar": dte,
+                "strike": strike, "spot": round(spot, 2), "otm_pct": round((1 - strike / spot) * 100, 2),
+                "bid": bid, "ask": ask, "nlv": round(nlv, 0), "notional_mult": mult,
+                "notional": round(strike * 100 * qty, 0), "qty": qty, "dry_run": self.cfg.dry_run,
+                "blocked_by": blocked_by,
+            }
+            if qty <= 0:
+                log.info("index_put_no_budget", **decision)
+                return decision
+            if self.cfg.dry_run or blocked_by:
+                log.info("index_put_DRY_RUN_would_sell", **decision)
+                return decision
+            trade = sell_index_put(self.cfg.symbol, expiry, strike, qty, bid,
+                                   self.cfg.exchange, self.cfg.trading_class, con_id)
+            if not trade:
+                return decision
+            now = datetime.utcnow()
+            db.add(Trade(position_id=None, symbol=self.cfg.symbol, trade_type=TradeType.SELL_PUT,
+                         strike=strike, expiry=expiry, premium=bid, quantity=qty, fill_price=bid,
+                         commission=0.0, order_id=trade.order.orderId, order_status=OrderStatus.SUBMITTED,
+                         bid_at_entry=bid, ask_at_entry=ask, mid_at_entry=(bid + ask) / 2 if ask else bid,
+                         notes=f"index_put monthly_atm: spot {spot:.2f} atm {strike} x{mult:g} NLV"))
+            db.add(Position(symbol=self.cfg.symbol, status=PositionStatus.OPEN, position_type=POSITION_TYPE,
+                            strike=strike, expiry=expiry, entry_premium=bid, cost_basis=None,
+                            wheel_exit_mode=False, quantity=qty, total_premium_collected=bid * 100 * qty,
                             realized_pnl=0.0, unrealized_pnl=0.0, is_wheel=False, opened_at=now))
             db.commit()
             log.info("index_put_sold", order_id=trade.order.orderId, **decision)

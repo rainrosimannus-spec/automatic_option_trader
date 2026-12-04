@@ -513,6 +513,15 @@ def _shadow_stats() -> dict:
         return {"on": False, "sold": 0, "settled": 0, "itm": 0, "net": 0}
 
 
+def _index_put_mode() -> str:
+    """'spread' (1-3 DTE spread sleeve) or 'monthly_atm' (PUT-index shape, Rain 2026-12-04)."""
+    try:
+        from src.core.config import get_settings as _gs
+        return str(getattr(_gs().index_puts, "mode", "spread") or "spread")
+    except Exception:
+        return "spread"
+
+
 def _index_puts_on() -> bool:
     """Phase 2 chip state: sleeve enabled AND out of dry-run."""
     try:
@@ -785,6 +794,8 @@ def dashboard(request: Request):
         # Cash parking (FX treasury: EUR→XEON / USD→XFFE, USD debit auto-close)
         "parking": parking,
         "index_puts_on": _index_puts_on(),
+        "index_put_mode": _index_put_mode(),
+        "put_selling_on": bool(getattr(get_settings().strategy, "put_selling_enabled", True)),
         "shadow": _shadow_stats(),
         "sleeve_pnl": sleeve_pnl,
         # Performance chart

@@ -118,6 +118,9 @@ class StrategyConfig(BaseModel):
     earnings_avoid_days: int = 3
     # Wheel
     wheel_enabled: bool = True
+    # Rain 2026-12-04: master switch for NEW single-name put sales (the wheel keeps managing lots it
+    # already holds). False = the PUT-style index sleeve is the only seller (scripts/switch_options_mode.py).
+    put_selling_enabled: bool = True
     cc_dte_min: int = 1
     cc_dte_max: int = 7
     cc_delta_min: float = 0.35
@@ -586,6 +589,16 @@ class IndexPutConfig(BaseModel):
     and size it WOULD sell; flip dry_run after reading a few of those lines."""
     enabled: bool = False
     dry_run: bool = True                 # log the would-be order, place nothing
+    # Rain 2026-12-04 — two sleeve shapes, switched with scripts/switch_options_mode.py:
+    #   "spread"      the 1-3 DTE 2σ put spread with wing, cut, VIX ceiling (everything below applies)
+    #   "monthly_atm" the CBOE PUT-index shape: ONE at-the-money put per month, rolled on the 3rd Friday
+    #                 (IBKR: XSP 3rd-Friday contracts trade to the Friday close), fully cash-collateralised
+    #                 (contracts = monthly_notional_mult × NLV / (strike × 100)), no wing, no stop, no VIX
+    #                 gate, no sell-off cut, sold through every shock. Real record 1996-2026: 8.4%/yr,
+    #                 max DD −37%, worst year 2008 −27% (scripts/put_index_replication.py reproduces it).
+    mode: str = "spread"
+    monthly_notional_mult: float = 1.0   # 1.0 = cash-secured; 1.5 ≈ 10.6%/yr with a −52% drawdown
+    monthly_min_dte: int = 7             # roll into NEXT month's 3rd Friday when this month's is closer than this
     symbol: str = "XSP"                  # XSP = SPX/10, $100 multiplier, CBOE, PM-settled
     exchange: str = "CBOE"
     trading_class: str = "XSP"

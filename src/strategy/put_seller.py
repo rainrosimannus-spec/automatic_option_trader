@@ -48,6 +48,11 @@ class PutSeller:
         Returns list of symbols where puts were sold/suggested.
         """
         market_label = market or "ALL"
+        if not getattr(self.cfg, "put_selling_enabled", True):
+            # Rain 2026-12-04: the PUT-style index sleeve is the only seller; lots already held keep
+            # their covered calls, stops and unwinds (wheel_enabled untouched)
+            log.info("put_scan_disabled_by_config", market=market_label)
+            return []
         log.info("put_scan_started", market=market_label)
         traded: list[str] = []
 

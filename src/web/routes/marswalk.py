@@ -113,7 +113,22 @@ def _build_params(form: dict) -> Params:
         worst_case_stock_gap=wc.stock_gap,
         worst_case_index_gap=wc.index_gap,
         worst_case_index_carve_out_pct=wc.index_carve_out_pct,
+        # Rain 2026-12-04: when the live sleeve runs the PUT-index shape, the page runs it too
+        # (monthly ATM, cash-secured, no rules); the wheel is off on the page iff new puts are off live
+        **_index_sleeve_params(),
     )
+
+
+def _index_sleeve_params() -> dict:
+    ip = getattr(get_settings(), "index_puts", None)
+    if not ip or str(getattr(ip, "mode", "spread")) != "monthly_atm" or not ip.enabled:
+        return {}
+    return dict(index_put_enabled=True, index_put_expiry_mode="monthly", index_put_strike_mode="atm",
+                index_put_strike_step=1.0, index_put_sizing="cash_secured",
+                index_put_notional_mult=float(getattr(ip, "monthly_notional_mult", 1.0) or 1.0),
+                index_put_max_open=1, index_put_vix_max=999.0, index_put_stop_mult=0.0,
+                index_put_spread_enabled=False, index_put_selloff_cut_pct=0.0, index_put_selloff_pause_pct=0.0,
+                index_put_only=not bool(getattr(get_settings().strategy, "put_selling_enabled", True)))
 
 
 def _active_triggers() -> dict:
