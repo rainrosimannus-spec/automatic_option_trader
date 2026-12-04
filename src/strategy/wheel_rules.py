@@ -177,3 +177,14 @@ def in_us_opening_window(now_et, minutes: int) -> bool:
         return False
     secs = now_et.hour * 3600 + now_et.minute * 60 + now_et.second
     return 9 * 3600 + 30 * 60 <= secs < 9 * 3600 + 30 * 60 + int(minutes) * 60
+
+
+def cc_write_blocked_by_stop(mid: float | None, assign_strike: float | None, stop_pct: float,
+                             enabled: bool = True) -> bool:
+    """2026-12-04 (MSFT): the CC writer wrote a fresh 487.5C at 10:00 on a lot already 10% under its
+    assignment strike; the stop sold the lot at 10:05 and left the call naked. Never write a call on a
+    lot the stop is going to sell: blocked while the stop predicate already holds. MarsWalk runs its
+    stop section (2e) before its CC writes on the same day, so this is the live mirror of that order."""
+    if not enabled:
+        return False
+    return stop_loss_triggered(mid, assign_strike, stop_pct)

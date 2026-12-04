@@ -22,7 +22,7 @@ from src.core.logger import get_logger
 from src.strategy.screener import screen_calls
 from src.strategy.risk import RiskManager
 from src.strategy.universe import UniverseManager
-from src.strategy.wheel_rules import stop_loss_triggered, effective_stop_pct
+from src.strategy.wheel_rules import stop_loss_triggered, effective_stop_pct, cc_write_blocked_by_stop
 from src.strategy.lot_sale import sale_limit, reprice_decision, LIQUIDATION_SOURCES_ALL
 
 log = get_logger(__name__)
@@ -219,6 +219,55 @@ def _liquidation_in_flight(db, symbol: str) -> bool:
         TradeSuggestion.status == "submitted",
         TradeSuggestion.created_at >= today_start,
     ).count() > 0
+
+
+def _ibkr_short_calls(symbol: str) -> list[dict] | None:
+    """Short CALL contracts IBKR holds on `symbol` right now: [{expiry, strike, qty, avg_cost}].
+    None when the read fails — callers fail CLOSED (never sell shares with the call side unverified).
+
+    2026-12-04 MSFT: the stop sold the lot 5 min after the writer had sold a fresh 487.5C. The DB
+    `covered_call` row is created by the 15-min position sync, so the DB read "no call" and the
+    stop left a naked short call. IBKR's own position list is the truth the sale must check."""
+    try:
+        from src.broker.account import get_option_positions
+        items = get_option_positions()
+    except Exception as e:
+        log.warning("ibkr_option_positions_unavailable", symbol=symbol, error=str(e))
+        return None
+    out: list[dict] = []
+    for p in items or []:
+        c = p.contract
+        if c.symbol != symbol or getattr(c, "right", "") != "C" or p.position >= 0:
+            continue
+        out.append({"expiry": c.lastTradeDateOrContractMonth, "strike": float(c.strike),
+                    "qty": int(abs(p.position)), "avg_cost": float(getattr(p, "averageCost", 0.0) or 0.0)})
+    return out
+
+
+def reconcile_short_calls(db, symbol: str, open_calls: list, ibkr_calls: list[dict] | None):
+    """Make the DB's open covered_call rows agree with IBKR's short calls BEFORE a lot sale.
+    Every IBKR short call missing from the DB (sold this quarter-hour, not yet synced) gets its
+    row booked here so the buyback loop sees it. Returns the full list to buy back, or None when
+    IBKR could not be read (fail closed: the caller keeps the lot and retries next pass)."""
+    if ibkr_calls is None:
+        return None
+    result = list(open_calls)
+    for c in ibkr_calls:
+        if any(str(p.expiry) == str(c["expiry"]) and abs(float(p.strike or 0) - c["strike"]) < 1e-6
+               for p in result):
+            continue
+        prem = c["avg_cost"] / 100.0
+        pos = Position(symbol=symbol, status=PositionStatus.OPEN, position_type="covered_call",
+                       strike=c["strike"], expiry=c["expiry"], entry_premium=prem, quantity=c["qty"],
+                       total_premium_collected=prem * c["qty"] * 100, is_wheel=True,
+                       opened_at=datetime.utcnow())
+        db.add(pos)
+        db.flush()
+        log.warning("short_call_booked_from_ibkr_before_sale", symbol=symbol, strike=c["strike"],
+                    expiry=c["expiry"], qty=c["qty"],
+                    note="IBKR shows a short call the DB had not synced yet — booked, will be bought back first")
+        result.append(pos)
+    return result
 
 
 def reprice_lot_sales(db, currency: str = "USD") -> dict[str, str]:
@@ -865,6 +914,39 @@ class WheelManager:
             log.warning("wheel_stop_spy_regime_unavailable", error=str(e))
             return None
 
+    def _stop_pending(self, db, symbol: str, lots_needed: int, rc) -> bool:
+        """True when the assigned-lot stop already holds on this lot's live mid (so the next stop
+        pass, ≤ 30 min away, will sell it). The CC writer skips such a lot. USD lots only — the
+        stop itself skips foreign lots. Fail-open on missing data: no quote → write as before."""
+        if not getattr(rc, "wheel_stop_loss_enabled", False):
+            return False
+        currency = self.universe.get_currency(symbol) or "USD"
+        if currency != "USD":
+            return False
+        strike = _assignment_strike(db, symbol, lots_needed)
+        if not strike:
+            return False
+        try:
+            from src.broker.market_data import get_stock_live_quote
+            quote = get_stock_live_quote(symbol, "SMART", currency)
+        except Exception as e:
+            log.warning("cc_stop_pending_quote_error", symbol=symbol, error=str(e))
+            return False
+        if not quote:
+            return False
+        bid, ask, _last = quote
+        mid = (bid + ask) / 2 if bid and ask else 0.0
+        stop_pct = effective_stop_pct(float(rc.wheel_stop_loss_pct),
+                                      float(getattr(rc, "wheel_stop_bear_pct", 0.0) or 0.0),
+                                      self._spy_below_ma200(),
+                                      enabled=bool(getattr(rc, "wheel_stop_bear_enabled", False)))
+        hit = cc_write_blocked_by_stop(mid, strike, stop_pct)
+        if hit:
+            log.info("covered_call_skipped_stop_pending", symbol=symbol, mid=round(mid, 2),
+                     assignment_strike=strike, stop_pct=stop_pct,
+                     note="lot is at/under its stop line — the stop pass sells it, no new call")
+        return hit
+
     def check_stop_loss(self) -> list[str]:
         """Assigned-lot STOP (Rain, 2026-11-04): sell a wheel lot outright once its live mid is
         `wheel_stop_loss_pct` (8%) or more below the share-weighted assignment strike.
@@ -975,6 +1057,14 @@ class WheelManager:
                     Position.status == PositionStatus.OPEN,
                     Position.position_type == "covered_call",
                 ).all()
+                # IBKR truth (2026-12-04 MSFT): a call sold minutes ago has no DB row until the
+                # 15-min sync — book it from the broker's position list, or refuse to sell the
+                # shares at all when that list cannot be read.
+                open_calls = reconcile_short_calls(db, symbol, open_calls, _ibkr_short_calls(symbol))
+                if open_calls is None:
+                    log.warning("wheel_stop_skip_calls_unverified", symbol=symbol,
+                                note="IBKR option positions unreadable — lot kept, retry next pass")
+                    continue
                 all_filled = True
                 if open_calls:
                     stock = self.universe.get_stock(symbol)
@@ -1169,6 +1259,10 @@ class WheelManager:
                         log.info("covered_call_deferred_fresh_lot", symbol=symbol, opened_at=str(newest),
                                  note="no call until the lot has been through one pre-market exit window")
                         continue
+                # 2026-12-04 (MSFT): never write a call on a lot the stop is about to sell — the sim
+                # runs its stop section before its CC writes; this is the live mirror of that order.
+                if self._stop_pending(db, symbol, lots_needed, risk_cfg):
+                    continue
                 try:
                     result = self._write_call(db, stock_pos, contracts=lots_to_cover, crash_active=crash_active)
                     if result:
