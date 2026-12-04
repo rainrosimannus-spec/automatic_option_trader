@@ -307,7 +307,36 @@ def _cc_sweep_may_cancel(trade) -> bool:
     action = str(getattr(getattr(trade, "order", None), "action", "") or "").upper()
     if action == "BUY":
         return False
+    # 2026-12-04 XSP: the 10:00 CC pass started the second the 10:10 index scan had placed its
+    # short leg (wing already filled) and swept that SELL → three orphan long wings, no credit.
+    # The index sleeve's orders are never this sweep's business, and nothing placed within the
+    # last CC_SWEEP_MIN_AGE_S can be "last scan's stale order" either.
+    symbol = str(getattr(getattr(trade, "contract", None), "symbol", "") or "").upper()
+    try:
+        idx_symbol = str(get_settings().index_puts.symbol or "").upper()
+    except Exception:
+        idx_symbol = "XSP"
+    if symbol and symbol == (idx_symbol or "XSP"):
+        return False
+    placed = _order_placed_at(trade)
+    if placed is not None and (datetime.now(pytz.UTC) - placed).total_seconds() < CC_SWEEP_MIN_AGE_S:
+        return False
     return True
+
+
+CC_SWEEP_MIN_AGE_S = 120.0
+
+
+def _order_placed_at(trade):
+    """UTC time the order was placed, from ib_insync's trade log (first entry); None if unknown."""
+    try:
+        entries = getattr(trade, "log", None) or []
+        t = getattr(entries[0], "time", None) if entries else None
+        if t is None:
+            return None
+        return t if t.tzinfo else t.replace(tzinfo=pytz.UTC)
+    except Exception:
+        return None
 
 
 def _catchup_monthly_screen_if_still_needed(portfolio_cfg):

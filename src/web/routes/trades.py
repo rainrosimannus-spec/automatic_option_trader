@@ -8,7 +8,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from src.web.template_engine import templates
 from src.core.database import get_db
-from src.core.models import Trade
+from src.core.models import Trade, Position
 
 router = APIRouter()
 
@@ -22,9 +22,17 @@ def list_trades(request: Request, limit: int = Query(100, ge=1, le=1000)):
             .limit(limit)
             .all()
         )
+        # 2026-12-04 (Rain): the XSP wing BUYs rendered as "Buy Put (Close)" and read like buybacks of
+        # the previous day's puts. Key the index sleeve's legs so the page can label them.
+        wing_keys = {(p.symbol, p.strike, p.expiry) for p in
+                     db.query(Position).filter(Position.position_type == "index_put_wing").all()}
+        index_keys = {(p.symbol, p.strike, p.expiry) for p in
+                      db.query(Position).filter(Position.position_type == "index_put").all()}
     return templates.TemplateResponse("trades.html", {
         "request": request,
         "trades": trade_list,
+        "wing_keys": wing_keys,
+        "index_keys": index_keys,
     })
 
 

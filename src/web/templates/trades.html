@@ -37,8 +37,17 @@
                 <td class="py-3 px-4 text-gray-400">{{ t.created_at.strftime('%m/%d %H:%M') if t.created_at else '—' }}</td>
                 <td class="py-3 px-4 font-medium text-white">{{ t.symbol }}</td>
                 <td class="py-3 px-4">
-                    {% if t.trade_type.value == 'sell_put' %}
+                    {% set _leg = (t.symbol, t.strike, t.expiry) %}
+                    {% if t.trade_type.value == 'sell_put' and _leg in (wing_keys or []) %}
+                        <span class="text-blue-300">Wing settled</span>
+                    {% elif t.trade_type.value == 'sell_put' and _leg in (index_keys or []) %}
+                        <span class="text-blue-400">Sell Put (XSP spread)</span>
+                    {% elif t.trade_type.value == 'sell_put' %}
                         <span class="text-blue-400">Sell Put</span>
+                    {% elif t.trade_type.value == 'buy_put' and _leg in (wing_keys or []) %}
+                        <span class="text-blue-300">Buy Put (Wing, open)</span>
+                    {% elif t.trade_type.value == 'buy_put' and _leg in (index_keys or []) %}
+                        <span class="text-blue-300">Spread settled</span>
                     {% elif t.trade_type.value == 'buy_put' %}
                         <span class="text-blue-300">Buy Put (Close)</span>
                     {% elif t.trade_type.value == 'sell_call' %}
