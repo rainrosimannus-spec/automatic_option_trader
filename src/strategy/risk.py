@@ -213,7 +213,8 @@ class MarketRegime:
     spy_ma50: float | None = None                  # 50-day SMA (slower trend filter)
     spy_distance_below_ma50: float | None = None   # + when below MA50, - when above
     spy_ma200: float | None = None                  # 200-day SMA (bear-market gate)
-    spy_distance_below_ma200: float | None = None   # + when below MA200, - when above
+    spy_distance_below_ma200: float | None = None   # + when below MA200, - when above (live bar)
+    spy_distance_below_ma200_close: float | None = None   # same on the last COMPLETED close (stop flag, Rain 2026-12-04)
     spy_price: float | None = None
     eu_bullish: bool | None = None   # FEZ (Euro Stoxx 50 ETF)
     eu_price: float | None = None
@@ -288,6 +289,7 @@ class RiskManager:
                     regime.spy_distance_below_ma50 = spy_data.get("distance_below_ma50")
                     regime.spy_ma200 = spy_data.get("ma200")
                     regime.spy_distance_below_ma200 = spy_data.get("distance_below_ma200")
+                    regime.spy_distance_below_ma200_close = spy_data.get("distance_below_ma200_close")
                     regime.spy_price = spy_data["spy_price"]
             except Exception as e:
                 log.warning("spy_ma_fetch_error", error=str(e))

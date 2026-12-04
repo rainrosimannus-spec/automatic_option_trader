@@ -904,11 +904,12 @@ class WheelManager:
         return True
 
     def _spy_below_ma200(self) -> bool | None:
-        """True/False when the risk module knows where SPY closed against its 200-day average,
-        None when it does not (the stop then stays at its base distance)."""
+        """True/False when the risk module knows where SPY last CLOSED against its 200-day average
+        (prior completed close — Rain 2026-12-04, after the live-bar flag flipped 20%→10% between the
+        09:35 and 10:05 passes), None when it does not (the stop then stays at its base distance)."""
         try:
             regime = self.risk.get_regime() if self.risk is not None else None
-            dist = getattr(regime, "spy_distance_below_ma200", None) if regime is not None else None
+            dist = getattr(regime, "spy_distance_below_ma200_close", None) if regime is not None else None
             return None if dist is None else bool(dist > 0)
         except Exception as e:
             log.warning("wheel_stop_spy_regime_unavailable", error=str(e))

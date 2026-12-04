@@ -158,11 +158,11 @@ def test_stop_check_reads_the_spy_regime_from_the_risk_module():
     from types import SimpleNamespace
     from src.strategy.wheel import WheelManager
     wm = WheelManager.__new__(WheelManager)
-    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200=0.022))
+    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200_close=0.022, spy_distance_below_ma200=-0.1))
     assert wm._spy_below_ma200() is True
-    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200=-0.05))
+    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200_close=-0.05, spy_distance_below_ma200=0.1))
     assert wm._spy_below_ma200() is False
-    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200=None))
+    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200_close=None, spy_distance_below_ma200=0.1))
     assert wm._spy_below_ma200() is None
     wm.risk = None
     assert wm._spy_below_ma200() is None

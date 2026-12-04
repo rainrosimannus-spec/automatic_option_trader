@@ -16,6 +16,7 @@ Both are side-effect-free so live (`wheel.py`, `profit_taker.py`) and the sim
 (`marswalk/engine.py`) judge the same arithmetic ([[live-marswalk-parity-rule]]).
 """
 from __future__ import annotations
+from datetime import time as _time
 
 
 def stop_loss_triggered(mark: float | None, assign_strike: float | None, stop_pct: float) -> bool:
@@ -188,3 +189,29 @@ def cc_write_blocked_by_stop(mid: float | None, assign_strike: float | None, sto
     if not enabled:
         return False
     return stop_loss_triggered(mid, assign_strike, stop_pct)
+
+
+def completed_closes(closes: list[float], last_bar_date, today_et, now_et_time) -> list[float]:
+    """Daily closes with today's PARTIAL bar removed (Rain 2026-12-04). IBKR's daily history carries the
+    live session as its last bar, so a "close vs 200-day" flag read at 10:05 ET moved with every tick:
+    SPY read 0.01% above its average at 09:35 and 0.56% below at 10:05, which turned the MSFT stop line
+    from 20% to 10% inside half an hour. The rule says "closes below": the last COMPLETED close counts.
+    The last bar is dropped only when it is dated today and the session has not closed (before 16:00 ET)."""
+    if not closes:
+        return []
+    try:
+        d = last_bar_date.date() if hasattr(last_bar_date, "date") and not hasattr(last_bar_date, "weekday") else last_bar_date
+        if hasattr(last_bar_date, "hour"):
+            d = last_bar_date.date()
+    except Exception:
+        d = last_bar_date
+    live_bar = (d == today_et) and (now_et_time < _time(16, 0))
+    return list(closes[:-1]) if live_bar and len(closes) > 1 else list(closes)
+
+
+def distance_below_ma(closes: list[float], period: int) -> float | None:
+    """(MA − last close) / MA over the last `period` closes; + when below. None when too short."""
+    if not closes or len(closes) < period or period <= 0:
+        return None
+    ma = sum(closes[-period:]) / float(period)
+    return (ma - closes[-1]) / ma if ma else None

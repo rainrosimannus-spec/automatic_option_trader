@@ -716,6 +716,19 @@ def get_spy_moving_averages(
                 return None
 
             closes = [bar.close for bar in bars]
+            _last_bar_date = getattr(bars[-1], "date", None)
+
+        # Rain 2026-12-04: the stop's bear flag must use the last COMPLETED close, not today's live bar.
+        try:
+            from src.strategy.wheel_rules import completed_closes, distance_below_ma
+            import pytz as _pytz
+            from datetime import datetime as _dt
+            _now_et = _dt.now(_pytz.timezone("US/Eastern"))
+            _done = completed_closes(closes, _last_bar_date, _now_et.date(), _now_et.time())
+            distance_below_ma200_close = distance_below_ma(_done, long_trend_period)
+        except Exception as _e:
+            log.warning("spy_ma200_prev_close_error", error=str(_e))
+            distance_below_ma200_close = None
 
         fast_ma = sum(closes[-fast_period:]) / fast_period
         slow_ma = sum(closes[-slow_period:]) / slow_period
@@ -749,6 +762,7 @@ def get_spy_moving_averages(
             ma200=round(ma200, 2) if ma200 is not None else None,
             distance_below_ma50=round(distance_below_ma50, 4) if distance_below_ma50 is not None else None,
             distance_below_ma200=round(distance_below_ma200, 4) if distance_below_ma200 is not None else None,
+            distance_below_ma200_close=round(distance_below_ma200_close, 4) if distance_below_ma200_close is not None else None,
             trend="bullish" if is_bullish else "bearish",
         )
 
@@ -759,6 +773,7 @@ def get_spy_moving_averages(
             "ma200": round(ma200, 2) if ma200 is not None else None,
             "distance_below_ma50": round(distance_below_ma50, 4) if distance_below_ma50 is not None else None,
             "distance_below_ma200": round(distance_below_ma200, 4) if distance_below_ma200 is not None else None,
+            "distance_below_ma200_close": round(distance_below_ma200_close, 4) if distance_below_ma200_close is not None else None,
             "spy_price": round(spy_price, 2),
             "is_bullish": is_bullish,
         }
