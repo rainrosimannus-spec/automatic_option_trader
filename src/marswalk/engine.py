@@ -329,6 +329,18 @@ class Params:
     index_put_selloff_cut_pct: float = 0.0
     index_put_selloff_cut_factor: float = 0.5
     index_put_selloff_pause_pct: float = 0.0
+    # PUT-index replication knobs (2026-12-04, Rain: "do the PUT-style sleeve in MarsWalk against the
+    # real index"). Defaults reproduce the XSP sleeve byte-for-byte. "monthly" = roll on the 3rd Friday
+    # (CBOE PUT methodology), "weekly" = next Friday (WPUT); "atm" = highest strike <= spot on the
+    # `index_put_strike_step` grid; "cash_secured" = notional_mult × NLV / (strike × 100) contracts,
+    # ignoring the margin / max-loss budgets; cash_yield_from_irx accrues the ^IRX 13-week T-bill
+    # yield on positive cash by calendar days (the PUT index earns T-bills on its collateral).
+    index_put_expiry_mode: str = "trading_days"   # trading_days | monthly | weekly
+    index_put_strike_mode: str = "sigma"          # sigma | atm
+    index_put_strike_step: float = 1.0            # 1 = XSP grid, 5 = SPX grid
+    index_put_sizing: str = "margin"              # margin | cash_secured
+    index_put_notional_mult: float = 1.0          # cash_secured: 1.0 = fully collateralised
+    cash_yield_from_irx: bool = False
     # ── SPY tail hedge (mirror of live src/strategy/hedge.py, 2026-11-07 sweep) ──
     # One rolling long put on the index series (^IDX = SPY): strike spot × (1 − otm), target
     # DTE, rolled (sold at bid) at/below roll_dte, settled at the close at expiry. Budget =
@@ -567,6 +579,27 @@ class _CfgShim:
         if name in otm and otm[name] is not None:
             return otm[name]
         return getattr(object.__getattribute__(self, "_base"), name)
+
+
+def _third_friday(y: int, m: int) -> date:
+    d = date(y, m, 1)
+    return d + timedelta(days=(4 - d.weekday()) % 7 + 14)
+
+
+def _next_expiry_index(dates: list, i_d: int, mode: str) -> int:
+    """Index into `dates` of the next listed expiry strictly after dates[i_d]: the 3rd Friday of the
+    month (monthly) or the next Friday (weekly), mapped to the last trading date on or before it
+    (a holiday Friday settles Thursday). Clamped to the last date of the window."""
+    d = dates[i_d]
+    if mode == "monthly":
+        tf = _third_friday(d.year, d.month)
+        if tf <= d:
+            y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+            tf = _third_friday(y, m)
+    else:
+        tf = d + timedelta(days=(4 - d.weekday()) % 7 or 7)
+    j = _bisect_right(dates, tf) - 1
+    return min(max(j, i_d + 1), len(dates) - 1)
 
 
 def _exp_date(expiry: str) -> date:
@@ -2361,14 +2394,22 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                 if _v:
                     sig = min(sig, _v / 100.0 / (252 ** 0.5))
             vix_ok = (vix_now is None) or (vix_now <= params.index_put_vix_max)
-            if idx_spot and sig and vix_ok and len(index_puts) < params.index_put_max_open:
+            _atm = params.index_put_strike_mode == "atm"
+            if idx_spot and (sig or _atm) and vix_ok and len(index_puts) < params.index_put_max_open:
                 i_d = dates.index(d)
-                exp_i = min(i_d + params.index_put_dte, len(dates) - 1)
+                if params.index_put_expiry_mode in ("monthly", "weekly"):
+                    exp_i = _next_expiry_index(dates, i_d, params.index_put_expiry_mode)
+                else:
+                    exp_i = min(i_d + params.index_put_dte, len(dates) - 1)
                 if exp_i > i_d:
                     exp_d = dates[exp_i]
-                    otm = max(params.index_put_otm_floor,
-                              params.index_put_sigma_k * sig * (params.index_put_dte ** 0.5))
-                    strike = float(int(idx_spot * (1.0 - otm)))          # 1-point grid (XSP)
+                    if _atm:
+                        _step = params.index_put_strike_step or 1.0
+                        strike = float(int(idx_spot / _step) * _step)       # highest strike <= spot
+                    else:
+                        otm = max(params.index_put_otm_floor,
+                                  params.index_put_sigma_k * sig * (params.index_put_dte ** 0.5))
+                        strike = float(int(idx_spot * (1.0 - otm)))          # 1-point grid (XSP)
                     iv_idx = ((vix_now or 20.0) / 100.0) * params.index_put_iv_mult
                     prem = pricing.value_put(idx_spot, strike, exp_d.strftime("%Y%m%d"), d, iv_idx, 0.0)
                     bid = prem * 0.975                                     # half the 5% synthetic spread
@@ -2378,7 +2419,12 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         wing_ask = pricing.value_put_ask(idx_spot, wing_k, exp_d.strftime("%Y%m%d"),
                                                          d, iv_idx, 0.0)
                     net_credit = bid - wing_ask
-                    if wing_k is not None:
+                    if params.index_put_sizing == "cash_secured":
+                        # PUT-index sizing: notional = notional_mult × NLV, no budget arithmetic
+                        qty = int(params.index_put_notional_mult * prev_nlv / (strike * 100))
+                        ok = (net_credit >= params.index_put_min_net_credit) if wing_k is not None \
+                            else (bid * 100 >= params.index_put_commission * 2)
+                    elif wing_k is not None:
                         # defined risk: size by max loss per spread, not by margin budget
                         max_loss_pc = max((strike - wing_k) - net_credit, 0.01) * 100
                         budget = params.index_put_max_loss_pct * prev_nlv
@@ -2533,7 +2579,15 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         # Overnight cash-yield accrual (regime.cash_yield_annual). Credits cash
         # only when positive; doesn't penalize negative-cash margin debit.
         # Tomorrow's NLV will reflect this interest. None or 0 = no-op.
-        if daily_yield_rate > 0 and cash > 0:
+        if params.cash_yield_from_irx and cash > 0:
+            # T-bill yield on collateral by CALENDAR days to the next session (^IRX, % p.a.)
+            _irx = pv("^IRX", d)
+            if _irx and _irx[0] > 0:
+                _nd = dates[day_idx + 1] if day_idx + 1 < len(dates) else d + timedelta(days=1)
+                interest = cash * (_irx[0] / 100.0) * (_nd - d).days / 365.0
+                cash += interest
+                cash_yield_total += interest
+        elif daily_yield_rate > 0 and cash > 0:
             interest = cash * daily_yield_rate
             cash += interest
             cash_yield_total += interest

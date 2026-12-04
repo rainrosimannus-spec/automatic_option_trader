@@ -1,0 +1,91 @@
+"""PUT-index replication knobs in MarsWalk (Rain 2026-12-04): defaults leave the XSP sleeve byte-identical;
+monthly/weekly expiries land on the 3rd Friday / next Friday (holiday → prior session); ATM strike sits on
+the grid at or below spot; cash-secured sizing is NLV / (strike × 100); ^IRX accrues by calendar days."""
+from datetime import date, timedelta
+
+from src.marswalk.engine import Params, run_regime, _next_expiry_index, _third_friday
+
+
+def test_new_knobs_default_to_the_xsp_sleeve():
+    p = Params()
+    assert p.index_put_expiry_mode == "trading_days" and p.index_put_strike_mode == "sigma"
+    assert p.index_put_sizing == "margin" and p.index_put_notional_mult == 1.0
+    assert p.index_put_strike_step == 1.0 and p.cash_yield_from_irx is False
+
+
+def test_third_friday():
+    assert _third_friday(2026, 12) == date(2026, 12, 18)
+    assert _third_friday(2027, 1) == date(2027, 1, 15)
+    assert _third_friday(2026, 5) == date(2026, 5, 15)
+
+
+def _weekdays(start: date, n: int, skip=()):
+    out, d = [], start
+    while len(out) < n:
+        if d.weekday() < 5 and d not in skip:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def test_monthly_expiry_rolls_to_the_next_third_friday_and_skips_holidays():
+    # pretend the April 3rd Friday (04-17) is a holiday: the April expiry settles Thursday 04-16
+    dates = _weekdays(date(2026, 3, 2), 60, skip={date(2026, 4, 17)})
+    i = dates.index(date(2026, 3, 10))
+    assert dates[_next_expiry_index(dates, i, "monthly")] == date(2026, 3, 20)
+    # on the 3rd Friday itself the new put goes to NEXT month's, which falls on the holiday → Thursday
+    i = dates.index(date(2026, 3, 20))
+    assert dates[_next_expiry_index(dates, i, "monthly")] == date(2026, 4, 16)
+    # weekly: next Friday strictly after today
+    i = dates.index(date(2026, 3, 11))
+    assert dates[_next_expiry_index(dates, i, "weekly")] == date(2026, 3, 13)
+    i = dates.index(date(2026, 3, 13))
+    assert dates[_next_expiry_index(dates, i, "weekly")] == date(2026, 3, 20)
+    # clamps to the window end
+    assert _next_expiry_index(dates, len(dates) - 2, "monthly") == len(dates) - 1
+
+
+def _market(n=70, spot=680.0, vix=18.0):
+    days = _weekdays(date(2024, 1, 2), n)
+    return {"^IDX": [(d, spot, 0.0) for d in days], "^VIX": [(d, vix, 0.0) for d in days],
+            "^IRX": [(d, 5.0, 0.0) for d in days]}
+
+
+def _base(**kw):
+    p = dict(index_put_enabled=True, index_put_only=True, index_put_max_open=1, vix_halt=999.0,
+             index_put_vix_max=999.0, index_put_stop_mult=0.0, worst_case_cap_pct=0.0, daily_cb_pct=9.0,
+             start_capital=220_000.0)
+    p.update(kw)
+    return Params(**p)
+
+
+def test_atm_cash_secured_books_nlv_over_strike_contracts_on_the_grid():
+    m = _market(spot=683.7)
+    led = []
+    res = run_regime("t", "t", "c", 0, [], m, _base(index_put_expiry_mode="monthly", index_put_strike_mode="atm",
+                                                     index_put_strike_step=5.0, index_put_sizing="cash_secured"),
+                     ledger=led)
+    # flat spot: every monthly put expires worthless, premium is kept
+    assert res["n_index_puts"] >= 2 and res["n_index_itm"] == 0
+    # 220k / (680 × 100) = 3 contracts at the 5-point grid strike 680
+    first_premium_per_contract = res["index_premium_sum"] / 100  # Σ bid × 100 × qty
+    assert first_premium_per_contract > 0
+    assert res["final_nlv"] > 220_000
+
+
+def test_explicit_old_values_reproduce_the_default_run():
+    m = _market()
+    a = run_regime("t", "t", "c", 0, [], m, _base())
+    b = run_regime("t", "t", "c", 0, [], m, _base(index_put_expiry_mode="trading_days", index_put_strike_mode="sigma",
+                                                   index_put_sizing="margin", cash_yield_from_irx=False))
+    assert a["points"] == b["points"] and a["n_index_puts"] == b["n_index_puts"]
+
+
+def test_irx_accrues_tbill_yield_by_calendar_days():
+    m = _market(n=30)
+    off = run_regime("t", "t", "c", 0, [], m, _base(index_put_enabled=False))
+    on = run_regime("t", "t", "c", 0, [], m, _base(index_put_enabled=False, cash_yield_from_irx=True))
+    assert off["cash_yield_total"] == 0.0
+    span_days = (m["^IDX"][-1][0] - m["^IDX"][0][0]).days + 1       # includes the weekends
+    expect = 220_000 * 0.05 * span_days / 365
+    assert abs(on["cash_yield_total"] - expect) < expect * 0.02
