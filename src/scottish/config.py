@@ -12,14 +12,15 @@ from pydantic import BaseModel, Field
 
 
 class ScottishRails(BaseModel):
-    """Rain's limits (2026-12-05). The rail layer enforces these; the brain only reads them."""
-    per_position_max_loss_pct: float = 0.20     # worst-case loss of one position ≤ 20% of NLV
+    """The trader's own limits (Claude, 2026-12-05 — Rain: "all choices should be yours; if it goes bust you
+    are looking into the mirror as investment specialist"). The rail layer enforces these; the brain only reads them."""
+    per_position_max_loss_pct: float = 0.20     # worst-case loss of one position ≤ 20% of NLV ($2k at the $10k start)
     daily_loss_halt_pct: float = 0.25           # NLV ≤ 75% of the day's start → no new risk today
     drawdown_halt_pct: float = 0.40             # NLV ≤ 60% of the peak → HALT until Rain re-arms
     # How the rail layer prices the worst case of an undefined-stop instrument:
     stock_crash_assumption: float = 0.50        # a long stock/ETF can lose half (one-day worst case)
     allow_undefined_risk: bool = False          # naked short options are never allowed
-    max_gross_stock_notional_pct: float = 1.00  # no leverage: stock notional ≤ NLV
+    max_gross_stock_notional_pct: float = 1.00  # no leverage until the account has earned it (revisit at ~$25k)
     max_limit_distance_pct: float = 0.05        # a limit more than 5% from the quote is a typo
     max_orders_per_decision: int = 8
 

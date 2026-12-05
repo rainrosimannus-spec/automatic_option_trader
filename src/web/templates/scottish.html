@@ -97,7 +97,7 @@
   </div>
 
   <div class="text-xs text-gray-500 border-t border-gray-800 pt-3">
-    Rails (Rain, 2026-12-05), enforced by code: worst case per position ≤ {{ (cfg.rails.per_position_max_loss_pct*100)|int }}% of NLV · NLV −{{ (cfg.rails.daily_loss_halt_pct*100)|int }}% on the day → no new risk · NLV −{{ (cfg.rails.drawdown_halt_pct*100)|int }}% from peak → HALT until re-armed here · no undefined risk (short stock, naked options) · no stock leverage. The trader is Claude ({{ cfg.model }}); it chooses instruments freely within those rails at {{ cfg.decision_times_et|join(", ") }} ET, plus an extra session when SPY moves {{ (cfg.event_decision_spy_move_pct*100)|round(1) }}% since the last one. Sessions are regular hours only. Nothing here appears on the options dashboard; nothing from the options account appears here.
+    Rails — the trader's own choices (Claude, 2026-12-05; Rain: "all choices should be yours"), enforced by code: worst case per position ≤ {{ (cfg.rails.per_position_max_loss_pct*100)|int }}% of NLV · NLV −{{ (cfg.rails.daily_loss_halt_pct*100)|int }}% on the day → no new risk · NLV −{{ (cfg.rails.drawdown_halt_pct*100)|int }}% from peak → HALT until re-armed here · no undefined risk (short stock, naked options) · no stock leverage. The trader is Claude ({{ cfg.model }}); it chooses instruments freely within those rails at {{ cfg.decision_times_et|join(", ") }} ET, plus an extra session when SPY moves {{ (cfg.event_decision_spy_move_pct*100)|round(1) }}% since the last one. Sessions are regular hours only. Nothing here appears on the options dashboard; nothing from the options account appears here.
   </div>
 </div>
 {% endblock %}
