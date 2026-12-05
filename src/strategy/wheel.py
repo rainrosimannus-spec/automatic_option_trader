@@ -944,7 +944,7 @@ class WheelManager:
         if currency != "USD":
             return False
         clock_days = _hold_clock_days(rc)
-        if clock_days and hold_clock_triggered(_first_assigned_at(db, symbol), datetime.utcnow(), clock_days):
+        if clock_days and hold_clock_triggered(_first_assigned_at(db, symbol), datetime.utcnow(), clock_days, since=getattr(rc, "wheel_hold_clock_since", None)):
             log.info("covered_call_skipped_hold_clock", symbol=symbol, max_hold_days=clock_days,
                      note="lot has reached its hold clock — the stop pass sells it, no new call")
             return True
@@ -1074,7 +1074,7 @@ class WheelManager:
                 first_assigned = min((p.opened_at for p in all_stock if p.opened_at), default=None)
                 held_days = (datetime.utcnow().date() - first_assigned.date()).days if first_assigned else None
                 stop_hit = stop_on and stop_loss_triggered(mid, strike, stop_pct)
-                clock_hit = bool(clock_days) and hold_clock_triggered(first_assigned, datetime.utcnow(), clock_days)
+                clock_hit = bool(clock_days) and hold_clock_triggered(first_assigned, datetime.utcnow(), clock_days, since=getattr(rc, "wheel_hold_clock_since", None))
                 if not stop_hit and not clock_hit:
                     log.debug("wheel_stop_not_triggered", symbol=symbol, mid=round(mid, 2),
                               strike=strike, trigger=round(strike * (1 - stop_pct), 2),
@@ -1408,6 +1408,9 @@ class WheelManager:
         clock_days = _hold_clock_days(risk_cfg)
         if clock_days:
             first = _first_assigned_at(db, symbol) or getattr(stock_pos, "opened_at", None)
+            _since = getattr(risk_cfg, "wheel_hold_clock_since", None)
+            if first is not None and _since and first.date() < datetime.fromisoformat(str(_since)[:10]).date():
+                first = None      # grandfathered lot: no clock, no DTE cap
             if first is not None:
                 remaining = clock_days - (datetime.utcnow().date() - first.date()).days
                 clock_cap_dte = max(1, remaining)

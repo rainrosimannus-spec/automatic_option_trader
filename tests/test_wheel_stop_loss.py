@@ -203,7 +203,7 @@ def test_stop_pending_true_on_an_aged_lot_without_a_quote(monkeypatch):
     wm.universe = SimpleNamespace(get_currency=lambda s: "USD")
     import src.strategy.wheel as wmod
     monkeypatch.setattr(wmod, "_first_assigned_at", lambda db, sym: datetime.utcnow() - timedelta(days=15))
-    rc = SimpleNamespace(wheel_hold_clock_enabled=True, wheel_max_hold_days=14, wheel_stop_loss_enabled=False)
+    rc = SimpleNamespace(wheel_hold_clock_enabled=True, wheel_max_hold_days=14, wheel_stop_loss_enabled=False, wheel_hold_clock_since="2026-11-01")
     assert wm._stop_pending(None, "THC", 1, rc) is True
     rc.wheel_max_hold_days = 30
     assert wm._stop_pending(None, "THC", 1, rc) is False
@@ -237,7 +237,7 @@ def test_writer_caps_call_dte_at_the_hold_clock(monkeypatch):
     monkeypatch.setattr(w, "_realized_cc_premium_per_share", lambda db, pos: 0.0)
     monkeypatch.setattr(cfgmod, "get_settings", lambda: SimpleNamespace(risk=SimpleNamespace(
         cc_rescue_threshold=0.97, cc_rescue_repair_enabled=False, cc_crash_bolster_enabled=False, cc_exit_loss_tolerance_pct=0.0,
-        wheel_hold_clock_enabled=True, wheel_max_hold_days=14, cc_token_rescue_enabled=False, cc_below_breakeven_enabled=False,
+        wheel_hold_clock_enabled=True, wheel_max_hold_days=14, wheel_hold_clock_since="2026-11-01", cc_token_rescue_enabled=False, cc_below_breakeven_enabled=False,
         cc_crash_delta_min=0.1, cc_crash_delta_max=0.3, cc_crash_dte_max=21, cc_rescue_repair_dte_min=30, cc_rescue_repair_dte_max=60),
         strategy=wm.cfg))
     try:
@@ -245,3 +245,18 @@ def test_writer_caps_call_dte_at_the_hold_clock(monkeypatch):
     except Exception:
         pass  # anything after the screener call (quotes, DB) is out of scope here
     assert seen.get("max_dte_override") == 4, seen
+
+
+def test_hold_clock_grandfathers_lots_assigned_before_the_rule():
+    from datetime import date
+    from src.strategy.wheel_rules import hold_clock_triggered
+    thc = date(2026, 11, 20)
+    assert not hold_clock_triggered(thc, date(2026, 12, 7), 14, since="2026-12-05")      # exempt
+    assert hold_clock_triggered(thc, date(2026, 12, 7), 14)                              # no since → sells
+    assert hold_clock_triggered(date(2026, 12, 5), date(2026, 12, 19), 14, since="2026-12-05")
+    from src.core.config import RiskConfig
+    assert RiskConfig().wheel_hold_clock_since == "2026-12-05"
+    import yaml
+    from pathlib import Path
+    y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())
+    assert y["risk"]["wheel_hold_clock_since"] == "2026-12-05"

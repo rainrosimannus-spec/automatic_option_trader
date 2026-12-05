@@ -440,6 +440,9 @@ class RiskConfig(BaseModel):
     # down in 7 of 9 windows; costs 2–4 pp in V-shaped rebounds); 30–90 d net negative.
     wheel_hold_clock_enabled: bool = True
     wheel_max_hold_days: int = 14
+    # Lots first assigned BEFORE this date are exempt (Rain 2026-12-05: "grandfather the THC, as it
+    # regularly rises above strike"). ISO date; empty = no exemption.
+    wheel_hold_clock_since: str = "2026-12-05"
     # ── Package UNWIND (Rain's manual rule, 2026-11-04) ──
     # On a covered lot, whenever stock bid - (call ask + 5c) - fees clears the lot's NET basis
     # (cost basis - realized CC premium/share - this call's premium) by min_profit_pct of the

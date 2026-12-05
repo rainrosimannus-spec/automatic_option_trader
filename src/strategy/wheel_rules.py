@@ -217,13 +217,20 @@ def distance_below_ma(closes: list[float], period: int) -> float | None:
     return (ma - closes[-1]) / ma if ma else None
 
 
-def hold_clock_triggered(first_assigned, today, max_days: int) -> bool:
+def hold_clock_triggered(first_assigned, today, max_days: int, since=None) -> bool:
     """Assigned-lot HOLD CLOCK (Rain 2026-12-05, "add the 1"): a wheel lot is sold once it has been held
     >= max_days CALENDAR days since its FIRST assignment, whatever the price. max_days <= 0 = off.
+    `since` (ISO date): lots first assigned before it are exempt (Rain 2026-12-05 grandfathered THC).
     Fails CLOSED on a missing date (no sale). Accepts date or datetime on either side. Sweep
     (scripts/hold_clock_pt_sweep.py): only 14 d carries a signal; 30-90 d clocks lose."""
     if not max_days or max_days <= 0 or first_assigned is None or today is None:
         return False
     fa = first_assigned.date() if isinstance(first_assigned, _datetime) else first_assigned
     td = today.date() if isinstance(today, _datetime) else today
+    if since:
+        try:
+            if fa < _date.fromisoformat(str(since)[:10]):
+                return False          # grandfathered: assigned before the rule existed
+        except ValueError:
+            pass
     return (td - fa).days >= int(max_days)
