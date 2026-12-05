@@ -116,6 +116,8 @@ def _build_params(form: dict) -> Params:
         worst_case_stock_gap=wc.stock_gap,
         worst_case_index_gap=wc.index_gap,
         worst_case_index_carve_out_pct=wc.index_carve_out_pct,
+        # 2026-12-05: the live sleeve's credit / max-loss floor (morning value; the sim has one scan a day)
+        index_put_min_credit_ratio=float(getattr(getattr(get_settings(), "index_puts", None), "min_credit_ratio", 0.0) or 0.0),
         # Rain 2026-12-04: when the live sleeve runs the PUT-index shape, the page runs it too
         # (monthly ATM, cash-secured, no rules); the wheel is off on the page iff new puts are off live
         **_index_sleeve_params(),

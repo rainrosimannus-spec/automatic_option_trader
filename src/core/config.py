@@ -667,6 +667,12 @@ class IndexPutConfig(BaseModel):
                                          # trades every second day; Rain 2026-11-25: live max_open 2 at 0.10 = two
                                          # 5% spreads, daily cadence (= the sim's "5%" row, which settles before it sells)
     min_net_credit: float = 0.10         # skip when short bid − wing ask is below this
+    # Credit / max-loss floor (colleague's point C, 2026-12-05; scripts/xsp_colleague_abc_model.py):
+    # skip the spread when net credit ÷ (width − credit) is under this. Historical breakeven of the live
+    # strike rule 1.4% (1 DTE) / 1.05% (2 DTE); 20-yr model at 1.8/1.4: 14.9 → 15.3 %/yr, max DD 9.8 → 9.0,
+    # q4-2018 −36 → −22. Live fills so far paid 0.8–1.6%, i.e. mostly below breakeven. 0 = off.
+    min_credit_ratio: float = 0.0            # morning / 1-DTE scan
+    min_credit_ratio_afternoon: float = 0.0  # afternoon / 2-DTE scan
     # Dry-run chain log (Rain 2026-11-10): every scan quotes EVERY strike from the money down to
     # chain_log_max_otm and appends them to data/xsp_chain.jsonl; manage() appends the settlement
     # price of each expiry the morning after. scripts/xsp_chain_report.py joins them = the strike

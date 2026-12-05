@@ -114,6 +114,23 @@ def spread_max_loss_per_contract(short_strike: float, wing: float, net_credit: f
     return max((short_strike - wing) - net_credit, 0.01) * 100.0
 
 
+def credit_ratio(net_credit: float, short_strike: float, wing: float) -> float:
+    """Net credit as a share of the spread's max loss: credit / (width − credit). The number a short
+    put spread is judged by (colleague's point C, 2026-12-05): over 2005-26 the live strike rule
+    breaches 5.4% of the time at 1 DTE / 3.8% at 2 DTE, losing ~27% of the width when it does →
+    breakeven ratio ≈ 1.4% (1 DTE) / 1.05% (2 DTE); live fills 11-30…12-04 paid 0.8–1.6%."""
+    if not net_credit or net_credit <= 0 or short_strike <= wing:
+        return 0.0
+    return float(net_credit) / max((short_strike - wing) - net_credit, 0.01)
+
+
+def credit_ratio_ok(net_credit: float, short_strike: float, wing: float, floor: float) -> bool:
+    """True when no floor is set or the credit ratio clears it."""
+    if not floor or floor <= 0:
+        return True
+    return credit_ratio(net_credit, short_strike, wing) >= float(floor)
+
+
 def contracts_for_max_loss(nlv: float, max_loss_pct: float, max_loss_per_contract: float,
                            loss_in_use: float, max_contracts: int) -> int:
     """How many spreads the remaining max-loss budget (max_loss_pct × NLV − open spreads' max loss)
@@ -543,6 +560,15 @@ class IndexPutSeller:
                 if net_credit < self.cfg.min_net_credit:
                     log.info("index_put_net_credit_too_small", strike=strike, wing=wing, bid=bid,
                              wing_ask=wing_ask, net_credit=round(net_credit, 2))
+                    return None
+                # Credit / max-loss floor (2026-12-05): sell only when the market pays more than the
+                # historical breach cost of this strike rule — per scan, since 1 DTE breaches more.
+                ratio_floor = (float(getattr(self.cfg, "min_credit_ratio_afternoon", 0.0) or 0.0)
+                               if dte >= 2 else float(getattr(self.cfg, "min_credit_ratio", 0.0) or 0.0))
+                if not credit_ratio_ok(net_credit, strike, wing, ratio_floor):
+                    log.info("index_put_credit_ratio_too_small", strike=strike, wing=wing, dte=dte,
+                             net_credit=round(net_credit, 2), ratio=round(credit_ratio(net_credit, strike, wing), 4),
+                             floor=ratio_floor)
                     return None
                 ml_pc = spread_max_loss_per_contract(strike, wing, net_credit)
                 in_use = sum(spread_max_loss_per_contract(p.strike, self._wing_of(db, p) or p.strike,

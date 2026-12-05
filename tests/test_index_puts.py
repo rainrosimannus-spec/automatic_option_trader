@@ -204,3 +204,23 @@ def test_two_open_spreads_share_the_sleeve_budget():
     assert qty(0.10, 2, 5 * ml_pc) == 5        # second spread beside it: another 5%
     assert qty(0.10, 2, 8 * ml_pc) == 2        # only the remaining room
     assert qty(0.05, 1, 0.0) == 5              # old setting unchanged
+
+
+def test_credit_ratio_floor_helper_and_live_values():
+    """2026-12-05 colleague's point C: credit ÷ (width − credit) floor, per scan."""
+    import yaml
+    from pathlib import Path
+    from src.strategy.index_puts import credit_ratio, credit_ratio_ok
+    # live 12-04 fill: short 715, wing 693, net credit 0.34 → 0.34 / 21.66 = 1.57%
+    r = credit_ratio(0.34, 715.0, 693.0)
+    assert abs(r - 0.0157) < 0.0005
+    assert credit_ratio_ok(0.34, 715.0, 693.0, 0.014)          # clears the afternoon floor
+    assert not credit_ratio_ok(0.34, 715.0, 693.0, 0.018)      # not the morning one
+    assert credit_ratio_ok(0.05, 715.0, 693.0, 0.0)            # 0 = off
+    assert not credit_ratio_ok(0.0, 715.0, 693.0, 0.01) and not credit_ratio_ok(0.3, 693.0, 715.0, 0.01)
+    from src.core.config import IndexPutConfig
+    assert IndexPutConfig().min_credit_ratio == 0.0 and IndexPutConfig().min_credit_ratio_afternoon == 0.0
+    y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())["index_puts"]
+    assert y["min_credit_ratio"] == 0.018 and y["min_credit_ratio_afternoon"] == 0.014
+    from src.web.routes.marswalk import _build_params, _form_defaults
+    assert _build_params(_form_defaults()).index_put_min_credit_ratio == 0.018

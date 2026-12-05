@@ -328,6 +328,7 @@ class Params:
     index_put_spread_width_pct: float = 0.03
     index_put_max_loss_pct: float = 0.10  # share of NLV risked per spread position (defined risk)
     index_put_min_net_credit: float = 0.10
+    index_put_min_credit_ratio: float = 0.0   # 2026-12-05: credit ÷ (width − credit) floor (mirrors IndexPutConfig.min_credit_ratio)
     # Tiered sell-off cut (Rain 2026-11-27, mirrors IndexPutConfig.selloff_*): new sleeve positions sized
     # × index_put_selloff_cut_factor while the index's 5-session change ≤ −cut_pct, none at ≤ −pause_pct.
     # Default 0 = off → byte-identical runs. Shared predicate: src.strategy.index_puts.selloff_size_factor.
@@ -2476,7 +2477,9 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         used = sum(max((ip["strike"] - ip["wing"]) - ip["premium"], 0.01) * 100 * ip["qty"]
                                    for ip in index_puts if ip.get("wing"))
                         qty = int(max(0.0, budget - used) / max_loss_pc)
-                        ok = net_credit >= params.index_put_min_net_credit
+                        ok = net_credit >= params.index_put_min_net_credit and (
+                            params.index_put_min_credit_ratio <= 0
+                            or net_credit / max((strike - wing_k) - net_credit, 0.01) >= params.index_put_min_credit_ratio)
                     else:
                         margin_pc = max(params.index_put_margin_pct * idx_spot - (idx_spot - strike),
                                         0.10 * strike) * 100
