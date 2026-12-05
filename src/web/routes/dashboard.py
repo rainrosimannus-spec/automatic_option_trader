@@ -522,6 +522,14 @@ def _index_put_mode() -> str:
         return "spread"
 
 
+def _gs_dash():
+    """Settings accessor for the dashboard context (local import: config imports nothing from web,
+    but routes import config lazily everywhere else — keep the pattern; c87b019 used a bare
+    get_settings() here that was never imported → the page 500'd on the 2026-12-05 restart)."""
+    from src.core.config import get_settings
+    return get_settings()
+
+
 def _index_puts_on() -> bool:
     """Phase 2 chip state: sleeve enabled AND out of dry-run."""
     try:
@@ -804,7 +812,7 @@ def dashboard(request: Request):
         "parking": parking,
         "index_puts_on": _index_puts_on(),
         "index_put_mode": _index_put_mode(),
-        "put_selling_on": bool(getattr(get_settings().strategy, "put_selling_enabled", True)),
+        "put_selling_on": bool(getattr(_gs_dash().strategy, "put_selling_enabled", True)),
         "shadow": _shadow_stats(),
         "sleeve_pnl": sleeve_pnl,
         # Performance chart
