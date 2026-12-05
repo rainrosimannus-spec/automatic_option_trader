@@ -33,3 +33,10 @@ def test_live_yaml_block_present_and_disarmed_until_rain_arms_it():
     assert sc["rails"]["drawdown_halt_pct"] == 0.40
     cfg = ScottishConfig(**sc)
     assert cfg.armed is False or cfg.account, "armed without an account"
+
+
+def test_morning_session_runs_on_fable():
+    y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())
+    cfg = ScottishConfig(**y["scottish"])
+    assert cfg.decision_models == {"09:45": "claude-fable-5-2"} and "09:45" in cfg.decision_times_et
+    assert cfg.model == "claude-opus-5-5"

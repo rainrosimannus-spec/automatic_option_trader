@@ -41,6 +41,10 @@ class ScottishConfig(BaseModel):
     max_event_decisions_per_day: int = 2
     # Brain
     model: str = "claude-opus-5-5"
+    # Per-session override by ET time, e.g. {"09:45": "claude-fable-5-2"} — the morning plan sets the
+    # day, so it gets the strongest judgment; the later sessions mostly manage it (Claude's call, 2026-12-05;
+    # ~+$8/month ≈ 1%/yr on $10k). Event/manual sessions use `model`.
+    decision_models: dict[str, str] = Field(default_factory=dict)
     effort: Literal["low", "medium", "high", "max"] = "high"
     max_tool_calls: int = 14
     max_tokens: int = 16000

@@ -136,3 +136,16 @@ def test_briefing_contains_rails_positions_and_market(scot_db):
     assert brief["positions"][0]["key"] == "SPY" and brief["positions"][0]["unrl"] == 50.0
     assert "SPY" in brief["market"] and brief["market"]["VIX"] == 17.0 and "vs_ma200" in brief["market"]["SPY"]
     assert ctx.gross_stock_notional == 3000.0 and "submit_plan" in text
+
+
+def test_per_session_model_override_reaches_the_brain_and_the_row(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, decision_models={"09:45": "claude-fable-5-2"})
+    s = sess_mod.ScottishSession(cfg, FakeBroker())
+    seen = []
+    monkeypatch.setattr(sess_mod, "run_brain", lambda c, brief, tools: seen.append(c.model) or BrainResult(no_action_reason="x"))
+    d1 = s.decide("scheduled", model=cfg.decision_models["09:45"])
+    d2 = s.decide("event")
+    assert seen == ["claude-fable-5-2", "claude-opus-5-5"]
+    assert cfg.model == "claude-opus-5-5"            # the override never leaks into the shared config
+    with sdb.scot_session() as db:
+        assert db.get(sdb.Decision, d1).model == "claude-fable-5-2" and db.get(sdb.Decision, d2).model == "claude-opus-5-5"

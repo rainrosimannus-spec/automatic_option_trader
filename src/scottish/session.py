@@ -190,14 +190,16 @@ class ScottishSession:
                     self.broker.option_chain(symbol, int(min_dte), int(max_dte), float(moneyness_pct))}
 
     # ── decision ───────────────────────────────────────────────────────────────────────────
-    def decide(self, trigger: str = "scheduled", dry: bool = False) -> int:
-        """Run one brain session and act on it. Returns the Decision id."""
+    def decide(self, trigger: str = "scheduled", dry: bool = False, model: Optional[str] = None) -> int:
+        """Run one brain session and act on it. Returns the Decision id. `model` overrides cfg.model
+        for this session only (the 09:45 Fable session)."""
+        cfg = self.cfg.model_copy(update={"model": model}) if model and model != self.cfg.model else self.cfg
         briefing, ctx, brief = self.build_briefing(trigger)
         with sdb.scot_session() as s:
-            d = sdb.Decision(trigger="dry" if dry else trigger, model=self.cfg.model, briefing=briefing, nlv_at=ctx.nlv)
+            d = sdb.Decision(trigger="dry" if dry else trigger, model=cfg.model, briefing=briefing, nlv_at=ctx.nlv)
             s.add(d); s.flush(); did = d.id
-            sdb.journal(s, "decision", f"session started ({trigger})", did)
-        res = run_brain(self.cfg, briefing, self.tools_impl())
+            sdb.journal(s, "decision", f"session started ({trigger}, {cfg.model})", did)
+        res = run_brain(cfg, briefing, self.tools_impl())
         with sdb.scot_session() as s:
             d = s.get(sdb.Decision, did)
             d.served_by, d.input_tokens, d.output_tokens = res.served_by, res.input_tokens, res.output_tokens

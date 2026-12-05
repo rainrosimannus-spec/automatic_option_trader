@@ -96,7 +96,8 @@ def main() -> int:
 
     for hhmm in cfg.decision_times_et:
         h, m = hhmm.split(":")
-        sched.add_job(guarded(lambda: session.decide("scheduled"), f"decide {hhmm}"),
+        model = cfg.decision_models.get(hhmm) or cfg.model
+        sched.add_job(guarded(lambda _m=model: session.decide("scheduled", model=_m), f"decide {hhmm} ({model})"),
                       CronTrigger(hour=int(h), minute=int(m), day_of_week="mon-fri", timezone=et),
                       id=f"decide_{hhmm}", name=f"Decision {hhmm} ET", max_instances=1, coalesce=True, misfire_grace_time=600)
     sched.add_job(guarded(session.manage, "manage"),

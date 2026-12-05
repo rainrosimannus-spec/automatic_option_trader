@@ -24,6 +24,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="send the rail-approved orders (default: dry)")
     ap.add_argument("--brief-only", action="store_true", help="print the briefing the trader would see and stop")
+    ap.add_argument("--model", default=None, help="model for this session (default scottish.model; e.g. claude-fable-5-2)")
     a = ap.parse_args()
     s = get_settings()
     cfg = s.scottish
@@ -41,7 +42,7 @@ def main() -> int:
         print(text); b.disconnect(); return 0
     if a.live and not cfg.armed:
         print("--live refused: scottish.enabled false or account empty"); b.disconnect(); return 2
-    did = sess.decide("manual", dry=not a.live)
+    did = sess.decide("manual", dry=not a.live, model=a.model)
     with sdb.scot_session() as db:
         d = db.get(sdb.Decision, did)
         print(f"decision #{did}: {d.status} · {d.tool_calls} tool calls · {d.input_tokens}/{d.output_tokens} tokens · {d.seconds}s · served by {d.served_by}")
