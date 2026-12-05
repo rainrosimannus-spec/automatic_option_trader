@@ -620,6 +620,24 @@ def dashboard(request: Request):
             except Exception as e:  # never let a display helper break the page
                 log.warning("lot_net_basis_failed", symbol=sp.symbol, error=str(e))
 
+        # 2026-12-05 (Rain, colleague's "capital lock-up" metric): capital sitting in assigned stock at
+        # cost, as a share of NLV, and the capital-weighted calendar days those lots have been held.
+        # Read-only display; the kill-rule review in Feb 2027 reads this number alongside the NLV.
+        lockup = {"cost": 0.0, "pct_nlv": 0.0, "cw_days": 0, "max_days": 0, "n": len(open_stock)}
+        try:
+            _now = date.today()
+            _wsum = 0.0
+            for sp in open_stock:
+                cost = float(sp.cost_basis or 0) * float(sp.quantity or 0)
+                held = (_now - sp.opened_at.date()).days if sp.opened_at else 0
+                lockup["cost"] += cost
+                _wsum += cost * held
+                lockup["max_days"] = max(lockup["max_days"], held)
+            if lockup["cost"] > 0:
+                lockup["cw_days"] = int(round(_wsum / lockup["cost"]))
+        except Exception as e:
+            log.warning("lockup_metric_failed", error=str(e))
+
         # Daily theta estimate — sum across all open short positions
         # Approximation: premium / DTE remaining gives daily decay rate
         # This is conservative (actual theta accelerates as DTE shrinks)
@@ -709,6 +727,8 @@ def dashboard(request: Request):
 
     # Account data (separate to avoid DB session issues)
     account = _get_account_data()
+    if lockup["cost"] > 0 and account.get("net_liquidation"):
+        lockup["pct_nlv"] = lockup["cost"] / float(account["net_liquidation"]) * 100
     parking = _get_parking_data()
     total_invested = _get_total_invested()
     eurusd = _eur_usd_rate()
@@ -775,6 +795,7 @@ def dashboard(request: Request):
         "daily_limit": 10,
         "open_puts": len(open_puts),
         "open_stock": len(open_stock),
+        "lockup": lockup,
         "open_calls": len(open_calls),
         # Position slots (NLV-tiered cap; counts only slot-consuming short_put + stock,
         # matching the live check_position_limit gate)

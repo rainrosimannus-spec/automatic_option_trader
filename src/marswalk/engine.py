@@ -240,6 +240,11 @@ class Params:
     # mark kept falling (wheel_rules.armed_stop_decision); the hard stop_pct still fires at once.
     # 0.0 = plain stop (byte-identical). Sim-only until decided.
     wheel_stop_arm_pct: float = 0.0
+    # ── Assigned-lot HOLD CLOCK (2026-12-05 test of a colleague's "time limit after assignment") ──
+    # >0: a lot is sold at the close once it has been held ≥ this many CALENDAR days since its FIRST
+    # assignment (a top-up does not reset the clock), regardless of price — CC bought back first at
+    # ask + 5c, same mechanics as the stop, no re-entry cooldown. Default 0 = off → byte-identical.
+    wheel_max_hold_days: int = 0
     wheel_stop_confirm_days: int = 3
     # ── Sell-off mode (2026-11-25, Rain: a strategy for the Q4-2018 "quiet crash") ──────────
     # Q4 2018 fell 20% at realized vol 13-24% / VIX 20-25, so neither the grind (RV > 25%) nor the
@@ -855,6 +860,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
     n_bbe_writes = 0         # below-breakeven CC writes (strict last-resort lever)
     n_cc_early_closes = 0    # deep-ITM covered calls bought-to-close + stock sold early
     n_stop_losses = 0        # assigned lots sold at the -X% stop (wheel_stop_loss_*)
+    n_time_exits = 0         # assigned lots sold by the hold clock (wheel_max_hold_days)
     index_puts: list = []    # open cash-settled index puts: {strike, expiry(date), premium, qty, iv}
     n_index_puts = 0; n_index_itm = 0; n_index_stops = 0
     index_premium_sum = 0.0; index_intrinsic_sum = 0.0; index_commission_sum = 0.0
@@ -1284,6 +1290,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     st["carry_ps"] = (st.get("carry_ps", 0.0) * st["shares"]) / tot if tot else 0.0
                     st["shares"] = tot
                     st["assigned_idx"] = day_idx     # for coverage-lag gating
+                    st.setdefault("assigned_on", d)  # hold-clock reference (first assignment)
                     n_assign += 1
                     _led("put_assigned", d=str(d), sym=p["sym"], strike=p["strike"], qty=p["qty"],
                          premium=p["premium"], close=close)
@@ -1542,6 +1549,38 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                 n_trades += 1
                 _led("stop", d=str(d), sym=sym, spot=spot, assign_strike=k_assign,
                      cost_basis=st["cost_basis"], shares=st["shares"])
+
+        # ── 2f. Assigned-lot hold clock (2026-12-05, test knob) ──────────────
+        # Sold at the close once held ≥ wheel_max_hold_days calendar days since first assignment,
+        # whatever the price. CC bought back first (ask + 5c), stock sold at the close. Default off.
+        if params.wheel_max_hold_days > 0 and stocks:
+            for sym, st in list(stocks.items()):
+                a_on = st.get("assigned_on")
+                if a_on is None or st["shares"] <= 0 or (d - a_on).days < params.wheel_max_hold_days:
+                    continue
+                q = pv(sym, d)
+                if not q:
+                    continue
+                spot, iv = q
+                keep = []
+                for c in short_calls:
+                    if c["sym"] != sym:
+                        keep.append(c)
+                        continue
+                    ask = pricing.value_call_ask(spot, c["strike"], c["expiry"].strftime("%Y%m%d"),
+                                                 d, iv, params.short_dte_uplift_k)
+                    cash -= round(ask + 0.05, 2) * 100 * c["qty"]
+                    cash -= params.cc_early_close_fees_per_share * 100 * c["qty"]
+                    st["realized_cc"] = st.get("realized_cc", 0.0) + c["premium"]
+                    n_trades += 1
+                short_calls = keep
+                cash += spot * st["shares"]
+                cash -= params.cc_early_close_fees_per_share * st["shares"]
+                stocks.pop(sym, None)
+                n_time_exits += 1
+                n_trades += 1
+                _led("time_exit", d=str(d), sym=sym, spot=spot, assign_strike=st.get("assign_strike"),
+                     cost_basis=st["cost_basis"], shares=st["shares"], held_days=(d - a_on).days)
 
         # ── 2b. Settle naked short calls (strangle/IC short-leg) ──────────
         # Settled in cash. If close > strike, pay out (close - strike) × 100
@@ -2628,6 +2667,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         "n_bbe_writes": n_bbe_writes,
         "n_cc_early_closes": n_cc_early_closes,
         "n_stop_losses": n_stop_losses,
+        "n_time_exits": n_time_exits,
         "n_cc_unwinds": n_cc_unwinds,
         "selloff_active_days": selloff_active_days, "n_selloff_skips": n_selloff_skips,
         "n_breach_skips": n_breach_skips,

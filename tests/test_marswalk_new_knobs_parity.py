@@ -168,3 +168,8 @@ def test_marswalk_page_mirrors_the_live_bear_stop(monkeypatch):
     assert p.selloff_on_days == 1 and p.selloff_exit_days == 1
     assert p.selloff_stop_pct == float(r.wheel_stop_bear_pct)
     assert p.wheel_stop_loss_pct == float(r.wheel_stop_loss_pct)
+
+
+def test_hold_clock_knob_defaults_off():
+    """wheel_max_hold_days ships 0 (= off) so every existing run stays byte-identical."""
+    assert Params().wheel_max_hold_days == 0
