@@ -72,4 +72,4 @@ def test_blended_two_lot_uses_share_weighted_strike():
 
 def test_dashboard_template_renders_net_line():
     html = open("src/web/templates/dashboard.html").read()
-    assert "lot_basis.get(p.id)" in html and "w/ open call" in html
+    assert "lot_basis.get(p.id)" in html and "lb.net_incl_open if lb.n_cc_open else lb.net" in html
