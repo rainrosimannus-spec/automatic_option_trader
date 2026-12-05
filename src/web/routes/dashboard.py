@@ -602,6 +602,14 @@ def dashboard(request: Request):
         open_puts = [p for p in open_positions if p.position_type == "short_put"]
         open_stock = [p for p in open_positions if p.position_type == "stock"]
         open_calls = [p for p in open_positions if p.position_type == "covered_call"]
+        # Rain 2026-12-05: net purchase price per assigned lot (strike − put − calls)
+        from src.strategy.wheel import lot_net_basis
+        lot_basis = {}
+        for sp in open_stock:
+            try:
+                lot_basis[sp.id] = lot_net_basis(db, sp)
+            except Exception as e:  # never let a display helper break the page
+                log.warning("lot_net_basis_failed", symbol=sp.symbol, error=str(e))
 
         # Daily theta estimate — sum across all open short positions
         # Approximation: premium / DTE remaining gives daily decay rate
@@ -769,6 +777,7 @@ def dashboard(request: Request):
         "total_premium": total_premium,
         "daily_theta": round(daily_theta, 2),
         "open_positions": open_positions,
+        "lot_basis": lot_basis,
         "recent_trades": recent_trades,
         "recent_portfolio_trades": recent_portfolio_trades,
         "pending_count": pending_options + pending_portfolio,

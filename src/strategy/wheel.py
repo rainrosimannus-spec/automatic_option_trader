@@ -1651,3 +1651,36 @@ class WheelManager:
             notes="Covered call assigned — stock called away",
         )
         db.add(trade)
+
+
+def lot_net_basis(db, stock_pos) -> dict:
+    """Rain 2026-12-05: the lot's CURRENT net purchase price, every premium counted.
+
+    cost_basis is stored as assignment strike − put premium. Realized covered-call premium
+    (closed/expired/assigned calls since the lot opened) lowers it further; an OPEN call's
+    premium counts only once that call is closed, so it is shown separately. Returns
+    per-share figures for the dashboard; all keys present, None where unknown."""
+    shares = max(stock_pos.quantity or 0, 1)
+    lots = max(shares // 100, 1)
+    assign = _assignment_strike(db, stock_pos.symbol, lots)
+    cb = stock_pos.cost_basis or 0.0
+    cc_realized = _realized_cc_premium_per_share(db, stock_pos) if cb else 0.0
+    open_calls = (
+        db.query(Position)
+        .filter(Position.symbol == stock_pos.symbol,
+                Position.position_type == "covered_call",
+                Position.status == PositionStatus.OPEN,
+                Position.opened_at >= stock_pos.opened_at)
+        .all()
+    )
+    cc_open = sum((c.entry_premium or 0.0) * (c.quantity or 1) * 100 for c in open_calls) / shares
+    net = cb - cc_realized
+    return {
+        "assign_strike": assign,
+        "put_premium": round(assign - cb, 2) if assign and cb else None,
+        "cc_realized": round(cc_realized, 2),
+        "cc_open": round(cc_open, 2),
+        "n_cc_open": len(open_calls),
+        "net": round(net, 2) if cb else None,
+        "net_incl_open": round(net - cc_open, 2) if cb else None,
+    }
