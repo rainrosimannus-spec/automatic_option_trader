@@ -22,7 +22,7 @@ from src.core.logger import get_logger
 from src.strategy.screener import screen_calls
 from src.strategy.risk import RiskManager
 from src.strategy.universe import UniverseManager
-from src.strategy.wheel_rules import stop_loss_triggered, effective_stop_pct, cc_write_blocked_by_stop
+from src.strategy.wheel_rules import stop_loss_triggered, effective_stop_pct, cc_write_blocked_by_stop, hold_clock_triggered
 from src.strategy.lot_sale import sale_limit, reprice_decision, LIQUIDATION_SOURCES_ALL
 
 log = get_logger(__name__)
@@ -162,6 +162,27 @@ def _assignment_strike(db, symbol: str, lots_needed: int) -> float | None:
 
 
 LIQUIDATION_SOURCES = ("wheel_stop", "wheel_unwind")
+
+
+def _hold_clock_days(rc) -> int:
+    """wheel_max_hold_days when the hold clock is on, else 0 (2026-12-05)."""
+    if not getattr(rc, "wheel_hold_clock_enabled", False):
+        return 0
+    return int(getattr(rc, "wheel_max_hold_days", 0) or 0)
+
+
+def _first_assigned_at(db, symbol: str):
+    """Earliest opened_at over the symbol's OPEN wheel stock lots (a top-up does not reset the clock).
+    None when the DB is unavailable or no lot is open — the clock then fails closed."""
+    try:
+        rows = db.query(Position.opened_at).filter(
+            Position.symbol == symbol, Position.status == PositionStatus.OPEN,
+            Position.position_type == "stock", Position.is_wheel == True).all()
+    except Exception:
+        return None
+    dates = [r[0] for r in rows if r[0] is not None]
+    return min(dates) if dates else None
+
 
 
 def _reconcile_liquidation_suggestions(db) -> int:
@@ -919,10 +940,15 @@ class WheelManager:
         """True when the assigned-lot stop already holds on this lot's live mid (so the next stop
         pass, ≤ 30 min away, will sell it). The CC writer skips such a lot. USD lots only — the
         stop itself skips foreign lots. Fail-open on missing data: no quote → write as before."""
-        if not getattr(rc, "wheel_stop_loss_enabled", False):
-            return False
         currency = self.universe.get_currency(symbol) or "USD"
         if currency != "USD":
+            return False
+        clock_days = _hold_clock_days(rc)
+        if clock_days and hold_clock_triggered(_first_assigned_at(db, symbol), datetime.utcnow(), clock_days):
+            log.info("covered_call_skipped_hold_clock", symbol=symbol, max_hold_days=clock_days,
+                     note="lot has reached its hold clock — the stop pass sells it, no new call")
+            return True
+        if not getattr(rc, "wheel_stop_loss_enabled", False):
             return False
         strike = _assignment_strike(db, symbol, lots_needed)
         if not strike:
@@ -968,7 +994,9 @@ class WheelManager:
         from src.broker.connection import get_ib
 
         rc = _gs().risk
-        if not self.cfg.wheel_enabled or not getattr(rc, "wheel_stop_loss_enabled", False):
+        stop_on = bool(getattr(rc, "wheel_stop_loss_enabled", False))
+        clock_days = _hold_clock_days(rc)     # 2026-12-05 hold clock rides the same pass
+        if not self.cfg.wheel_enabled or not (stop_on or clock_days):
             return []
         spy_below = self._spy_below_ma200()
         stop_pct = effective_stop_pct(float(rc.wheel_stop_loss_pct), float(getattr(rc, "wheel_stop_bear_pct", 0.0) or 0.0),
@@ -976,7 +1004,7 @@ class WheelManager:
         wait_secs = float(getattr(rc, "wheel_stop_fill_wait_secs", 20.0))
         sold: list[str] = []
         log.info("wheel_stop_scan_started", stop_pct=stop_pct, spy_below_ma200=spy_below,
-                 base_pct=float(rc.wheel_stop_loss_pct))
+                 base_pct=float(rc.wheel_stop_loss_pct), stop_on=stop_on, hold_clock_days=clock_days)
 
         with get_db() as db:
             _reconcile_liquidation_suggestions(db)
@@ -1043,13 +1071,19 @@ class WheelManager:
                 if not mid or (ask - bid) / mid >= 0.02:
                     log.info("wheel_stop_spread_too_wide", symbol=symbol, bid=bid, ask=ask)
                     continue
-                if not stop_loss_triggered(mid, strike, stop_pct):
+                first_assigned = min((p.opened_at for p in all_stock if p.opened_at), default=None)
+                held_days = (datetime.utcnow().date() - first_assigned.date()).days if first_assigned else None
+                stop_hit = stop_on and stop_loss_triggered(mid, strike, stop_pct)
+                clock_hit = bool(clock_days) and hold_clock_triggered(first_assigned, datetime.utcnow(), clock_days)
+                if not stop_hit and not clock_hit:
                     log.debug("wheel_stop_not_triggered", symbol=symbol, mid=round(mid, 2),
-                              strike=strike, trigger=round(strike * (1 - stop_pct), 2))
+                              strike=strike, trigger=round(strike * (1 - stop_pct), 2),
+                              held_days=held_days, hold_clock_days=clock_days)
                     continue
+                reason = "stop_loss" if stop_hit else "hold_clock"
 
-                log.warning("wheel_stop_triggered", symbol=symbol, mid=round(mid, 2),
-                            assignment_strike=strike, shares=total_shares,
+                log.warning("wheel_stop_triggered", symbol=symbol, reason=reason, mid=round(mid, 2),
+                            assignment_strike=strike, shares=total_shares, held_days=held_days,
                             drawdown_pct=round((mid / strike - 1) * 100, 1))
 
                 # Step 3: buy back every open covered call on the name and wait for the fills.
@@ -1081,7 +1115,7 @@ class WheelManager:
                             break
                         ctrade = taker._close_covered_call(
                             db, cpos, cask, opt_exchange, currency,
-                            reason="stop_loss", limit_price=early_close_limit(cask))
+                            reason=reason, limit_price=early_close_limit(cask))
                         if not ctrade:
                             all_filled = False
                             break
@@ -1097,14 +1131,21 @@ class WheelManager:
                     continue
 
                 # Step 4: the lot is uncovered (or just became so) — sell it at bid.
+                if stop_hit:
+                    rationale = (f"Assigned-lot stop: live mid ${round(mid, 2)} is "
+                                 f"{abs(mid / strike - 1):.1%} below the assignment strike ${strike} "
+                                 f"(stop {stop_pct:.0%}). Sell all {total_shares} shares of {symbol} "
+                                 f"instead of holding a broken name.")
+                else:
+                    rationale = (f"Hold clock: {symbol} has been held {held_days} calendar days since its first "
+                                 f"assignment (limit {clock_days}). Sell all {total_shares} shares at the live "
+                                 f"bid (mid ${round(mid, 2)} vs assignment strike ${strike}) and recycle the "
+                                 f"capital into new puts — the wheel is an options strategy, not a holding.")
                 trade = _sell_lot_direct(
                     db, symbol, total_shares, bid,
                     source="wheel_stop",
-                    signal=f"mid={round(mid, 2)} strike={strike} stop={stop_pct:.0%}",
-                    rationale=(f"Assigned-lot stop: live mid ${round(mid, 2)} is "
-                               f"{abs(mid / strike - 1):.1%} below the assignment strike ${strike} "
-                               f"(stop {stop_pct:.0%}). Sell all {total_shares} shares of {symbol} "
-                               f"instead of holding a broken name."),
+                    signal=f"{reason} mid={round(mid, 2)} strike={strike} stop={stop_pct:.0%} held={held_days}d",
+                    rationale=rationale,
                     current_price=mid, currency=currency)
                 if trade:
                     sold.append(symbol)
@@ -1360,6 +1401,24 @@ class WheelManager:
 
         min_strike = floor_basis if self.cfg.cc_above_cost_basis and floor_basis > 0 else None
 
+        # 2026-12-05 (Rain: "there can be open calls on stocks if you close in 14 days in any case"):
+        # never write a call that outlives the hold clock — cap the DTE band at the days left on the
+        # clock (≥ 1), so the clock-day sale finds an expired or expiring call, not a buyback.
+        clock_cap_dte = None
+        clock_days = _hold_clock_days(risk_cfg)
+        if clock_days:
+            first = _first_assigned_at(db, symbol) or getattr(stock_pos, "opened_at", None)
+            if first is not None:
+                remaining = clock_days - (datetime.utcnow().date() - first.date()).days
+                clock_cap_dte = max(1, remaining)
+                base_max = dte_max_override if dte_max_override is not None else self.cfg.cc_dte_max
+                if clock_cap_dte < base_max:
+                    dte_max_override = clock_cap_dte
+                    if dte_min_override is not None and dte_min_override > clock_cap_dte:
+                        dte_min_override = clock_cap_dte
+                    log.info("covered_call_dte_capped_by_hold_clock", symbol=symbol, cap_dte=clock_cap_dte,
+                             remaining_days=remaining, branch=wheel_branch)
+
         log.info("covered_call_params", symbol=symbol,
                  exit_mode=stock_pos.wheel_exit_mode,
                  wheel_branch=wheel_branch,
@@ -1386,6 +1445,7 @@ class WheelManager:
                 min_strike=min_strike,
                 delta_min_override=self.cfg.wheel_exit_velocity_delta_min,
                 delta_max_override=self.cfg.wheel_exit_velocity_delta_max,
+                max_dte_override=dte_max_override if clock_cap_dte is not None else None,
             )
             if candidate:
                 log.info("cc_exit_velocity_deep_itm", symbol=symbol,

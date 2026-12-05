@@ -170,3 +170,78 @@ def test_stop_check_reads_the_spy_regime_from_the_risk_module():
         raise RuntimeError("no gateway")
     wm.risk = SimpleNamespace(get_regime=boom)
     assert wm._spy_below_ma200() is None
+
+
+def test_hold_clock_predicate():
+    from datetime import date, datetime
+    from src.strategy.wheel_rules import hold_clock_triggered
+    assert hold_clock_triggered(date(2026, 11, 20), date(2026, 12, 4), 14)         # exactly 14 d → sell
+    assert not hold_clock_triggered(date(2026, 11, 20), date(2026, 12, 3), 14)     # 13 d → hold
+    assert hold_clock_triggered(datetime(2026, 11, 20, 15, 6), datetime(2026, 12, 7, 9, 35), 14)
+    assert not hold_clock_triggered(None, date(2026, 12, 4), 14)                   # fail closed
+    assert not hold_clock_triggered(date(2026, 1, 1), date(2026, 12, 4), 0)        # 0 = off
+
+
+def test_hold_clock_live_defaults_yaml_and_sim_parity():
+    import yaml
+    from pathlib import Path
+    from src.core.config import RiskConfig
+    r = RiskConfig()
+    assert r.wheel_hold_clock_enabled is True and r.wheel_max_hold_days == 14
+    y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())
+    assert y["risk"]["wheel_hold_clock_enabled"] is True and y["risk"]["wheel_max_hold_days"] == 14
+    from src.web.routes.marswalk import _build_params, _form_defaults
+    assert _build_params(_form_defaults()).wheel_max_hold_days == 14
+
+
+def test_stop_pending_true_on_an_aged_lot_without_a_quote(monkeypatch):
+    """The CC writer must skip a lot the clock will sell this morning, quote or no quote."""
+    from types import SimpleNamespace
+    from datetime import datetime, timedelta
+    from src.strategy.wheel import WheelManager
+    wm = WheelManager.__new__(WheelManager)
+    wm.universe = SimpleNamespace(get_currency=lambda s: "USD")
+    import src.strategy.wheel as wmod
+    monkeypatch.setattr(wmod, "_first_assigned_at", lambda db, sym: datetime.utcnow() - timedelta(days=15))
+    rc = SimpleNamespace(wheel_hold_clock_enabled=True, wheel_max_hold_days=14, wheel_stop_loss_enabled=False)
+    assert wm._stop_pending(None, "THC", 1, rc) is True
+    rc.wheel_max_hold_days = 30
+    assert wm._stop_pending(None, "THC", 1, rc) is False
+
+
+def test_writer_caps_call_dte_at_the_hold_clock(monkeypatch):
+    """Day 10 of a 14-day clock: the 1–7 DTE band is capped at 4 so no call outlives the sale."""
+    from types import SimpleNamespace
+    from datetime import datetime, timedelta
+    from src.strategy import wheel as wheel_mod
+    from src.strategy.wheel import WheelManager
+    seen = {}
+    def fake_screen_calls(symbol, **kw):
+        seen.update(kw); return None
+    monkeypatch.setattr(wheel_mod, "screen_calls", fake_screen_calls)
+    monkeypatch.setattr(wheel_mod, "_first_assigned_at", lambda db, sym: datetime.utcnow() - timedelta(days=10))
+    wm = WheelManager.__new__(WheelManager)
+    wm.cfg = SimpleNamespace(cc_dte_min=1, cc_dte_max=7, cc_delta_min=0.2, cc_delta_max=0.4, cc_above_cost_basis=True,
+                             wheel_exit_velocity_enabled=False, wheel_exit_velocity_delta_min=0.8, wheel_exit_velocity_delta_max=0.95,
+                             wheel_enabled=True)
+    wm.universe = SimpleNamespace(get_exchange=lambda s: "SMART", get_currency=lambda s: "USD", get_contract_size=lambda s: 100,
+                                  get_stock=lambda s: None)
+    wm.risk = None
+    pos = SimpleNamespace(symbol="THC", cost_basis=278.46, quantity=100, opened_at=datetime.utcnow() - timedelta(days=10),
+                          wheel_exit_mode=1, id=1, expiry=None)
+    import src.strategy.wheel as w
+    import src.broker.market_data as md
+    import src.core.config as cfgmod
+    # drive only the band-selection part: stub the price, the DB helper and the settings the method imports locally
+    monkeypatch.setattr(md, "get_stock_price", lambda *a, **k: 281.0)
+    monkeypatch.setattr(w, "_realized_cc_premium_per_share", lambda db, pos: 0.0)
+    monkeypatch.setattr(cfgmod, "get_settings", lambda: SimpleNamespace(risk=SimpleNamespace(
+        cc_rescue_threshold=0.97, cc_rescue_repair_enabled=False, cc_crash_bolster_enabled=False, cc_exit_loss_tolerance_pct=0.0,
+        wheel_hold_clock_enabled=True, wheel_max_hold_days=14, cc_token_rescue_enabled=False, cc_below_breakeven_enabled=False,
+        cc_crash_delta_min=0.1, cc_crash_delta_max=0.3, cc_crash_dte_max=21, cc_rescue_repair_dte_min=30, cc_rescue_repair_dte_max=60),
+        strategy=wm.cfg))
+    try:
+        wm._write_call(None, pos, contracts=1, crash_active=False)
+    except Exception:
+        pass  # anything after the screener call (quotes, DB) is out of scope here
+    assert seen.get("max_dte_override") == 4, seen

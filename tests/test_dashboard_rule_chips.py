@@ -23,3 +23,9 @@ def test_lockup_card_present_in_template():
     from pathlib import Path
     html = (Path(__file__).resolve().parents[1] / "src/web/templates/dashboard.html").read_text()
     assert "lockup.pct_nlv" in html and "lockup.cw_days" in html and "Capital lock-up" in html
+
+
+def test_hold_clock_chip_present():
+    from pathlib import Path
+    html = (Path(__file__).resolve().parents[1] / "src/web/templates/dashboard.html").read_text()
+    assert "Hold clock (ON, 2026-12-05)" in html and "wheel_max_hold_days" in html

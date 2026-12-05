@@ -1708,6 +1708,12 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     cdmin, cdmax = params.cc_delta_min, params.cc_delta_max
                     cc_branch = "velocity"
                     try_velocity = params.wheel_exit_velocity_enabled and params.cc_velocity_always
+            # 2026-12-05 hold clock (mirror of live _write_call): never a call that outlives the clock
+            if params.wheel_max_hold_days > 0 and st.get("assigned_on") is not None:
+                _cap = max(1, params.wheel_max_hold_days - (d - st["assigned_on"]).days)
+                if _cap < cc_dte_hi:
+                    cc_dte_hi = _cap
+                    cc_dte_lo = min(cc_dte_lo, cc_dte_hi)
             min_strike = floor_basis if cc_above_cb else None
             chain = [sc for sc in pricing.build_contracts(spot, d, cc_dte_hi + 7, symbol=sym)
                      if cc_dte_lo <= _dte(sc.lastTradeDateOrContractMonth, d) <= cc_dte_hi

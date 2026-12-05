@@ -433,6 +433,13 @@ class RiskConfig(BaseModel):
     # Same routine, same buyback-first order, same IBKR-positions guard. MarsWalk judges daily
     # closes only → parity-exempt (documented on the dashboard chip).
     wheel_stop_intraday_enabled: bool = True
+    # ── Assigned-lot HOLD CLOCK (Rain 2026-12-05: "add the 1") ──
+    # Sold on the next stop pass once held wheel_max_hold_days CALENDAR days since the lot's first
+    # assignment, any price — same path as the stop (call bought back first, shares a hair under
+    # bid). Sweep 2026-12-05: only 14 d has a signal (bear 2022 +13 pp, real fills +4.8 pp, max DD
+    # down in 7 of 9 windows; costs 2–4 pp in V-shaped rebounds); 30–90 d net negative.
+    wheel_hold_clock_enabled: bool = True
+    wheel_max_hold_days: int = 14
     # ── Package UNWIND (Rain's manual rule, 2026-11-04) ──
     # On a covered lot, whenever stock bid - (call ask + 5c) - fees clears the lot's NET basis
     # (cost basis - realized CC premium/share - this call's premium) by min_profit_pct of the

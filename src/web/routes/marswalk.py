@@ -97,6 +97,9 @@ def _build_params(form: dict) -> Params:
         selloff_mode_enabled=bool(getattr(r, "wheel_stop_bear_enabled", False)),
         selloff_ma_days=200, selloff_off_high_pct=0.0, selloff_on_days=1, selloff_exit_days=1,
         selloff_action="none", selloff_stop_pct=float(getattr(r, "wheel_stop_bear_pct", 0.0) or 0.0),
+        # 2026-12-05 (Rain): hold clock → the sim's wheel_max_hold_days (0 when off)
+        wheel_max_hold_days=(int(getattr(r, "wheel_max_hold_days", 0) or 0)
+                             if getattr(r, "wheel_hold_clock_enabled", False) else 0),
         cc_package_unwind_enabled=r.cc_package_unwind_enabled,
         cc_package_unwind_min_profit_pct=r.cc_package_unwind_min_profit_pct,
         cc_package_unwind_min_dte=r.cc_package_unwind_min_dte,

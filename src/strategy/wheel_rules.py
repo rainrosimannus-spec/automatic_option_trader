@@ -16,7 +16,7 @@ Both are side-effect-free so live (`wheel.py`, `profit_taker.py`) and the sim
 (`marswalk/engine.py`) judge the same arithmetic ([[live-marswalk-parity-rule]]).
 """
 from __future__ import annotations
-from datetime import time as _time
+from datetime import time as _time, date as _date, datetime as _datetime
 
 
 def stop_loss_triggered(mark: float | None, assign_strike: float | None, stop_pct: float) -> bool:
@@ -215,3 +215,15 @@ def distance_below_ma(closes: list[float], period: int) -> float | None:
         return None
     ma = sum(closes[-period:]) / float(period)
     return (ma - closes[-1]) / ma if ma else None
+
+
+def hold_clock_triggered(first_assigned, today, max_days: int) -> bool:
+    """Assigned-lot HOLD CLOCK (Rain 2026-12-05, "add the 1"): a wheel lot is sold once it has been held
+    >= max_days CALENDAR days since its FIRST assignment, whatever the price. max_days <= 0 = off.
+    Fails CLOSED on a missing date (no sale). Accepts date or datetime on either side. Sweep
+    (scripts/hold_clock_pt_sweep.py): only 14 d carries a signal; 30-90 d clocks lose."""
+    if not max_days or max_days <= 0 or first_assigned is None or today is None:
+        return False
+    fa = first_assigned.date() if isinstance(first_assigned, _datetime) else first_assigned
+    td = today.date() if isinstance(today, _datetime) else today
+    return (td - fa).days >= int(max_days)
