@@ -125,4 +125,4 @@ def test_intraday_job_is_registered_and_chips_updated():
     assert RiskConfig().wheel_stop_intraday_enabled is True
     t = (ROOT / "src/web/templates/dashboard.html").read_text()
     assert "every 30 min 09:35–15:35 ET plus the 15:45 close check" in t
-    assert "own 5%-of-NLV carve-out" in t
+    assert "own 10%-of-NLV carve-out" in t
