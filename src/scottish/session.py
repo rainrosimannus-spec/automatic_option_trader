@@ -1,0 +1,435 @@
+"""Scottish Looser session logic — briefing, decision, execution, management.
+
+  decide(trigger)  : build the briefing → brain → rails → execute → record (one Decision row)
+  manage()         : every few minutes in RTH: peak/day-start bookkeeping, rails state, the
+                     trader's own exit rules, event-triggered decisions, page requests, snapshot
+Nothing here imports the options strategies or their ledger.
+"""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict
+from datetime import datetime, date
+from typing import Optional
+
+import pytz
+
+from src.core.logger import get_logger
+from src.scottish import db as sdb
+from src.scottish.brain import Plan, PlanOrder, run_brain
+from src.scottish.broker import ScottishBroker
+from src.scottish.config import ScottishConfig
+from src.scottish.rails import AccountCtx, Holding, ProposedOrder, Quote, Verdict, account_state, check_plan
+
+log = get_logger(__name__)
+ET = pytz.timezone("US/Eastern")
+
+
+def now_et() -> datetime:
+    return datetime.now(ET)
+
+
+def _rth(now: datetime) -> bool:
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 100 + now.minute
+    return 930 <= hm < 1600
+
+
+def _pct(a: Optional[float], b: Optional[float]) -> Optional[float]:
+    if a and b and b > 0:
+        return round(a / b - 1, 4)
+    return None
+
+
+class ScottishSession:
+    def __init__(self, cfg: ScottishConfig, broker: ScottishBroker, alerts=None):
+        self.cfg = cfg
+        self.broker = broker
+        self.alerts = alerts
+        self._spy_at_last_decision: Optional[float] = None
+        self._event_decisions_today = 0
+        self._event_day: Optional[date] = None
+
+    # ── alerts ─────────────────────────────────────────────────────────────────────────────
+    def alert(self, text: str, priority: str = "default") -> None:
+        log.info("scottish_alert", text=text[:200])
+        if self.alerts is not None:
+            try:
+                self.alerts.send(f"{self.cfg.alert_prefix}: {text}", priority=priority)
+            except Exception as e:
+                log.warning("scottish_alert_failed", error=str(e))
+
+    # ── bookkeeping ────────────────────────────────────────────────────────────────────────
+    def _bookkeep(self, s, nlv: float) -> tuple[str, str, float, float]:
+        """Update peak / day-start, return (state, reason, peak, day_start). Halt is sticky."""
+        today = now_et().date().isoformat()
+        if sdb.get_state(s, "day_start_date") != today and nlv > 0:
+            sdb.set_state(s, "day_start_date", today)
+            sdb.set_state(s, "day_start_nlv", nlv)
+            self._event_decisions_today = 0
+        peak = sdb.get_float(s, "peak_nlv", 0.0)
+        if nlv > peak:
+            peak = nlv
+            sdb.set_state(s, "peak_nlv", peak)
+        day_start = sdb.get_float(s, "day_start_nlv", nlv)
+        state, reason = account_state(nlv, peak, day_start, self.cfg.rails)
+        if sdb.get_state(s, "halted") == "1":
+            state, reason = "halt", "halted — waiting for Rain to re-arm on /scottish"
+        elif state == "halt":
+            sdb.set_state(s, "halted", "1")
+            sdb.journal(s, "halt", reason)
+            self.alert(f"HALT — {reason}. Open orders cancelled. Re-arm on /scottish.", priority="urgent")
+            try:
+                self.broker.cancel_all_own()
+            except Exception as e:
+                log.warning("scottish_halt_cancel_failed", error=str(e))
+        if state == "ok" and sdb.get_state(s, "paused") == "1":
+            state, reason = "paused", "paused by Rain on /scottish"
+        return state, reason, peak, day_start
+
+    def _ctx(self, nums, holdings: list[Holding]) -> AccountCtx:
+        quotes = {h.key: Quote(last=h.mark) for h in holdings if h.mark}
+        gross = sum(h.quantity * h.mark for h in holdings if h.sec_type == "STK" and h.quantity > 0)
+        return AccountCtx(nlv=nums.nlv, peak_nlv=0.0, day_start_nlv=0.0, holdings=holdings, quotes=quotes,
+                          gross_stock_notional=gross)
+
+    # ── briefing ───────────────────────────────────────────────────────────────────────────
+    def market_snapshot(self) -> dict:
+        snap: dict = {}
+        for sym in ("SPY", "QQQ", "IWM", "TLT", "GLD"):
+            hist = self.broker.history(sym, 260)
+            closes = [c for _, c in hist]
+            if not closes:
+                continue
+            last = closes[-1]
+            row = {"last": round(last, 2), "chg_5d": _pct(last, closes[-6] if len(closes) > 6 else None),
+                   "chg_20d": _pct(last, closes[-21] if len(closes) > 21 else None)}
+            if sym == "SPY" and len(closes) >= 200:
+                ma50 = sum(closes[-50:]) / 50
+                ma200 = sum(closes[-200:]) / 200
+                rets = [math.log(closes[i] / closes[i - 1]) for i in range(len(closes) - 20, len(closes))]
+                mu = sum(rets) / len(rets)
+                rv = (sum((r - mu) ** 2 for r in rets) / (len(rets) - 1)) ** 0.5 * math.sqrt(252)
+                row.update({"vs_ma50": _pct(last, ma50), "vs_ma200": _pct(last, ma200), "rv20_ann": round(rv, 3),
+                            "high_252": round(max(closes[-252:]), 2), "off_high": _pct(last, max(closes[-252:]))})
+            snap[sym] = row
+        vix = self.broker.index_level("VIX")
+        if vix:
+            snap["VIX"] = round(vix, 2)
+        return snap
+
+    def build_briefing(self, trigger: str) -> tuple[str, AccountCtx, dict]:
+        nums = self.broker.account_numbers()
+        holdings = self.broker.holdings()
+        open_orders = self.broker.open_orders()
+        with sdb.scot_session() as s:
+            state, reason, peak, day_start = self._bookkeep(s, nums.nlv)
+            rules = [{"id": r.id, "contract": r.contract_key, "kind": r.kind, "level": r.level, "note": r.note} for r in sdb.active_rules(s)]
+            past = [{"when": d.ts.strftime("%Y-%m-%d %H:%M UTC"), "trigger": d.trigger, "status": d.status,
+                     "regime": d.regime, "thesis": d.thesis[:700]} for d in sdb.recent_decisions(s, 6)]
+            fills = [{"when": o.updated_at.strftime("%m-%d %H:%M"), "what": f"{o.action} {o.quantity} {o.symbol} {o.sec_type} {o.right} {o.strike:g} {o.expiry}".replace("  ", " ").strip(),
+                      "fill": o.fill_price, "status": o.status} for o in s.query(sdb.Order).order_by(sdb.Order.id.desc()).limit(12).all()]
+        ctx = self._ctx(nums, holdings)
+        ctx.peak_nlv, ctx.day_start_nlv = peak, day_start
+        rails = self.cfg.rails
+        market = self.market_snapshot()
+        now = now_et()
+        brief = {
+            "now_et": now.strftime("%A %Y-%m-%d %H:%M ET"), "trigger": trigger,
+            "session": "regular hours" if _rth(now) else "outside regular hours (orders rest till the open)",
+            "account": {"currency": nums.currency, "nlv": round(nums.nlv, 2), "cash": round(nums.cash, 2),
+                        "buying_power": round(nums.buying_power, 2), "maint_margin": round(nums.maint_margin, 2),
+                        "excess_liquidity": round(nums.excess_liquidity, 2), "unrealized": round(nums.unrealized, 2),
+                        "realized_today": round(nums.realized_day, 2), "peak_nlv": round(peak, 2), "day_start_nlv": round(day_start, 2)},
+            "rails": {"state": state, "reason": reason,
+                      "per_position_max_loss": round(nums.nlv * rails.per_position_max_loss_pct, 2),
+                      "day_halt_below_nlv": round(day_start * (1 - rails.daily_loss_halt_pct), 2) if day_start else None,
+                      "hard_halt_below_nlv": round(peak * (1 - rails.drawdown_halt_pct), 2) if peak else None,
+                      "max_stock_notional": round(nums.nlv * rails.max_gross_stock_notional_pct, 2),
+                      "max_orders_per_plan": rails.max_orders_per_decision,
+                      "worst_case_pricing": {"long_stock": f"{rails.stock_crash_assumption:.0%} of notional", "long_option": "premium",
+                                             "vertical": "width − credit", "covered_call": "0", "naked_short": "forbidden"}},
+            "positions": [{"key": h.key, "qty": h.quantity, "mark": round(h.mark, 2), "avg_cost": round(h.avg_cost, 2),
+                           "unrl": round((h.mark - h.avg_cost) * h.quantity * (100 if h.sec_type == "OPT" else 1), 2) if h.mark and h.avg_cost else None}
+                          for h in holdings],
+            "open_orders": open_orders, "active_rules": rules, "recent_fills": fills, "market": market,
+            "previous_sessions": past,
+        }
+        text = "BRIEFING (JSON):\n" + json.dumps(brief, default=str, indent=1) + \
+               "\n\nTools: get_quotes, get_history, get_option_chain. Then submit_plan or no_action once."
+        return text, ctx, brief
+
+    # ── tools for the brain ────────────────────────────────────────────────────────────────
+    def tools_impl(self) -> dict:
+        def get_history(symbol: str, days: int = 260):
+            hist = self.broker.history(symbol, days)
+            closes = [c for _, c in hist]
+            if not closes:
+                return {"error": f"no history for {symbol}"}
+            last = closes[-1]
+            out = {"symbol": symbol.upper(), "last": last, "n": len(closes),
+                   "chg_5d": _pct(last, closes[-6]) if len(closes) > 6 else None,
+                   "chg_20d": _pct(last, closes[-21]) if len(closes) > 21 else None,
+                   "chg_60d": _pct(last, closes[-61]) if len(closes) > 61 else None,
+                   "ma20": round(sum(closes[-20:]) / 20, 2) if len(closes) >= 20 else None,
+                   "ma50": round(sum(closes[-50:]) / 50, 2) if len(closes) >= 50 else None,
+                   "ma200": round(sum(closes[-200:]) / 200, 2) if len(closes) >= 200 else None,
+                   "high_252": max(closes[-252:]), "low_252": min(closes[-252:])}
+            if len(closes) > 21:
+                rets = [math.log(closes[i] / closes[i - 1]) for i in range(len(closes) - 20, len(closes))]
+                mu = sum(rets) / 20
+                out["rv20_ann"] = round((sum((r - mu) ** 2 for r in rets) / 19) ** 0.5 * math.sqrt(252), 3)
+            step = max(1, len(hist) // 60)
+            out["closes"] = [(d, round(c, 2)) for d, c in hist[::step]][-60:]
+            return out
+        return {"get_quotes": lambda symbols: self.broker.quotes(list(symbols)),
+                "get_history": get_history,
+                "get_option_chain": lambda symbol, min_dte, max_dte, moneyness_pct=0.1:
+                    self.broker.option_chain(symbol, int(min_dte), int(max_dte), float(moneyness_pct))}
+
+    # ── decision ───────────────────────────────────────────────────────────────────────────
+    def decide(self, trigger: str = "scheduled", dry: bool = False) -> int:
+        """Run one brain session and act on it. Returns the Decision id."""
+        briefing, ctx, brief = self.build_briefing(trigger)
+        with sdb.scot_session() as s:
+            d = sdb.Decision(trigger="dry" if dry else trigger, model=self.cfg.model, briefing=briefing, nlv_at=ctx.nlv)
+            s.add(d); s.flush(); did = d.id
+            sdb.journal(s, "decision", f"session started ({trigger})", did)
+        res = run_brain(self.cfg, briefing, self.tools_impl())
+        with sdb.scot_session() as s:
+            d = s.get(sdb.Decision, did)
+            d.served_by, d.input_tokens, d.output_tokens = res.served_by, res.input_tokens, res.output_tokens
+            d.seconds, d.tool_calls, d.transcript_json = res.seconds, res.tool_calls, sdb.dumps(res.transcript)
+            if res.error:
+                d.status, d.error = "error", res.error
+                sdb.journal(s, "error", res.error, did)
+                self.alert(f"brain error: {res.error[:160]}", priority="high")
+                return did
+            if res.plan is None:
+                d.status, d.thesis = "no_action", res.no_action_reason
+                sdb.journal(s, "decision", f"no action: {res.no_action_reason[:300]}", did)
+                self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
+                return did
+            plan = res.plan
+            d.thesis, d.regime, d.plan_json = plan.thesis, plan.regime[:128], plan.model_dump_json()
+        self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
+        self._apply_rules(did, plan)
+        state = brief["rails"]["state"]
+        self._execute(did, plan, ctx, state, dry=dry or self.cfg.dry_run)
+        return did
+
+    def _apply_rules(self, did: int, plan: Plan) -> None:
+        with sdb.scot_session() as s:
+            for rid in plan.cancel_rule_ids:
+                r = s.get(sdb.Rule, rid)
+                if r is not None and r.active:
+                    r.active = False
+                    sdb.journal(s, "rule", f"rule {rid} cancelled by the trader", did)
+            for pr in plan.rules:
+                s.add(sdb.Rule(decision_id=did, contract_key=pr.contract_key.strip().upper(), kind=pr.kind, level=pr.level, note=pr.note))
+                sdb.journal(s, "rule", f"{pr.kind} {pr.level:g} on {pr.contract_key}: {pr.note[:200]}", did)
+
+    def _price_for(self, o: ProposedOrder, order_type: str) -> tuple[Optional[Quote], float]:
+        if o.sec_type == "OPT":
+            q = self.broker.option_quote(o.symbol, o.expiry, o.right, o.strike)
+        else:
+            q = self.broker.snapshot_quote(self.broker._contract(o.symbol))
+        if order_type == "LMT" and o.limit_price > 0:
+            return q, o.limit_price
+        # marketable limit
+        if o.action == "BUY":
+            px = q.ask or (q.mid * 1.002 if q.mid else 0.0)
+        else:
+            px = q.bid or (q.mid * 0.998 if q.mid else 0.0)
+        return q, round(px, 2)
+
+    def _execute(self, did: int, plan: Plan, ctx: AccountCtx, state: str, dry: bool) -> None:
+        proposed: list[ProposedOrder] = []
+        for po in plan.orders:
+            proposed.append(ProposedOrder(symbol=po.symbol, action=po.action, quantity=po.quantity, sec_type=po.sec_type,
+                                          right=po.right, strike=po.strike, expiry=po.expiry, limit_price=po.limit_price,
+                                          intent=po.intent, group=po.group, rationale=po.rationale))
+        # fresh quotes for every proposed contract so the rails price the worst case on the market, not the plan
+        order_types = [po.order_type for po in plan.orders]
+        prices: list[float] = []
+        for o, ot in zip(proposed, order_types):
+            q, px = self._price_for(o, ot)
+            ctx.quotes[o.key] = q or Quote()
+            prices.append(px)
+            if o.limit_price <= 0:
+                o.limit_price = px
+        verdicts = check_plan(proposed, ctx, self.cfg.rails, state)
+        with sdb.scot_session() as s:
+            d = s.get(sdb.Decision, did)
+            d.rails_json = sdb.dumps([{"order": o.key, "action": o.action, "qty": o.quantity, "ok": v.ok, "reason": v.reason, "worst_case": v.worst_case}
+                                      for o, v in zip(proposed, verdicts)])
+            rows = []
+            for o, v, px in zip(proposed, verdicts, prices):
+                row = sdb.Order(decision_id=did, group=o.group, symbol=o.symbol, sec_type=o.sec_type, right=o.right, strike=o.strike,
+                                expiry=o.expiry, action=o.action, quantity=o.quantity, intent=o.intent, limit_price=px,
+                                rationale=o.rationale[:2000], rail_verdict=v.reason[:1000], worst_case=v.worst_case,
+                                status="vetoed" if not v.ok else ("dry" if dry else "new"))
+                s.add(row); rows.append(row)
+                if not v.ok:
+                    sdb.journal(s, "veto", f"{o.action} {o.quantity} {o.key}: {v.reason[:300]}", did)
+            s.flush()
+            ids = [r.id for r in rows]
+            if not proposed:
+                d.status = "no_action"
+            elif all(not v.ok for v in verdicts):
+                d.status = "vetoed"
+            elif dry:
+                d.status = "dry"
+        if dry or not any(v.ok for v in verdicts):
+            if any(not v.ok for v in verdicts):
+                self.alert(f"{sum(not v.ok for v in verdicts)} of {len(verdicts)} orders vetoed by the rails")
+            return
+        # place: per group, BUY legs first (long legs), then SELL legs — a short leg only after its long leg filled
+        groups: dict[str, list[int]] = {}
+        for i, o in enumerate(proposed):
+            groups.setdefault(o.group or f"__{i}", []).append(i)
+        filled_any = False
+        for gname, idx in groups.items():
+            idx = sorted(idx, key=lambda i: 0 if proposed[i].action == "BUY" else 1)
+            long_ok = True
+            for i in idx:
+                o, v = proposed[i], verdicts[i]
+                if not v.ok:
+                    continue
+                if o.action == "SELL" and o.sec_type == "OPT" and not v.is_closing and not long_ok:
+                    self._mark(ids[i], "cancelled", "long leg of the group did not fill — short leg withheld")
+                    continue
+                st, fq, fp, comm = self._work_order(o, ids[i])
+                if st == "filled":
+                    filled_any = True
+                elif o.action == "BUY" and len(idx) > 1:
+                    long_ok = False
+        with sdb.scot_session() as s:
+            d = s.get(sdb.Decision, did)
+            d.status = "executed" if filled_any else "partial"
+
+    def _mark(self, oid: int, status: str, message: str = "", **kw) -> None:
+        with sdb.scot_session() as s:
+            r = s.get(sdb.Order, oid)
+            if r is None:
+                return
+            r.status, r.message, r.updated_at = status, message[:1000], datetime.utcnow()
+            for k, v in kw.items():
+                setattr(r, k, v)
+            kind = "fill" if status == "filled" else "order"
+            sdb.journal(s, kind, f"{r.action} {r.quantity} {r.symbol} {r.sec_type} {r.right} {r.strike:g} {r.expiry} → {status} {message[:120]}".replace("  ", " "), r.decision_id or 0)
+
+    def _work_order(self, o: ProposedOrder, oid: int) -> tuple[str, int, float, float]:
+        """Place, then re-price toward the far side every `reprice_every_secs` within the rail distance."""
+        trade = self.broker.place_limit(o.symbol, o.action, o.quantity, o.limit_price, sec_type=o.sec_type,
+                                        right=o.right, strike=o.strike, expiry=o.expiry)
+        if trade is None:
+            self._mark(oid, "rejected", "gateway rejected or contract did not qualify")
+            return "rejected", 0, 0.0, 0.0
+        self._mark(oid, "submitted", "", ibkr_order_id=int(trade.order.orderId))
+        waited = 0
+        price = o.limit_price
+        ref = price
+        while waited < self.cfg.fill_wait_secs:
+            st, fq, fp, comm = self.broker.wait_fill(trade, self.cfg.reprice_every_secs)
+            waited += self.cfg.reprice_every_secs
+            if st == "Filled":
+                self._mark(oid, "filled", f"avg {fp:.2f}", filled_qty=fq, fill_price=fp, commission=comm)
+                self.alert(f"filled {o.action} {fq} {o.key} @ {fp:.2f}")
+                return "filled", fq, fp, comm
+            if st in ("Cancelled", "Inactive", "ApiCancelled"):
+                self._mark(oid, "cancelled", f"gateway status {st}", filled_qty=fq, fill_price=fp)
+                return "cancelled", fq, fp, comm
+            # step 0.4% toward the far side, never beyond the rail distance from the first price
+            step = max(0.01, round(ref * 0.004, 2))
+            new = price + step if o.action == "BUY" else price - step
+            if abs(new - ref) / ref <= self.cfg.rails.max_limit_distance_pct:
+                price = new
+                try:
+                    self.broker.modify_limit(trade, price)
+                except Exception as e:
+                    log.warning("scottish_reprice_failed", error=str(e))
+        st, fq, fp, comm = self.broker.wait_fill(trade, 1)
+        if st == "Filled":
+            self._mark(oid, "filled", f"avg {fp:.2f}", filled_qty=fq, fill_price=fp, commission=comm)
+            return "filled", fq, fp, comm
+        self.broker.cancel(trade)
+        st2, fq, fp, comm = self.broker.wait_fill(trade, 3)
+        if fq > 0:
+            self._mark(oid, "partial", f"{fq}/{o.quantity} filled, rest cancelled", filled_qty=fq, fill_price=fp, commission=comm)
+            return "partial", fq, fp, comm
+        self._mark(oid, "cancelled", "not filled within the working window")
+        return "cancelled", 0, 0.0, 0.0
+
+    # ── management pass ────────────────────────────────────────────────────────────────────
+    def manage(self) -> dict:
+        nums = self.broker.account_numbers()
+        holdings = self.broker.holdings()
+        with sdb.scot_session() as s:
+            state, reason, peak, day_start = self._bookkeep(s, nums.nlv)
+            s.add(sdb.Snapshot(nlv=nums.nlv, cash=nums.cash, buying_power=nums.buying_power, maint_margin=nums.maint_margin,
+                               excess_liquidity=nums.excess_liquidity, unrealized=nums.unrealized, realized_day=nums.realized_day,
+                               positions_json=sdb.dumps([asdict(h) for h in holdings]), account_state=state))
+            rules = sdb.active_rules(s)
+            want_decision = sdb.get_state(s, "request_decision") == "1"
+            if want_decision:
+                sdb.set_state(s, "request_decision", "0")
+        fired = self._enforce_rules(rules, holdings, state)
+        out = {"state": state, "reason": reason, "nlv": nums.nlv, "rules_fired": fired}
+        now = now_et()
+        if want_decision and state != "halt":
+            self.decide("manual")
+            out["decision"] = "manual"
+        elif state == "ok" and _rth(now) and self._spy_at_last_decision and self.cfg.event_decision_spy_move_pct > 0:
+            if self._event_day != now.date():
+                self._event_day, self._event_decisions_today = now.date(), 0
+            spy = self.broker.snapshot_quote(self.broker._contract("SPY")).mid
+            if spy and abs(spy / self._spy_at_last_decision - 1) >= self.cfg.event_decision_spy_move_pct \
+                    and self._event_decisions_today < self.cfg.max_event_decisions_per_day:
+                self._event_decisions_today += 1
+                self.alert(f"SPY moved {spy / self._spy_at_last_decision - 1:+.1%} since the last session — extra decision")
+                self.decide("event")
+                out["decision"] = "event"
+        return out
+
+    def _enforce_rules(self, rules, holdings: list[Holding], state: str) -> list[int]:
+        fired: list[int] = []
+        now = now_et()
+        by_key = {h.key: h for h in holdings}
+        for r in rules:
+            h = by_key.get(r.contract_key)
+            if h is None or h.quantity == 0:
+                continue
+            hit = False
+            if r.kind == "exit_at":
+                hit = now.hour * 100 + now.minute >= int(r.level) and _rth(now)
+            else:
+                q = self.broker.option_quote(h.symbol, h.expiry, h.right, h.strike) if h.sec_type == "OPT" \
+                    else self.broker.snapshot_quote(self.broker._contract(h.symbol))
+                mark = q.mid or h.mark
+                if not mark:
+                    continue
+                hit = (mark <= r.level) if r.kind == "stop_below" else (mark >= r.level)
+            if not hit or not _rth(now):
+                continue
+            action = "SELL" if h.quantity > 0 else "BUY"
+            o = ProposedOrder(symbol=h.symbol, action=action, quantity=abs(h.quantity), sec_type=h.sec_type, right=h.right,
+                              strike=h.strike, expiry=h.expiry, intent="close", rationale=f"rule {r.id} {r.kind} {r.level:g}: {r.note}")
+            q, px = self._price_for(o, "MKT")
+            o.limit_price = px
+            with sdb.scot_session() as s:
+                row = sdb.Order(decision_id=r.decision_id, symbol=o.symbol, sec_type=o.sec_type, right=o.right, strike=o.strike,
+                                expiry=o.expiry, action=o.action, quantity=o.quantity, intent="close", limit_price=px,
+                                rationale=o.rationale, source="rule", rail_verdict="closing order (rule)", status="new")
+                s.add(row); s.flush(); oid = row.id
+                rr = s.get(sdb.Rule, r.id)
+                rr.active, rr.fired_at = False, datetime.utcnow()
+                sdb.journal(s, "rule", f"rule {r.id} fired: {r.kind} {r.level:g} on {r.contract_key} (mark hit) → close", r.decision_id or 0)
+            fired.append(r.id)
+            if self.cfg.dry_run:
+                self._mark(oid, "dry", "dry run")
+                continue
+            self._work_order(o, oid)
+        return fired

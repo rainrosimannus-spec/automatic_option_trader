@@ -1,0 +1,194 @@
+"""Scottish Looser ledger — its OWN SQLite file (data/scottish.db) and its OWN DeclarativeBase.
+
+Nothing here touches data/options.db or data/trades.db, and no table name here is shared with
+them. The dashboard route opens this file read-only through the same helpers.
+"""
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Iterator, Optional
+
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+
+
+class ScotBase(DeclarativeBase):
+    pass
+
+
+class State(ScotBase):
+    """Key/value flags: halted, paused, peak_nlv, day_start_nlv, day_start_date, request_decision ..."""
+    __tablename__ = "scot_state"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Snapshot(ScotBase):
+    __tablename__ = "scot_snapshots"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    nlv: Mapped[float] = mapped_column(Float, default=0.0)
+    cash: Mapped[float] = mapped_column(Float, default=0.0)
+    buying_power: Mapped[float] = mapped_column(Float, default=0.0)
+    maint_margin: Mapped[float] = mapped_column(Float, default=0.0)
+    excess_liquidity: Mapped[float] = mapped_column(Float, default=0.0)
+    unrealized: Mapped[float] = mapped_column(Float, default=0.0)
+    realized_day: Mapped[float] = mapped_column(Float, default=0.0)
+    positions_json: Mapped[str] = mapped_column(Text, default="[]")
+    account_state: Mapped[str] = mapped_column(String(16), default="ok")   # ok | day_halt | halt | paused
+
+
+class Decision(ScotBase):
+    """One brain session: briefing in, reasoning + plan out, rail verdicts, outcome."""
+    __tablename__ = "scot_decisions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="scheduled")   # scheduled | event | manual | dry
+    model: Mapped[str] = mapped_column(String(64), default="")
+    served_by: Mapped[str] = mapped_column(String(64), default="")
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    tool_calls: Mapped[int] = mapped_column(Integer, default=0)
+    briefing: Mapped[str] = mapped_column(Text, default="")        # what the trader was shown
+    transcript_json: Mapped[str] = mapped_column(Text, default="[]")  # tool calls + trimmed results
+    thesis: Mapped[str] = mapped_column(Text, default="")
+    regime: Mapped[str] = mapped_column(String(128), default="")
+    plan_json: Mapped[str] = mapped_column(Text, default="{}")
+    rails_json: Mapped[str] = mapped_column(Text, default="[]")    # per-order verdicts
+    status: Mapped[str] = mapped_column(String(16), default="proposed")  # proposed|executed|partial|vetoed|no_action|error|dry
+    error: Mapped[str] = mapped_column(Text, default="")
+    nlv_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class Order(ScotBase):
+    __tablename__ = "scot_orders"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    decision_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    group: Mapped[str] = mapped_column(String(32), default="")
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    sec_type: Mapped[str] = mapped_column(String(8), default="STK")   # STK | OPT
+    right: Mapped[str] = mapped_column(String(1), default="")         # C | P
+    strike: Mapped[float] = mapped_column(Float, default=0.0)
+    expiry: Mapped[str] = mapped_column(String(8), default="")        # yyyymmdd
+    action: Mapped[str] = mapped_column(String(4))                    # BUY | SELL
+    quantity: Mapped[int] = mapped_column(Integer)
+    intent: Mapped[str] = mapped_column(String(8), default="open")    # open | close
+    limit_price: Mapped[float] = mapped_column(Float, default=0.0)
+    rationale: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(16), default="brain")  # brain | rule | manual
+    rail_verdict: Mapped[str] = mapped_column(Text, default="")
+    worst_case: Mapped[float] = mapped_column(Float, default=0.0)
+    ibkr_order_id: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="new")    # new|vetoed|submitted|filled|partial|cancelled|rejected|dry
+    filled_qty: Mapped[int] = mapped_column(Integer, default=0)
+    fill_price: Mapped[float] = mapped_column(Float, default=0.0)
+    commission: Mapped[float] = mapped_column(Float, default=0.0)
+    message: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Rule(ScotBase):
+    """The trader's own exit rules, enforced by the deterministic manager every few minutes."""
+    __tablename__ = "scot_rules"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    decision_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    contract_key: Mapped[str] = mapped_column(String(64), index=True)   # "AAPL" or "AAPL 20261219 C 250"
+    kind: Mapped[str] = mapped_column(String(16))                       # stop_below | take_above | exit_at
+    level: Mapped[float] = mapped_column(Float, default=0.0)            # price, or minutes-of-day for exit_at
+    note: Mapped[str] = mapped_column(Text, default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    fired_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class Journal(ScotBase):
+    __tablename__ = "scot_journal"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    kind: Mapped[str] = mapped_column(String(24), index=True)   # start|decision|order|fill|veto|rule|halt|alert|error
+    text: Mapped[str] = mapped_column(Text, default="")
+    ref_id: Mapped[int] = mapped_column(Integer, default=0)
+
+
+_engine = None
+_Session = None
+
+
+def get_scot_engine(path: str | None = None):
+    global _engine, _Session
+    if _engine is None:
+        if path is None:
+            from src.scottish.config import get_scottish_config
+            path = get_scottish_config().db_path
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _engine = create_engine(f"sqlite:///{p}", echo=False, connect_args={"check_same_thread": False})
+        ScotBase.metadata.create_all(_engine)
+        _Session = sessionmaker(bind=_engine, expire_on_commit=False)
+    return _engine
+
+
+def reset_engine_for_tests(path: str) -> None:
+    global _engine, _Session
+    _engine = None
+    _Session = None
+    get_scot_engine(path)
+
+
+@contextmanager
+def scot_session() -> Iterator[Session]:
+    get_scot_engine()
+    s = _Session()
+    try:
+        yield s
+        s.commit()
+    except Exception:
+        s.rollback()
+        raise
+    finally:
+        s.close()
+
+
+# ── State helpers ───────────────────────────────────────────────────────────────────────────
+def get_state(s: Session, key: str, default: str = "") -> str:
+    row = s.get(State, key)
+    return row.value if row is not None else default
+
+
+def set_state(s: Session, key: str, value) -> None:
+    row = s.get(State, key)
+    if row is None:
+        s.add(State(key=key, value=str(value), updated_at=datetime.utcnow()))
+    else:
+        row.value = str(value)
+        row.updated_at = datetime.utcnow()
+
+
+def get_float(s: Session, key: str, default: float = 0.0) -> float:
+    v = get_state(s, key, "")
+    try:
+        return float(v) if v != "" else default
+    except ValueError:
+        return default
+
+
+def journal(s: Session, kind: str, text: str, ref_id: int = 0) -> None:
+    s.add(Journal(kind=kind, text=text[:4000], ref_id=ref_id))
+
+
+def active_rules(s: Session) -> list[Rule]:
+    return list(s.scalars(select(Rule).where(Rule.active.is_(True)).order_by(Rule.id)).all())
+
+
+def recent_decisions(s: Session, n: int = 6) -> list[Decision]:
+    return list(s.scalars(select(Decision).order_by(Decision.id.desc()).limit(n)).all())
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, default=str, separators=(",", ":"))

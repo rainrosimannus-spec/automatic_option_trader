@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}Scottish Looser{% endblock %}
+{% block nav_scottish %}bg-gray-800 text-amber-400{% endblock %}
+{% block m_nav_scottish %}bg-gray-800 text-amber-400{% endblock %}
+{% block content %}
+<div class="space-y-5">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-2xl font-bold">🥃 Scottish Looser</h1>
+      <div class="text-xs text-gray-400">Own IBKR account {{ cfg.account or "— not set —" }} · client id {{ cfg.client_id }} · model {{ cfg.model }} · {{ "DRY RUN" if cfg.dry_run else "LIVE" }}
+        · {% if armed %}<span class="text-emerald-400">armed</span>{% else %}<span class="text-amber-400">disarmed (scottish.enabled / account in settings.yaml)</span>{% endif %}</div>
+    </div>
+    <div class="flex gap-2 text-sm">
+      {% if state.get("halted") == "1" %}
+        <form method="post" action="/scottish/rearm"><button class="px-3 py-1.5 rounded bg-red-700 hover:bg-red-600">Re-arm after HALT</button></form>
+      {% endif %}
+      {% if state.get("paused") == "1" %}
+        <form method="post" action="/scottish/resume"><button class="px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-600">Resume</button></form>
+      {% else %}
+        <form method="post" action="/scottish/pause"><button class="px-3 py-1.5 rounded bg-gray-700 hover:bg-gray-600">Pause new risk</button></form>
+      {% endif %}
+      <form method="post" action="/scottish/decide"><button class="px-3 py-1.5 rounded bg-amber-700 hover:bg-amber-600" {% if state.get("request_decision") == "1" %}disabled{% endif %}>{{ "Decision queued…" if state.get("request_decision") == "1" else "Decide now" }}</button></form>
+    </div>
+  </div>
+
+  {% if error is defined %}<div class="bg-red-900/40 border border-red-700 rounded p-3 text-sm">{{ error }}</div>{% endif %}
+
+  {% set st = last.account_state if last else "n/a" %}
+  <div class="grid grid-cols-2 md:grid-cols-6 gap-3 text-sm">
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">NLV</div><div class="text-xl font-semibold">${{ "%.0f"|format(nlv) }}</div><div class="text-xs text-gray-500">since start {{ "%+.1f"|format(ret_total*100) }}%</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">vs peak ${{ "%.0f"|format(peak) }}</div><div class="text-xl font-semibold {{ 'text-red-400' if dd_peak < -0.2 else '' }}">{{ "%+.1f"|format(dd_peak*100) }}%</div><div class="text-xs text-gray-500">HALT at ${{ "%.0f"|format(halt_line) }} (−{{ (cfg.rails.drawdown_halt_pct*100)|int }}%)</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">today vs ${{ "%.0f"|format(day0) }}</div><div class="text-xl font-semibold {{ 'text-red-400' if dd_day < -0.1 else '' }}">{{ "%+.1f"|format(dd_day*100) }}%</div><div class="text-xs text-gray-500">no new risk below ${{ "%.0f"|format(day_halt_line) }} (−{{ (cfg.rails.daily_loss_halt_pct*100)|int }}%)</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">per-position worst case</div><div class="text-xl font-semibold">${{ "%.0f"|format(per_pos_cap) }}</div><div class="text-xs text-gray-500">{{ (cfg.rails.per_position_max_loss_pct*100)|int }}% of NLV, priced by the rails</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">rails state</div><div class="text-xl font-semibold {% if st == 'ok' %}text-emerald-400{% elif st == 'n/a' %}text-gray-400{% else %}text-red-400{% endif %}">{{ st }}</div><div class="text-xs text-gray-500">{% if last %}{{ last.ts.strftime("%m-%d %H:%M") }} UTC{% else %}no snapshot yet{% endif %}</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">costs</div><div class="text-xl font-semibold">${{ "%.2f"|format(commissions) }}</div><div class="text-xs text-gray-500">commissions · {{ tokens_in }}/{{ tokens_out }} tokens (last 12)</div></div>
+  </div>
+
+  {% if series|length > 1 %}
+  <div class="bg-gray-800 rounded p-3">
+    <div class="text-xs text-gray-400 mb-1">NLV, last {{ series|length }} snapshots</div>
+    {% set lo = series|map(attribute='nlv')|min %}{% set hi = series|map(attribute='nlv')|max %}{% set span = (hi - lo) if hi > lo else 1 %}
+    <svg viewBox="0 0 600 120" class="w-full h-28">
+      <polyline fill="none" stroke="#f59e0b" stroke-width="1.5" points="{% for p in series %}{{ (loop.index0 * 600 / (series|length - 1))|round(1) }},{{ (110 - (p.nlv - lo) / span * 100)|round(1) }} {% endfor %}"/>
+      <text x="2" y="12" fill="#9ca3af" font-size="10">{{ "%.0f"|format(hi) }}</text><text x="2" y="118" fill="#9ca3af" font-size="10">{{ "%.0f"|format(lo) }}</text>
+    </svg>
+  </div>
+  {% endif %}
+
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="bg-gray-800 rounded p-3">
+      <h2 class="font-semibold mb-2">Positions <span class="text-xs text-gray-500">(from the last snapshot)</span></h2>
+      {% if positions %}
+      <table class="w-full text-sm"><tr class="text-gray-400 text-xs"><th class="text-left">contract</th><th class="text-right">qty</th><th class="text-right">mark</th><th class="text-right">avg</th></tr>
+        {% for p in positions %}<tr class="border-t border-gray-700"><td>{{ p.key if p.key is defined else (p.symbol ~ (" " ~ p.expiry ~ " " ~ p.right ~ " " ~ p.strike if p.sec_type == "OPT" else "")) }}</td><td class="text-right">{{ p.quantity }}</td><td class="text-right">{{ "%.2f"|format(p.mark or 0) }}</td><td class="text-right">{{ "%.2f"|format(p.avg_cost or 0) }}</td></tr>{% endfor %}
+      </table>{% else %}<div class="text-sm text-gray-500">flat</div>{% endif %}
+      <h2 class="font-semibold mt-4 mb-2">Active exit rules <span class="text-xs text-gray-500">(the trader's own, enforced every {{ cfg.manage_every_min }} min)</span></h2>
+      {% if rules %}<ul class="text-sm space-y-1">{% for r in rules %}<li class="border-t border-gray-700 pt-1"><span class="text-amber-300">{{ r.kind }}</span> {{ "%g"|format(r.level) }} on <b>{{ r.contract_key }}</b> <span class="text-gray-400">— {{ r.note }}</span> <span class="text-xs text-gray-600">#{{ r.id }}</span></li>{% endfor %}</ul>{% else %}<div class="text-sm text-gray-500">none</div>{% endif %}
+    </div>
+    <div class="bg-gray-800 rounded p-3">
+      <h2 class="font-semibold mb-2">Orders</h2>
+      {% if orders %}
+      <div class="max-h-80 overflow-y-auto"><table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">when</th><th class="text-left">order</th><th class="text-right">limit</th><th class="text-right">fill</th><th class="text-left">status</th></tr>
+        {% for o in orders %}<tr class="border-t border-gray-700 align-top"><td class="whitespace-nowrap">{{ o.ts.strftime("%m-%d %H:%M") }}</td>
+          <td>{{ o.action }} {{ o.quantity }} {{ o.symbol }}{% if o.sec_type == "OPT" %} {{ o.expiry }} {{ o.right }} {{ "%g"|format(o.strike) }}{% endif %} <span class="text-gray-500">{{ o.intent }}{% if o.source != "brain" %} · {{ o.source }}{% endif %}</span>
+            {% if o.status == "vetoed" %}<div class="text-red-400">{{ o.rail_verdict }}</div>{% endif %}</td>
+          <td class="text-right">{{ "%.2f"|format(o.limit_price) }}</td><td class="text-right">{% if o.filled_qty %}{{ o.filled_qty }} @ {{ "%.2f"|format(o.fill_price) }}{% endif %}</td>
+          <td class="{% if o.status == 'filled' %}text-emerald-400{% elif o.status in ('vetoed','rejected') %}text-red-400{% elif o.status == 'dry' %}text-blue-300{% else %}text-gray-300{% endif %}">{{ o.status }}</td></tr>{% endfor %}
+      </table></div>{% else %}<div class="text-sm text-gray-500">none yet</div>{% endif %}
+    </div>
+  </div>
+
+  <div class="bg-gray-800 rounded p-3">
+    <h2 class="font-semibold mb-2">Decisions <span class="text-xs text-gray-500">— what the trader thought and did</span></h2>
+    {% if decisions %}
+    <div class="space-y-3">
+    {% for row in decisions %}{% set d = row.d %}
+      <details class="border border-gray-700 rounded p-2" {% if loop.first %}open{% endif %}>
+        <summary class="cursor-pointer text-sm"><span class="text-gray-400">{{ d.ts.strftime("%Y-%m-%d %H:%M") }} UTC</span> · {{ d.trigger }} ·
+          <span class="{% if d.status == 'executed' %}text-emerald-400{% elif d.status in ('vetoed','error') %}text-red-400{% elif d.status == 'dry' %}text-blue-300{% else %}text-gray-300{% endif %}">{{ d.status }}</span>
+          {% if d.regime %}· <span class="text-amber-300">{{ d.regime }}</span>{% endif %}
+          <span class="text-xs text-gray-500">· {{ d.tool_calls }} tool calls · {{ d.input_tokens }}/{{ d.output_tokens }} tok · {{ d.seconds }} s{% if d.served_by and d.served_by != d.model %} · served by {{ d.served_by }}{% endif %}</span></summary>
+        <div class="mt-2 text-sm whitespace-pre-wrap">{{ d.thesis }}</div>
+        {% if d.error %}<div class="mt-1 text-sm text-red-400">{{ d.error }}</div>{% endif %}
+        {% if row.rails %}<table class="mt-2 w-full text-xs"><tr class="text-gray-400"><th class="text-left">order</th><th class="text-right">worst case</th><th class="text-left">rails</th></tr>
+          {% for v in row.rails %}<tr class="border-t border-gray-700"><td>{{ v.action }} {{ v.qty }} {{ v.order }}</td><td class="text-right">{{ "%.0f"|format(v.worst_case or 0) }}</td><td class="{{ 'text-emerald-400' if v.ok else 'text-red-400' }}">{{ v.reason }}</td></tr>{% endfor %}</table>{% endif %}
+        {% if row.plan.get("next_review") %}<div class="mt-1 text-xs text-gray-400">next review: {{ row.plan.next_review }}</div>{% endif %}
+        {% if row.transcript %}<details class="mt-2"><summary class="text-xs text-gray-500 cursor-pointer">research ({{ row.transcript|length }} tool calls)</summary>
+          <div class="text-xs font-mono text-gray-400 space-y-1 mt-1">{% for t in row.transcript %}<div><b>{{ t.tool }}</b> {{ t.input }}{% if t.result %} → {{ t.result[:600] }}{% endif %}</div>{% endfor %}</div></details>{% endif %}
+      </details>
+    {% endfor %}
+    </div>{% else %}<div class="text-sm text-gray-500">no sessions yet — decisions run at {{ cfg.decision_times_et|join(", ") }} ET on trading days</div>{% endif %}
+  </div>
+
+  <div class="bg-gray-800 rounded p-3">
+    <h2 class="font-semibold mb-2">Journal</h2>
+    <div class="max-h-72 overflow-y-auto text-xs font-mono space-y-0.5">{% for j in journal %}<div><span class="text-gray-500">{{ j.ts.strftime("%m-%d %H:%M:%S") }}</span> <span class="text-amber-300">{{ j.kind }}</span> {{ j.text }}</div>{% else %}<div class="text-gray-500">empty</div>{% endfor %}</div>
+  </div>
+
+  <div class="text-xs text-gray-500 border-t border-gray-800 pt-3">
+    Rails (Rain, 2026-12-05), enforced by code: worst case per position ≤ {{ (cfg.rails.per_position_max_loss_pct*100)|int }}% of NLV · NLV −{{ (cfg.rails.daily_loss_halt_pct*100)|int }}% on the day → no new risk · NLV −{{ (cfg.rails.drawdown_halt_pct*100)|int }}% from peak → HALT until re-armed here · no undefined risk (short stock, naked options) · no stock leverage. The trader is Claude ({{ cfg.model }}); it chooses instruments freely within those rails at {{ cfg.decision_times_et|join(", ") }} ET, plus an extra session when SPY moves {{ (cfg.event_decision_spy_move_pct*100)|round(1) }}% since the last one. Sessions are regular hours only. Nothing here appears on the options dashboard; nothing from the options account appears here.
+  </div>
+</div>
+{% endblock %}

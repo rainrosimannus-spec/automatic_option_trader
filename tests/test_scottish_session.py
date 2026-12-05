@@ -1,0 +1,138 @@
+"""Session logic with a fake broker and a fake brain: dry decisions record verdicts, rules fire closes,
+halt is sticky, nothing is sent in dry mode."""
+from types import SimpleNamespace as NS
+
+import pytest
+
+from src.scottish import db as sdb
+from src.scottish import session as sess_mod
+from src.scottish.brain import BrainResult, Plan
+from src.scottish.broker import AccountNumbers
+from src.scottish.config import ScottishConfig
+from src.scottish.rails import Holding, Quote
+
+
+class FakeBroker:
+    def __init__(self, nlv=10_000.0, holdings=None):
+        self.nums = AccountNumbers(nlv=nlv, cash=nlv, buying_power=nlv, excess_liquidity=nlv)
+        self._holdings = holdings or []
+        self.placed = []
+        self.cancelled_all = 0
+        self.quotes = {"SPY": Quote(bid=600.0, ask=600.2), "AAPL": Quote(bid=199.9, ask=200.1)}
+    def is_connected(self): return True
+    def account_numbers(self): return self.nums
+    def holdings(self): return self._holdings
+    def open_orders(self): return []
+    def history(self, sym, days=260): return [(f"d{i}", 600.0 + i * 0.1) for i in range(260)]
+    def index_level(self, sym="VIX", exchange="CBOE"): return 17.0
+    def _contract(self, symbol, sec_type="STK", right="", strike=0.0, expiry=""): return NS(symbol=symbol)
+    def snapshot_quote(self, contract, wait=3.0): return self.quotes.get(contract.symbol, Quote())
+    def option_quote(self, symbol, expiry, right, strike): return Quote(bid=1.0, ask=1.2)
+    def quotes(self, symbols): return {s: {"bid": 1, "ask": 2} for s in symbols}
+    def option_chain(self, *a, **k): return {"expirations": []}
+    def cancel_all_own(self): self.cancelled_all += 1; return 0
+    def place_limit(self, symbol, action, quantity, limit_price, **kw):
+        self.placed.append((symbol, action, quantity, limit_price, kw))
+        return NS(order=NS(orderId=len(self.placed)), orderStatus=NS(status="Filled", filled=quantity, avgFillPrice=limit_price), fills=[])
+    def wait_fill(self, trade, secs): return "Filled", trade.orderStatus.filled, trade.orderStatus.avgFillPrice, 1.0
+    def modify_limit(self, t, p): pass
+    def cancel(self, t): pass
+
+
+@pytest.fixture
+def scot_db(tmp_path):
+    sdb.reset_engine_for_tests(str(tmp_path / "scot.db"))
+    yield
+    sdb.reset_engine_for_tests(str(tmp_path / "scot2.db"))
+
+
+def plan(**kw):
+    base = {"thesis": "t", "regime": "r", "orders": [], "rules": [], "cancel_rule_ids": [], "next_review": ""}
+    base.update(kw)
+    return Plan.model_validate(base)
+
+
+def test_dry_decision_records_verdicts_and_sends_nothing(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=True)
+    b = FakeBroker()
+    s = sess_mod.ScottishSession(cfg, b)
+    p = plan(orders=[{"symbol": "SPY", "action": "BUY", "quantity": 6, "limit_price": 600.1},                 # 6×600×50% = 1,800 ok
+                     {"symbol": "AAPL", "action": "SELL", "quantity": 10, "limit_price": 200.0}],              # short stock → veto
+             rules=[{"contract_key": "SPY", "kind": "stop_below", "level": 570, "note": "wrong"}])
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=p, tool_calls=1, served_by="m"))
+    did = s.decide("manual", dry=True)
+    assert b.placed == []
+    with sdb.scot_session() as db:
+        d = db.get(sdb.Decision, did)
+        assert d.status == "dry" and "BRIEFING" in d.briefing and d.nlv_at == 10_000
+        rows = db.query(sdb.Order).order_by(sdb.Order.id).all()
+        assert [r.status for r in rows] == ["dry", "vetoed"]
+        assert rows[0].worst_case == pytest.approx(1800.3, abs=0.1) and "undefined" in rows[1].rail_verdict
+        assert [r.kind for r in sdb.active_rules(db)] == ["stop_below"]
+
+
+def test_live_decision_places_approved_orders_in_group_order(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    b = FakeBroker()
+    s = sess_mod.ScottishSession(cfg, b)
+    p = plan(orders=[{"symbol": "AAPL", "action": "SELL", "quantity": 1, "sec_type": "OPT", "right": "P", "strike": 190, "expiry": "20261219",
+                      "limit_price": 1.1, "group": "g"},
+                     {"symbol": "AAPL", "action": "BUY", "quantity": 1, "sec_type": "OPT", "right": "P", "strike": 180, "expiry": "20261219",
+                      "limit_price": 1.1, "group": "g"}])
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=p))
+    did = s.decide("scheduled")
+    # the long leg (BUY) went first even though the plan listed the short first
+    assert [(x[1], x[4]["strike"]) for x in b.placed] == [("BUY", 180.0), ("SELL", 190.0)]
+    assert all(x[4]["sec_type"] == "OPT" for x in b.placed)
+    with sdb.scot_session() as db:
+        assert db.get(sdb.Decision, did).status == "executed"
+        assert {r.status for r in db.query(sdb.Order).all()} == {"filled"}
+
+
+def test_no_action_and_brain_error_paths(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True)
+    s = sess_mod.ScottishSession(cfg, FakeBroker())
+    monkeypatch.setattr(sess_mod, "run_brain", lambda *a, **k: BrainResult(no_action_reason="no edge"))
+    did = s.decide()
+    monkeypatch.setattr(sess_mod, "run_brain", lambda *a, **k: BrainResult(error="boom"))
+    did2 = s.decide()
+    with sdb.scot_session() as db:
+        assert db.get(sdb.Decision, did).status == "no_action" and db.get(sdb.Decision, did).thesis == "no edge"
+        assert db.get(sdb.Decision, did2).status == "error" and db.get(sdb.Decision, did2).error == "boom"
+
+
+def test_manage_enforces_a_stop_rule_and_halts_sticky(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    b = FakeBroker(holdings=[Holding("SPY", 5, mark=600.0, avg_cost=610.0)])
+    s = sess_mod.ScottishSession(cfg, b)
+    monkeypatch.setattr(sess_mod, "now_et", lambda: __import__("datetime").datetime(2026, 12, 7, 11, 0))   # Monday, RTH
+    with sdb.scot_session() as db:
+        db.add(sdb.Rule(contract_key="SPY", kind="stop_below", level=605.0, note="test"))
+    out = s.manage()
+    assert out["rules_fired"] == [1]
+    assert b.placed and b.placed[0][:3] == ("SPY", "SELL", 5) and b.placed[0][3] == 600.0      # marketable: at the bid
+    with sdb.scot_session() as db:
+        r = db.get(sdb.Rule, 1)
+        assert r.active is False and r.fired_at is not None
+        assert db.query(sdb.Order).filter_by(source="rule").one().status == "filled"
+        assert sdb.get_float(db, "peak_nlv") == 10_000 and sdb.get_state(db, "day_start_date") == "2026-12-07"
+    # drawdown: NLV falls 45% → halt, orders cancelled, sticky even after recovery
+    b.nums.nlv = 5_500
+    out = s.manage()
+    assert out["state"] == "halt" and b.cancelled_all == 1
+    b.nums.nlv = 9_900
+    out = s.manage()
+    assert out["state"] == "halt" and "re-arm" in out["reason"]
+    with sdb.scot_session() as db:
+        sdb.set_state(db, "halted", "0")
+    assert s.manage()["state"] == "ok"
+
+
+def test_briefing_contains_rails_positions_and_market(scot_db):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True)
+    s = sess_mod.ScottishSession(cfg, FakeBroker(holdings=[Holding("SPY", 5, mark=600.0, avg_cost=590.0)]))
+    text, ctx, brief = s.build_briefing("manual")
+    assert brief["rails"]["per_position_max_loss"] == 2000.0 and brief["rails"]["hard_halt_below_nlv"] == 6000.0
+    assert brief["positions"][0]["key"] == "SPY" and brief["positions"][0]["unrl"] == 50.0
+    assert "SPY" in brief["market"] and brief["market"]["VIX"] == 17.0 and "vs_ma200" in brief["market"]["SPY"]
+    assert ctx.gross_stock_notional == 3000.0 and "submit_plan" in text

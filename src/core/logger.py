@@ -9,8 +9,9 @@ import sys
 import structlog
 
 
-def setup_logging(level: str = "INFO") -> None:
-    """Configure structlog + stdlib logging."""
+def setup_logging(level: str = "INFO", log_file: str = "trader.log") -> None:
+    """Configure structlog + stdlib logging. `log_file` (2026-12-05): the Scottish Looser process
+    writes logs/scottish.log so the two processes never share a rotating handler."""
     import os
     from logging.handlers import TimedRotatingFileHandler
 
@@ -35,7 +36,7 @@ def setup_logging(level: str = "INFO") -> None:
     # Also configure stdlib logging for third-party libs
     log_dir = os.path.join(os.path.dirname(__file__), "..", "..", "logs")
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "trader.log")
+    log_file = os.path.join(log_dir, log_file)
 
     file_handler = TimedRotatingFileHandler(
         log_file, when="midnight", backupCount=7, encoding="utf-8"

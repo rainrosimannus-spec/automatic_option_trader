@@ -1,0 +1,248 @@
+"""Scottish Looser brain — Claude as the trader.
+
+One decision = one conversation: the briefing (account, positions, market, rails, journal) goes
+in as the user message; the model researches with tools (quotes, history, option chains) and
+ends by calling `submit_plan` or `no_action` exactly once. The plan is parsed and validated
+here (pydantic); the rail layer judges it afterwards (rails.py); the executor places what
+survives (session.py). The brain never touches the broker directly — every tool it calls is a
+read, injected by the caller.
+
+Model: claude-opus-5-5 with adaptive thinking and effort from config; server-side fallbacks on
+(a safety-classifier decline re-runs on the default fallback instead of ending the session with
+nothing). Manual tool loop so every call and result lands in the journal.
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Optional
+
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from src.core.logger import get_logger
+from src.scottish.config import ScottishConfig
+
+log = get_logger(__name__)
+
+
+# ── the plan the trader hands back ──────────────────────────────────────────────────────────
+class PlanOrder(BaseModel):
+    symbol: str
+    action: Literal["BUY", "SELL"]
+    quantity: int = Field(gt=0)
+    sec_type: Literal["STK", "OPT"] = "STK"
+    right: Literal["C", "P", ""] = ""
+    strike: float = 0.0
+    expiry: str = ""                      # yyyymmdd
+    order_type: Literal["LMT", "MKT"] = "LMT"
+    limit_price: float = 0.0              # per share / per contract; 0 with MKT = marketable limit
+    intent: Literal["open", "close"] = "open"
+    group: str = ""                       # legs of one spread share a group; long legs fill first
+    rationale: str = ""
+
+    @field_validator("symbol")
+    @classmethod
+    def _sym(cls, v: str) -> str:
+        v = v.strip().upper()
+        if not v or len(v) > 12 or not v.replace(".", "").replace(" ", "").isalnum():
+            raise ValueError(f"bad symbol {v!r}")
+        return v
+
+    @field_validator("expiry")
+    @classmethod
+    def _exp(cls, v: str) -> str:
+        v = (v or "").replace("-", "").strip()
+        if v and (len(v) != 8 or not v.isdigit()):
+            raise ValueError(f"expiry must be yyyymmdd, got {v!r}")
+        return v
+
+
+class PlanRule(BaseModel):
+    contract_key: str                     # "AAPL" or "AAPL 20261219 C 250"
+    kind: Literal["stop_below", "take_above", "exit_at"]
+    level: float                          # price; for exit_at the ET time as HHMM (e.g. 1545)
+    note: str = ""
+
+
+class Plan(BaseModel):
+    thesis: str = ""
+    regime: str = ""
+    orders: list[PlanOrder] = Field(default_factory=list)
+    rules: list[PlanRule] = Field(default_factory=list)
+    cancel_rule_ids: list[int] = Field(default_factory=list)
+    next_review: str = ""
+
+
+@dataclass
+class BrainResult:
+    plan: Optional[Plan] = None
+    no_action_reason: str = ""
+    transcript: list[dict] = field(default_factory=list)
+    tool_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    seconds: float = 0.0
+    served_by: str = ""
+    error: str = ""
+    final_text: str = ""
+
+
+# ── tools the trader may call ───────────────────────────────────────────────────────────────
+TOOLS: list[dict] = [
+    {"name": "get_quotes", "description": "Live bid/ask/last for up to 12 US stocks or ETFs (SMART, USD).",
+     "input_schema": {"type": "object", "properties": {"symbols": {"type": "array", "items": {"type": "string"}}},
+                      "required": ["symbols"], "additionalProperties": False}, "strict": True},
+    {"name": "get_history", "description": "Daily closes for one US stock/ETF (up to 365 days) with moving averages, "
+                                           "20-day realised volatility and 5/20/60-day changes.",
+     "input_schema": {"type": "object", "properties": {"symbol": {"type": "string"}, "days": {"type": "integer"}},
+                      "required": ["symbol", "days"], "additionalProperties": False}, "strict": True},
+    {"name": "get_option_chain", "description": "Option bid/ask for one underlying: expirations with min_dte..max_dte days to expiry "
+                                                "(at most 3), strikes within ±moneyness_pct of spot, calls and puts.",
+     "input_schema": {"type": "object", "properties": {"symbol": {"type": "string"}, "min_dte": {"type": "integer"},
+                                                       "max_dte": {"type": "integer"},
+                                                       "moneyness_pct": {"type": "number"}},
+                      "required": ["symbol", "min_dte", "max_dte", "moneyness_pct"], "additionalProperties": False}, "strict": True},
+    {"name": "submit_plan", "description": "Hand in today's plan. Call this (or no_action) exactly once, as your last step. "
+                                           "Orders are LIMIT/DAY/regular hours; MKT becomes a marketable limit. Legs of one spread share a "
+                                           "`group`; long legs are filled before short legs. Rules are enforced by code every 5 minutes.",
+     "input_schema": {"type": "object", "properties": {
+         "thesis": {"type": "string"}, "regime": {"type": "string"},
+         "orders": {"type": "array", "items": {"type": "object", "properties": {
+             "symbol": {"type": "string"}, "action": {"type": "string", "enum": ["BUY", "SELL"]}, "quantity": {"type": "integer"},
+             "sec_type": {"type": "string", "enum": ["STK", "OPT"]}, "right": {"type": "string", "enum": ["C", "P", ""]},
+             "strike": {"type": "number"}, "expiry": {"type": "string"}, "order_type": {"type": "string", "enum": ["LMT", "MKT"]},
+             "limit_price": {"type": "number"}, "intent": {"type": "string", "enum": ["open", "close"]},
+             "group": {"type": "string"}, "rationale": {"type": "string"}},
+             "required": ["symbol", "action", "quantity", "sec_type", "right", "strike", "expiry", "order_type", "limit_price", "intent", "group", "rationale"],
+             "additionalProperties": False}},
+         "rules": {"type": "array", "items": {"type": "object", "properties": {
+             "contract_key": {"type": "string"}, "kind": {"type": "string", "enum": ["stop_below", "take_above", "exit_at"]},
+             "level": {"type": "number"}, "note": {"type": "string"}},
+             "required": ["contract_key", "kind", "level", "note"], "additionalProperties": False}},
+         "cancel_rule_ids": {"type": "array", "items": {"type": "integer"}},
+         "next_review": {"type": "string"}},
+         "required": ["thesis", "regime", "orders", "rules", "cancel_rule_ids", "next_review"], "additionalProperties": False}, "strict": True},
+    {"name": "no_action", "description": "End the session without new orders or rule changes. Say why.",
+     "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"], "additionalProperties": False}, "strict": True},
+]
+
+SYSTEM_PROMPT = """You are the Scottish Looser: the sole trader of a small, separate IBKR account that Rain funded to see what you do with it. Look in the mirror — the trader is you. Nobody hands you a strategy; you pick instruments, timing and sizing, and you change them when the market changes.
+
+Objective: compound the account. Judge yourself on realised growth net of commissions over months, not on activity. Not trading is a position.
+
+What you may trade: US-listed stocks and ETFs, and listed options on them (SMART-routed, USD), long and short, including spreads and covered calls. What the rails forbid (enforced by code after you hand in the plan; a vetoed order is simply not sent): undefined risk (short stock, naked short options), a position whose worst case exceeds the per-position rail, leverage on stock, limits far from the quote. The daily and drawdown rails stop new risk by themselves. Worst case is priced by code with no faith in stops: long stock = half its notional, long option = premium, vertical spread = width − credit, covered call = 0 extra.
+
+Costs: IBKR about $1 per option contract per leg and about $1 minimum per stock order. On a five-figure account a 10-leg plan can eat a month of edge — keep plans small and deliberate.
+
+Session discipline:
+1. Read the briefing (account, positions, open orders, your active rules, market snapshot, your last sessions).
+2. Research with the tools — a handful of calls, not a survey. You see quotes only through them; never invent a price.
+3. End with exactly one call to submit_plan or no_action. Write the thesis as you would in a trading journal you will reread next session: what you believe, what would prove you wrong, what the exit rules are for.
+
+Order rules: quantity in shares or contracts; LMT needs a limit_price near the quote; MKT means a marketable limit (ask for buys, bid for sells). A spread = legs sharing a `group`; the long leg is filled first and the short leg is only sent after it. Exit rules (stop_below / take_above on a price; exit_at on an ET time as HHMM) are enforced by code every 5 minutes with marketable limits; they are your stops, so set them where you mean them.
+
+You are reasoning under uncertainty with real money. Prefer a small, well-defined position you can explain to a large vague one. When nothing has an edge, call no_action and say what you are waiting for."""
+
+
+# ── the loop ────────────────────────────────────────────────────────────────────────────────
+def _client(cfg: ScottishConfig):
+    import anthropic
+    from src.core.config import get_settings
+    key = (get_settings().raw.get("anthropic", {}) or {}).get("api_key", "")
+    if not key:
+        raise RuntimeError("anthropic.api_key missing in settings.yaml")
+    return anthropic.Anthropic(api_key=key, timeout=cfg.api_timeout_secs, max_retries=2)
+
+
+def _trim(obj: Any, limit: int = 6000) -> str:
+    s = json.dumps(obj, default=str, separators=(",", ":"))
+    return s if len(s) <= limit else s[:limit] + f"...(+{len(s) - limit} chars)"
+
+
+def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable[..., Any]],
+              client=None) -> BrainResult:
+    """Drive one decision conversation. `tools_impl` maps get_quotes/get_history/get_option_chain to
+    callables taking the tool input as kwargs. `client` lets tests inject a fake."""
+    res = BrainResult()
+    t0 = time.time()
+    try:
+        client = client or _client(cfg)
+    except Exception as e:
+        res.error = f"client: {e}"
+        return res
+    messages: list[dict] = [{"role": "user", "content": briefing}]
+    system = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
+    for _round in range(cfg.max_tool_calls + 2):
+        try:
+            resp = client.beta.messages.create(
+                model=cfg.model, max_tokens=cfg.max_tokens, system=system, messages=messages, tools=TOOLS,
+                thinking={"type": "adaptive"}, output_config={"effort": cfg.effort},
+                extra_headers={"anthropic-beta": "server-side-fallback-2026-07-01"},
+                extra_body={"fallbacks": "default"},
+            )
+        except Exception as e:
+            res.error = f"{type(e).__name__}: {str(e)[:400]}"
+            log.error("scottish_brain_api_error", error=res.error)
+            break
+        u = getattr(resp, "usage", None)
+        if u is not None:
+            res.input_tokens += int(getattr(u, "input_tokens", 0) or 0) + int(getattr(u, "cache_read_input_tokens", 0) or 0) \
+                + int(getattr(u, "cache_creation_input_tokens", 0) or 0)
+            res.output_tokens += int(getattr(u, "output_tokens", 0) or 0)
+        res.served_by = getattr(resp, "model", "") or res.served_by
+        if getattr(resp, "stop_reason", "") == "refusal":
+            res.error = "declined by the model's safety classifier (and by the fallback)"
+            break
+        content = list(getattr(resp, "content", []) or [])
+        messages.append({"role": "assistant", "content": content})
+        tool_uses = [b for b in content if getattr(b, "type", "") == "tool_use"]
+        texts = [getattr(b, "text", "") for b in content if getattr(b, "type", "") == "text"]
+        if texts:
+            res.final_text = "\n".join(t for t in texts if t)
+        if not tool_uses:
+            if getattr(resp, "stop_reason", "") == "max_tokens":
+                res.error = "response hit max_tokens before a plan"
+            else:
+                res.no_action_reason = res.no_action_reason or (res.final_text[:500] or "ended without submit_plan/no_action")
+            break
+        results = []
+        done = False
+        for tu in tool_uses:
+            name, args, tid = tu.name, dict(tu.input or {}), tu.id
+            res.tool_calls += 1
+            if name == "submit_plan":
+                try:
+                    res.plan = Plan.model_validate(args)
+                    res.transcript.append({"tool": name, "input": _trim(args, 20000)})
+                    results.append({"type": "tool_result", "tool_use_id": tid, "content": "plan received"})
+                    done = True
+                except ValidationError as e:
+                    msg = f"plan rejected: {e.errors()[:5]}"
+                    res.transcript.append({"tool": name, "input": _trim(args), "result": msg})
+                    results.append({"type": "tool_result", "tool_use_id": tid, "content": msg + " — fix and resubmit", "is_error": True})
+                continue
+            if name == "no_action":
+                res.no_action_reason = str(args.get("reason", ""))[:2000]
+                res.transcript.append({"tool": name, "input": _trim(args)})
+                results.append({"type": "tool_result", "tool_use_id": tid, "content": "noted"})
+                done = True
+                continue
+            fn = tools_impl.get(name)
+            if fn is None or res.tool_calls > cfg.max_tool_calls:
+                out = {"error": "tool budget exhausted — submit_plan or no_action now" if fn else f"unknown tool {name}"}
+            else:
+                try:
+                    out = fn(**args)
+                except Exception as e:
+                    out = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+            payload = _trim(out)
+            res.transcript.append({"tool": name, "input": _trim(args, 600), "result": payload[:1500]})
+            results.append({"type": "tool_result", "tool_use_id": tid, "content": payload})
+        messages.append({"role": "user", "content": results})
+        if done:
+            break
+    else:
+        res.error = res.error or "tool loop exhausted without a plan"
+    res.seconds = round(time.time() - t0, 1)
+    return res

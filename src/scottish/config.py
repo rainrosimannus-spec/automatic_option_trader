@@ -1,0 +1,66 @@
+"""Scottish Looser configuration — the `scottish:` block of config/settings.yaml.
+
+Ships DISARMED: `enabled` false and `account` empty. The process refuses to trade until Rain
+puts the new account id in and flips `enabled`. `account` must never equal the options account
+(settings.ibkr.account) — that is checked at startup and in tests.
+"""
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class ScottishRails(BaseModel):
+    """Rain's limits (2026-12-05). The rail layer enforces these; the brain only reads them."""
+    per_position_max_loss_pct: float = 0.20     # worst-case loss of one position ≤ 20% of NLV
+    daily_loss_halt_pct: float = 0.25           # NLV ≤ 75% of the day's start → no new risk today
+    drawdown_halt_pct: float = 0.40             # NLV ≤ 60% of the peak → HALT until Rain re-arms
+    # How the rail layer prices the worst case of an undefined-stop instrument:
+    stock_crash_assumption: float = 0.50        # a long stock/ETF can lose half (one-day worst case)
+    allow_undefined_risk: bool = False          # naked short options are never allowed
+    max_gross_stock_notional_pct: float = 1.00  # no leverage: stock notional ≤ NLV
+    max_limit_distance_pct: float = 0.05        # a limit more than 5% from the quote is a typo
+    max_orders_per_decision: int = 8
+
+
+class ScottishConfig(BaseModel):
+    enabled: bool = False
+    account: str = ""                            # the NEW IBKR account id — empty = disarmed
+    host: str = "127.0.0.1"
+    port: int = 4002                             # same gateway/login as the options account
+    client_id: int = 21                          # 12 = options trader, 97/98 = portfolio, 99 = portfolio docs
+    db_path: str = "data/scottish.db"
+    log_file: str = "scottish.log"
+    dry_run: bool = False                        # Rain 2026-12-05: live from day one
+    # Decision loop (US Eastern wall clock, Mon-Fri, regular session only)
+    decision_times_et: list[str] = Field(default_factory=lambda: ["09:45", "12:30", "15:15"])
+    manage_every_min: int = 5                    # rules + rails + snapshot cadence inside RTH
+    event_decision_spy_move_pct: float = 0.015   # SPY moved ≥1.5% since the last decision → extra decision
+    max_event_decisions_per_day: int = 2
+    # Brain
+    model: str = "claude-opus-5-5"
+    effort: Literal["low", "medium", "high", "max"] = "high"
+    max_tool_calls: int = 14
+    max_tokens: int = 16000
+    api_timeout_secs: float = 240.0
+    # Execution
+    fill_wait_secs: int = 45                     # per leg; long legs first, short legs only after their fill
+    reprice_every_secs: int = 15
+    rails: ScottishRails = ScottishRails()
+    alert_prefix: str = "🥃 Scottish"
+
+    @property
+    def armed(self) -> bool:
+        return bool(self.enabled and self.account.strip())
+
+
+def get_scottish_config() -> ScottishConfig:
+    from src.core.config import get_settings
+    return get_settings().scottish
+
+
+def account_clash(cfg: ScottishConfig, options_account: str) -> bool:
+    """True when the Scottish account is the options account — a fatal misconfiguration."""
+    a, b = cfg.account.strip(), (options_account or "").strip()
+    return bool(a) and a == b

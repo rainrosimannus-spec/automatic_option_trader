@@ -150,3 +150,16 @@ if ! pgrep -u rain -f "python.*src.main" > /dev/null; then
 else
     echo "$TIMESTAMP [WATCHDOG] trader OK" >> $LOGFILE
 fi
+
+# ── Scottish Looser (2026-12-05): own process on its own IBKR account ───────────────────────
+# Restarted only when armed in settings.yaml (scottish: enabled: true) — a disarmed process exits at
+# once by design, and respawning it every minute would be noise. Pattern is anchored on
+# src.scottish.main so the son's trader and the options trader never match.
+if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -qE '^\s+enabled:\s*true'; then
+  if ! pgrep -u rain -f "python.*src.scottish.main" > /dev/null; then
+    echo "$(date) Scottish Looser not running — relaunching" >> ~/watchdog.log
+    tmux kill-session -t scottish 2>/dev/null
+    tmux new-session -d -s scottish 'cd ~/automatic_option_trader && source .venv/bin/activate && python -m src.scottish.main'
+    tmux pipe-pane -t scottish 'cat >> /home/rain/automatic_option_trader/logs/scottish-console.log'
+  fi
+fi

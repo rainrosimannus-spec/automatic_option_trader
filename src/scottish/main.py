@@ -1,0 +1,150 @@
+"""Scottish Looser process: `python -m src.scottish.main` (tmux session "scottish").
+
+Own log file (logs/scottish.log), own IBKR client id, own database, own scheduler. Exits with a
+clear line when disarmed (scottish.enabled false or account empty) and refuses to start when the
+configured account is the options account.
+"""
+from __future__ import annotations
+
+import signal
+import sys
+import threading
+import time
+
+import pytz
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from src.core.config import get_settings
+from src.core.logger import get_logger, setup_logging
+from src.scottish import db as sdb
+from src.scottish.broker import ScottishBroker
+from src.scottish.config import account_clash
+from src.scottish.session import ScottishSession, _rth, now_et
+
+
+def _alerts(settings):
+    try:
+        from src.core.alerts import AlertConfig, AlertManager
+        a = settings.raw.get("alerts", {}) or {}
+        return AlertManager(AlertConfig(enabled=True, ntfy_enabled=a.get("ntfy_enabled", False), ntfy_topic=a.get("ntfy_topic", ""),
+                                        ntfy_server=a.get("ntfy_server", "https://ntfy.sh"), alert_critical=True, alert_daily=True,
+                                        alert_trades=True))
+    except Exception:
+        return None
+
+
+def main() -> int:
+    settings = get_settings()
+    cfg = settings.scottish
+    setup_logging(settings.app.log_level, log_file=cfg.log_file)
+    log = get_logger("scottish")
+    if not cfg.enabled:
+        log.info("scottish_disarmed", reason="scottish.enabled is false in settings.yaml")
+        print("Scottish Looser is disarmed (scottish.enabled: false). Nothing to do.")
+        return 0
+    if not cfg.account.strip():
+        log.error("scottish_disarmed", reason="scottish.account is empty")
+        print("Scottish Looser: scottish.account is empty — put the new IBKR account id in settings.yaml first.")
+        return 2
+    if account_clash(cfg, settings.ibkr.account):
+        log.error("scottish_refused", reason="scottish.account equals ibkr.account")
+        print("Scottish Looser REFUSES to start: scottish.account is the options account.")
+        return 3
+    sdb.get_scot_engine(cfg.db_path)
+    alerts = _alerts(settings)
+    broker = ScottishBroker(cfg)
+    session = ScottishSession(cfg, broker, alerts)
+
+    def connect_with_retries(max_wait=180, every=10):
+        deadline = time.time() + max_wait
+        while time.time() < deadline:
+            if broker.port_open():
+                try:
+                    return broker.connect(max_retries=1)
+                except Exception as e:
+                    log.warning("scottish_connect_retry", error=str(e))
+            time.sleep(every)
+        return None
+
+    ib = connect_with_retries()
+    managed = broker.managed_accounts() if ib is not None else []
+    with sdb.scot_session() as s:
+        sdb.journal(s, "start", f"process started; account {cfg.account}; managed {managed}; dry_run {cfg.dry_run}")
+    if ib is not None and cfg.account not in managed:
+        log.error("scottish_account_missing", account=cfg.account, managed=managed)
+        session.alert(f"account {cfg.account} is NOT under this login (managed: {managed}). Not trading.", priority="urgent")
+        # stay up so the page and the health check work; decisions refuse below
+    session.alert(f"started — account {cfg.account}, model {cfg.model}, dry_run {cfg.dry_run}, rails 20%/25%/40%")
+
+    sched = BackgroundScheduler(timezone=pytz.UTC)
+    et = pytz.timezone("US/Eastern")
+
+    def guarded(fn, label):
+        def run():
+            if not broker.is_connected():
+                log.warning("scottish_job_skipped_disconnected", job=label)
+                return
+            if cfg.account not in (broker.managed_accounts() or [cfg.account]):
+                log.error("scottish_job_refused_account", job=label)
+                return
+            try:
+                fn()
+            except Exception as e:
+                log.error("scottish_job_failed", job=label, error=str(e) or repr(e))
+        return run
+
+    for hhmm in cfg.decision_times_et:
+        h, m = hhmm.split(":")
+        sched.add_job(guarded(lambda: session.decide("scheduled"), f"decide {hhmm}"),
+                      CronTrigger(hour=int(h), minute=int(m), day_of_week="mon-fri", timezone=et),
+                      id=f"decide_{hhmm}", name=f"Decision {hhmm} ET", max_instances=1, coalesce=True, misfire_grace_time=600)
+    sched.add_job(guarded(session.manage, "manage"),
+                  CronTrigger(minute=f"*/{cfg.manage_every_min}", hour="9-16", day_of_week="mon-fri", timezone=et),
+                  id="manage", name="Manage (rules, rails, snapshot)", max_instances=1, coalesce=True, misfire_grace_time=120)
+
+    def control_poll():
+        """Page requests (decide now) outside the manage cadence; nothing trades outside RTH anyway."""
+        try:
+            with sdb.scot_session() as s:
+                want = sdb.get_state(s, "request_decision") == "1"
+            if want and _rth(now_et()) and broker.is_connected():
+                with sdb.scot_session() as s:
+                    sdb.set_state(s, "request_decision", "0")
+                session.decide("manual")
+        except Exception as e:
+            log.warning("scottish_control_poll_failed", error=str(e))
+    sched.add_job(control_poll, "interval", seconds=30, id="control", name="Control poll", max_instances=1)
+
+    def health():
+        if broker.is_connected():
+            return
+        log.warning("scottish_reconnecting")
+        try:
+            broker.connect(max_retries=1)
+            with sdb.scot_session() as s:
+                sdb.journal(s, "start", "reconnected to the gateway")
+        except Exception as e:
+            log.warning("scottish_reconnect_failed", error=str(e))
+    sched.add_job(health, "interval", seconds=60, id="health", name="Health check", max_instances=1)
+    sched.start()
+    log.info("scottish_scheduler_started", jobs=[j.name for j in sched.get_jobs()])
+
+    stop = threading.Event()
+
+    def shutdown(signum, frame):
+        log.info("scottish_shutdown", signal=signum)
+        try:
+            sched.shutdown(wait=False)
+        finally:
+            broker.disconnect()
+            stop.set()
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    while not stop.is_set():
+        time.sleep(1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

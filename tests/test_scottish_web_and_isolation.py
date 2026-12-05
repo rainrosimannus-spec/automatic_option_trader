@@ -1,0 +1,94 @@
+"""The /scottish page renders and its controls write State; the Scottish code stays isolated from the
+options side; the deploy scripts cannot kill the Scottish process by accident."""
+import inspect
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    from src.scottish import db as sdb
+    sdb.reset_engine_for_tests(str(tmp_path / "scot.db"))
+    from src.web.app import create_app
+    from fastapi.testclient import TestClient
+    app = create_app()
+    yield TestClient(app)
+    sdb.reset_engine_for_tests(str(tmp_path / "scot2.db"))
+
+
+def test_page_renders_empty_and_with_rows(client):
+    r = client.get("/scottish")
+    assert r.status_code == 200 and "Scottish Looser" in r.text and "disarmed" in r.text
+    from src.scottish import db as sdb
+    with sdb.scot_session() as s:
+        s.add(sdb.Snapshot(nlv=10_000, account_state="ok", positions_json='[{"key":"SPY","quantity":5,"mark":600,"avg_cost":590}]'))
+        s.add(sdb.Decision(trigger="scheduled", status="executed", thesis="buy SPY", regime="calm",
+                           rails_json='[{"order":"SPY","action":"BUY","qty":5,"ok":true,"reason":"ok","worst_case":1500}]'))
+        s.add(sdb.Order(symbol="SPY", action="BUY", quantity=5, limit_price=600.0, status="filled", filled_qty=5, fill_price=600.0))
+        s.add(sdb.Rule(contract_key="SPY", kind="stop_below", level=570.0, note="wrong"))
+    r = client.get("/scottish")
+    assert r.status_code == 200 and "buy SPY" in r.text and "stop_below" in r.text and "600.00" in r.text
+    assert client.get("/scottish/api/status").json()["nlv"] == 10_000
+
+
+def test_controls_write_state(client):
+    from src.scottish import db as sdb
+    assert client.post("/scottish/pause", follow_redirects=False).status_code == 303
+    assert client.post("/scottish/decide", follow_redirects=False).status_code == 303
+    with sdb.scot_session() as s:
+        assert sdb.get_state(s, "paused") == "1" and sdb.get_state(s, "request_decision") == "1"
+    client.post("/scottish/resume", follow_redirects=False)
+    with sdb.scot_session() as s:
+        s.add(sdb.Snapshot(nlv=7_000)); sdb.set_state(s, "halted", "1"); sdb.set_state(s, "peak_nlv", "12000")
+    client.post("/scottish/rearm", follow_redirects=False)
+    with sdb.scot_session() as s:
+        assert sdb.get_state(s, "paused") == "0" and sdb.get_state(s, "halted") == "0" and sdb.get_float(s, "peak_nlv") == 7_000
+
+
+def test_nav_has_the_link_and_options_dashboard_does_not_know_scottish():
+    base = (ROOT / "src/web/templates/base.html").read_text()
+    assert base.count('href="/scottish"') == 2
+    for f in ("src/web/templates/dashboard.html", "src/web/routes/dashboard.py", "src/strategy/wheel.py",
+              "src/strategy/index_puts.py", "src/scheduler/jobs.py", "src/main.py", "src/broker/orders.py"):
+        assert "scottish" not in (ROOT / f).read_text().lower(), f
+
+
+def test_scottish_imports_nothing_from_the_options_side():
+    forbidden = re.compile(r"^\s*(from|import)\s+src\.(strategy|scheduler|broker\.connection|broker\.orders|broker\.account|broker\.market_data|core\.database|core\.models|marswalk|portfolio)")
+    for f in (ROOT / "src/scottish").glob("*.py"):
+        for i, line in enumerate(f.read_text().splitlines(), 1):
+            assert not forbidden.match(line), f"{f.name}:{i}: {line.strip()}"
+    route = (ROOT / "src/web/routes/scottish.py").read_text()
+    assert "src.core.database" not in route and "options.db" not in route
+
+
+def test_own_tables_and_own_file():
+    from src.scottish import db as sdb
+    names = set(sdb.ScotBase.metadata.tables)
+    assert names == {"scot_state", "scot_snapshots", "scot_decisions", "scot_orders", "scot_rules", "scot_journal"}
+    from src.core.models import Base
+    assert not (names & set(Base.metadata.tables))
+    from src.scottish.config import ScottishConfig
+    assert ScottishConfig().db_path not in ("data/options.db", "data/trades.db")
+
+
+def test_deploy_scripts_do_not_kill_the_scottish_process():
+    ra = (ROOT / "deploy/restart-all.sh").read_text()
+    assert 'pkill -f "automatic_option_trader.*python"' not in ra and 'pkill -f "python.*automatic_option_trader"' not in ra
+    wd = (ROOT / "deploy/watchdog-trader.sh").read_text()
+    assert "src.scottish.main" in wd and "tmux new-session -d -s scottish" in wd
+    rs = (ROOT / "deploy/restart-scottish.sh").read_text()
+    assert "src.scottish.main" in rs and "kill-session -t trader" not in rs and "src.main" not in rs.replace("src.scottish.main", "")
+    assert "scottish-console.log" in (ROOT / "deploy/console-logrotate.conf").read_text()
+    gi = (ROOT / ".gitignore").read_text()
+    assert "data/scottish.db" in gi and "logs/scottish" in gi
+
+
+def test_logger_takes_a_file_name():
+    from src.core.logger import setup_logging
+    assert "log_file" in inspect.signature(setup_logging).parameters
+    assert inspect.signature(setup_logging).parameters["log_file"].default == "trader.log"

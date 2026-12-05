@@ -1,0 +1,400 @@
+"""Scottish Looser broker — ONE IBKR connection of its own (client id 21 by default) on the
+options gateway's login, bound to the Scottish account.
+
+Isolation rules (2026-12-05):
+  * every read of account values / positions / open orders keeps only `cfg.account`;
+  * every order carries `order.account = cfg.account` — with two accounts under one login an
+    order without it lands wherever the gateway's default points;
+  * the connection object is a BoundIB with its own ConnLock and its own event loop (the
+    pattern that keeps the options and portfolio connections from colliding — conn_guard.py).
+Nothing here imports src.broker.connection, src.strategy.* or the options ledger.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import socket
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+from ib_insync import IB, Index, LimitOrder, Option, Stock, util
+
+from src.broker.conn_guard import BoundIB, ConnLock
+from src.core.logger import get_logger
+from src.scottish.config import ScottishConfig
+from src.scottish.rails import Holding, Quote
+
+log = get_logger(__name__)
+
+_INFO_CODES = {2103, 2104, 2105, 2106, 2107, 2108, 2119, 2158}
+
+
+def _num(v) -> Optional[float]:
+    try:
+        f = float(v)
+        return f if not math.isnan(f) and f > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class AccountNumbers:
+    nlv: float = 0.0
+    cash: float = 0.0
+    buying_power: float = 0.0
+    maint_margin: float = 0.0
+    excess_liquidity: float = 0.0
+    unrealized: float = 0.0
+    realized_day: float = 0.0
+    currency: str = "USD"
+    raw: dict = field(default_factory=dict)
+
+
+def parse_account_values(vals) -> AccountNumbers:
+    """Pure: ib.accountValues() rows (already filtered to one account) → AccountNumbers.
+    Base-currency rows win; a tag seen only in one currency is taken as is. PnL tags may be negative."""
+    pick: dict[str, float] = {}
+    rank: dict[str, int] = {}
+    cur = "USD"
+    for v in vals or []:
+        try:
+            f = float(v.value)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(f):
+            continue
+        r = 0 if v.currency in ("BASE", "") else 1
+        if v.tag not in pick or r < rank[v.tag]:
+            pick[v.tag], rank[v.tag] = f, r
+        if v.tag == "NetLiquidation" and v.currency not in ("BASE", ""):
+            cur = v.currency
+    g = lambda t: float(pick.get(t, 0.0))
+    return AccountNumbers(nlv=g("NetLiquidation"), cash=g("TotalCashValue"), buying_power=g("BuyingPower"),
+                          maint_margin=g("MaintMarginReq"), excess_liquidity=g("ExcessLiquidity"),
+                          unrealized=g("UnrealizedPnL"), realized_day=g("RealizedPnL"), currency=cur,
+                          raw={v.tag: v.value for v in (vals or []) if getattr(v, "currency", "") in ("BASE", "", "USD")})
+
+
+class ScottishBroker:
+    def __init__(self, cfg: ScottishConfig):
+        self.cfg = cfg
+        self._loop = None
+        self.lock = ConnLock("scottish", lambda: self._loop)
+        self.ib: Optional[IB] = None
+
+    # ── connection ─────────────────────────────────────────────────────────────────────────
+    def port_open(self, timeout: float = 2.0) -> bool:
+        try:
+            with socket.create_connection((self.cfg.host, self.cfg.port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def is_connected(self) -> bool:
+        return self.ib is not None and self.ib.isConnected()
+
+    def _on_error(self, reqId, errorCode, errorString, contract) -> None:
+        if errorCode in _INFO_CODES or errorCode == 10349:   # 10349 = what-if preview chatter on 10.50
+            log.debug("scottish_ibkr_info", code=errorCode, msg=errorString)
+        elif errorCode < 2000:
+            log.warning("scottish_ibkr_warning", code=errorCode, msg=errorString, req_id=reqId)
+        else:
+            log.error("scottish_ibkr_error", code=errorCode, msg=errorString, req_id=reqId)
+
+    def connect(self, max_retries: int = 3) -> IB:
+        if not self.port_open():
+            raise ConnectionError(f"gateway not reachable on {self.cfg.host}:{self.cfg.port}")
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        ib = BoundIB(self.lock, loop)
+        ib.errorEvent += self._on_error
+        last: Exception | None = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                ib.connect(host=self.cfg.host, port=self.cfg.port, clientId=self.cfg.client_id,
+                           timeout=30, readonly=False, account=self.cfg.account)
+                ib.RequestTimeout = 20
+                ib.reqMarketDataType(1)          # live where subscribed (same login as the options side: OPRA)
+                ib.sleep(1.5)
+                self._loop = loop
+                self.ib = ib
+                managed = list(ib.managedAccounts() or [])
+                log.info("scottish_connected", client_id=self.cfg.client_id, managed=managed, account=self.cfg.account)
+                if self.cfg.account and self.cfg.account not in managed:
+                    log.error("scottish_account_not_under_login", account=self.cfg.account, managed=managed)
+                return ib
+            except Exception as e:
+                last = e
+                log.warning("scottish_connect_failed", attempt=attempt, error=str(e) or repr(e))
+                time.sleep(3 * attempt)
+        raise ConnectionError(f"scottish connect failed: {last}")
+
+    def disconnect(self) -> None:
+        try:
+            if self.ib is not None:
+                self.ib.disconnect()
+        except Exception:
+            pass
+
+    def require(self) -> IB:
+        if not self.is_connected():
+            raise ConnectionError("scottish IBKR not connected")
+        return self.ib  # type: ignore[return-value]
+
+    def managed_accounts(self) -> list[str]:
+        return list(self.require().managedAccounts() or [])
+
+    # ── account-filtered reads ─────────────────────────────────────────────────────────────
+    def _own(self, rows):
+        a = self.cfg.account
+        return [r for r in (rows or []) if not a or getattr(r, "account", a) == a]
+
+    def account_numbers(self) -> AccountNumbers:
+        ib = self.require()
+        with self.lock:
+            vals = self._own(ib.accountValues())
+            if not vals:
+                try:
+                    ib.reqAccountUpdates(True, self.cfg.account)
+                    ib.sleep(2)
+                except Exception:
+                    pass
+                vals = self._own(ib.accountValues())
+        return parse_account_values(vals)
+
+    def holdings(self) -> list[Holding]:
+        ib = self.require()
+        out: list[Holding] = []
+        with self.lock:
+            marks = {}
+            for p in self._own(ib.portfolio()):
+                marks[p.contract.conId] = (float(p.marketPrice or 0.0), float(p.averageCost or 0.0))
+            for p in self._own(ib.positions()):
+                c = p.contract
+                if int(p.position) == 0:
+                    continue
+                mark, avg = marks.get(c.conId, (0.0, float(p.avgCost or 0.0)))
+                if c.secType == "OPT":
+                    avg = avg / 100.0          # IBKR reports option avgCost per contract (premium × 100)
+                    out.append(Holding(symbol=c.symbol, quantity=int(p.position), sec_type="OPT", right=c.right,
+                                       strike=float(c.strike), expiry=c.lastTradeDateOrContractMonth, mark=mark,
+                                       avg_cost=avg))
+                elif c.secType in ("STK", "ETF"):
+                    out.append(Holding(symbol=c.symbol, quantity=int(p.position), sec_type="STK", mark=mark, avg_cost=avg))
+                else:
+                    out.append(Holding(symbol=f"{c.symbol}:{c.secType}", quantity=int(p.position), sec_type=c.secType, mark=mark, avg_cost=avg))
+        return out
+
+    def open_orders(self) -> list[dict]:
+        ib = self.require()
+        rows = []
+        with self.lock:
+            for t in ib.openTrades():
+                if self.cfg.account and getattr(t.order, "account", "") not in ("", self.cfg.account):
+                    continue
+                c = t.contract
+                rows.append({"order_id": t.order.orderId, "symbol": c.symbol, "sec_type": c.secType,
+                             "right": getattr(c, "right", ""), "strike": float(getattr(c, "strike", 0) or 0),
+                             "expiry": getattr(c, "lastTradeDateOrContractMonth", ""), "action": t.order.action,
+                             "qty": int(t.order.totalQuantity), "limit": float(t.order.lmtPrice or 0),
+                             "status": t.orderStatus.status, "filled": int(t.orderStatus.filled or 0)})
+        return rows
+
+    # ── market data (brain tools) ──────────────────────────────────────────────────────────
+    def _contract(self, symbol: str, sec_type: str = "STK", right: str = "", strike: float = 0.0, expiry: str = ""):
+        if sec_type == "OPT":
+            c = Option(symbol, expiry, strike, right, "SMART", currency="USD")
+            c.multiplier = "100"
+            return c
+        return Stock(symbol, "SMART", "USD")
+
+    def snapshot_quote(self, contract, wait: float = 3.0) -> Quote:
+        """Live snapshot; falls back to delayed when the live one stays empty."""
+        ib = self.require()
+        with self.lock:
+            if not ib.qualifyContracts(contract):
+                return Quote()
+            for mdt in (1, 3):
+                try:
+                    ib.reqMarketDataType(mdt)
+                    t = ib.reqMktData(contract, "", False, False)
+                    deadline = time.monotonic() + wait
+                    while time.monotonic() < deadline:
+                        ib.sleep(0.25)
+                        if _num(t.bid) or _num(t.ask) or _num(t.last):
+                            break
+                    ib.cancelMktData(contract)
+                    q = Quote(bid=_num(t.bid), ask=_num(t.ask), last=_num(t.last) or _num(t.close))
+                    if q.mid:
+                        ib.reqMarketDataType(1)
+                        return q
+                except Exception as e:
+                    log.debug("scottish_quote_failed", symbol=getattr(contract, "symbol", "?"), error=str(e))
+            ib.reqMarketDataType(1)
+        return Quote()
+
+    def quotes(self, symbols: list[str]) -> dict[str, dict]:
+        out = {}
+        for s in symbols[:12]:
+            s = s.upper().strip()
+            q = self.snapshot_quote(self._contract(s))
+            out[s] = {"bid": q.bid, "ask": q.ask, "last": q.last, "mid": q.mid}
+        return out
+
+    def option_quote(self, symbol: str, expiry: str, right: str, strike: float) -> Quote:
+        return self.snapshot_quote(self._contract(symbol, "OPT", right, strike, expiry))
+
+    def history(self, symbol: str, days: int = 260) -> list[tuple[str, float]]:
+        ib = self.require()
+        c = self._contract(symbol.upper())
+        with self.lock:
+            if not ib.qualifyContracts(c):
+                return []
+            dur = f"{min(max(days, 5), 365)} D"
+            try:
+                bars = ib.reqHistoricalData(c, endDateTime="", durationStr=dur, barSizeSetting="1 day",
+                                            whatToShow="TRADES", useRTH=True, formatDate=1, timeout=20)
+            except Exception as e:
+                log.warning("scottish_history_failed", symbol=symbol, error=str(e))
+                return []
+        return [(str(b.date), float(b.close)) for b in bars or []]
+
+    def index_level(self, symbol: str = "VIX", exchange: str = "CBOE") -> Optional[float]:
+        ib = self.require()
+        with self.lock:
+            try:
+                c = Index(symbol, exchange, "USD")
+                if not ib.qualifyContracts(c):
+                    return None
+                t = ib.reqMktData(c, "", False, False)
+                ib.sleep(3)
+                ib.cancelMktData(c)
+                return _num(t.last) or _num(t.close) or (_num(t.bid) and _num(t.ask) and (t.bid + t.ask) / 2) or None
+            except Exception as e:
+                log.debug("scottish_index_failed", symbol=symbol, error=str(e))
+                return None
+
+    def option_chain(self, symbol: str, min_dte: int, max_dte: int, moneyness_pct: float = 0.10,
+                     max_contracts: int = 40) -> dict:
+        """Expirations in the DTE window and bid/ask for strikes within ±moneyness of spot, both rights."""
+        ib = self.require()
+        sym = symbol.upper()
+        stock = self._contract(sym)
+        spot = self.snapshot_quote(stock).mid
+        if not spot:
+            return {"error": f"no quote for {sym}"}
+        with self.lock:
+            try:
+                chains = ib.reqSecDefOptParams(stock.symbol, "", stock.secType, stock.conId)
+            except Exception as e:
+                return {"error": f"chain params failed: {e}"}
+            exps, strikes = set(), set()
+            for ch in chains or []:
+                if ch.exchange != "SMART":
+                    continue
+                exps.update(ch.expirations or [])
+                strikes.update(ch.strikes or [])
+        today = datetime.utcnow().date()
+        def dte(e):
+            return (datetime.strptime(e, "%Y%m%d").date() - today).days
+        picked_exps = sorted(e for e in exps if min_dte <= dte(e) <= max_dte)[:3]
+        near = sorted(k for k in strikes if abs(k / spot - 1) <= moneyness_pct)
+        # thin the grid so the burst stays small
+        step = max(1, len(near) * len(picked_exps) * 2 // max_contracts)
+        near = near[::step]
+        out = {"symbol": sym, "spot": round(spot, 2), "expirations": [], "note": "bid/ask per contract (100 shares); SMART-routed"}
+        for e in picked_exps:
+            row = {"expiry": e, "dte": dte(e), "strikes": []}
+            contracts = []
+            for k in near:
+                for r in ("C", "P"):
+                    c = Option(sym, e, k, r, "SMART", currency="USD"); c.multiplier = "100"
+                    contracts.append(c)
+            with self.lock:
+                ib.qualifyContracts(*contracts)
+                live = [(c, ib.reqMktData(c, "", False, False)) for c in contracts if c.conId]
+                ib.sleep(4)
+                for c, t in live:
+                    try: ib.cancelMktData(c)
+                    except Exception: pass
+                    row["strikes"].append({"strike": float(c.strike), "right": c.right, "bid": _num(t.bid), "ask": _num(t.ask)})
+            out["expirations"].append(row)
+        return out
+
+    # ── orders ─────────────────────────────────────────────────────────────────────────────
+    def place_limit(self, symbol: str, action: str, quantity: int, limit_price: float, *, sec_type: str = "STK",
+                    right: str = "", strike: float = 0.0, expiry: str = ""):
+        """LIMIT / DAY / RTH, stamped with the Scottish account. Returns the ib_insync Trade or None."""
+        ib = self.require()
+        if not self.cfg.account:
+            raise RuntimeError("refusing to place an order: scottish.account is empty")
+        c = self._contract(symbol, sec_type, right, strike, expiry)
+        with self.lock:
+            if not ib.qualifyContracts(c):
+                log.error("scottish_qualify_failed", symbol=symbol, sec_type=sec_type, right=right, strike=strike, expiry=expiry)
+                return None
+            order = LimitOrder(action, quantity, round(limit_price, 2))
+            order.account = self.cfg.account
+            order.tif = "DAY"
+            order.outsideRth = False
+            log.info("scottish_placing", symbol=symbol, sec_type=sec_type, right=right, strike=strike, expiry=expiry,
+                     action=action, qty=quantity, limit=round(limit_price, 2), account=self.cfg.account)
+            trade = ib.placeOrder(c, order)
+            ib.sleep(1.5)
+            st = trade.orderStatus.status
+            if st in ("Cancelled", "Inactive"):
+                msg = trade.log[-1].message if trade.log else ""
+                log.error("scottish_order_rejected", symbol=symbol, status=st, reason=msg[:200])
+                return None
+            return trade
+
+    def modify_limit(self, trade, new_price: float):
+        ib = self.require()
+        with self.lock:
+            trade.order.lmtPrice = round(new_price, 2)
+            trade.order.account = self.cfg.account
+            ib.placeOrder(trade.contract, trade.order)
+            ib.sleep(0.5)
+
+    def cancel(self, trade) -> None:
+        ib = self.require()
+        with self.lock:
+            try:
+                ib.cancelOrder(trade.order)
+                ib.sleep(0.5)
+            except Exception as e:
+                log.warning("scottish_cancel_failed", error=str(e))
+
+    def cancel_all_own(self) -> int:
+        ib = self.require()
+        n = 0
+        with self.lock:
+            for t in ib.openTrades():
+                if getattr(t.order, "account", "") in ("", self.cfg.account):
+                    try:
+                        ib.cancelOrder(t.order); n += 1
+                    except Exception:
+                        pass
+            ib.sleep(1)
+        return n
+
+    def wait_fill(self, trade, secs: float) -> tuple[str, int, float, float]:
+        """(status, filled_qty, avg_price, commission) after waiting up to `secs`."""
+        ib = self.require()
+        deadline = time.monotonic() + secs
+        while time.monotonic() < deadline:
+            ib.sleep(0.5)
+            if trade.orderStatus.status in ("Filled", "Cancelled", "Inactive", "ApiCancelled"):
+                break
+        st = trade.orderStatus.status
+        filled = int(trade.orderStatus.filled or 0)
+        avg = float(trade.orderStatus.avgFillPrice or 0.0)
+        comm = 0.0
+        for f in trade.fills or []:
+            try:
+                comm += float(f.commissionReport.commission or 0.0)
+            except Exception:
+                pass
+        return st, filled, avg, comm

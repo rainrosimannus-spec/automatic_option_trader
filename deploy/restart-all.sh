@@ -10,8 +10,9 @@ pkill -f "ibcalpha" 2>/dev/null
 pkill -f "IbcGateway" 2>/dev/null
 pkill -f "GWClient" 2>/dev/null
 pkill -f "python.*src.main" 2>/dev/null
-pkill -f "automatic_option_trader.*python" 2>/dev/null
-pkill -f "python.*automatic_option_trader" 2>/dev/null
+# (2026-12-05) the two broad patterns that used to follow — "automatic_option_trader.*python" and
+# "python.*automatic_option_trader" — are gone: they also killed the Scottish Looser (src.scottish.main),
+# which runs on its own account and must survive a trader/gateway restart. src.main is the only target.
 sleep 3
 
 # Verify everything is dead

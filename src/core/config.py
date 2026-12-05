@@ -10,6 +10,7 @@ from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
+from src.scottish.config import ScottishConfig  # own IBKR account; imports nothing from here at module level
 
 
 _CONFIG_DIR = Path(__file__).resolve().parent.parent.parent / "config"
@@ -756,6 +757,7 @@ class Settings(BaseModel):
     web: WebConfig = WebConfig()
     portfolio: PortfolioConfig = PortfolioConfig()
     index_puts: IndexPutConfig = IndexPutConfig()
+    scottish: ScottishConfig = ScottishConfig()   # Scottish Looser (2026-12-05): own module, no import cycle
     options_universe_filter: OptionsUniverseFilterConfig = OptionsUniverseFilterConfig()
     worst_case_cap: WorstCaseCapConfig = WorstCaseCapConfig()
     shadow_selector: ShadowSelectorConfig = ShadowSelectorConfig()
@@ -873,3 +875,4 @@ def get_options_universe() -> list[StockEntry]:
         except Exception:
             pass
     return stocks
+
