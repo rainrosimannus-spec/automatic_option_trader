@@ -11,6 +11,30 @@ from ib_insync import PortfolioItem
 from src.broker.connection import get_ib, get_ib_lock
 from src.core.logger import get_logger
 
+
+def own_account_id() -> str:
+    """The options account this process trades (settings ibkr.account), '' when unset."""
+    from src.core.config import get_settings
+    return (get_settings().ibkr.account or "").strip()
+
+
+def own_values(values):
+    """2026-12-05: under a multi-account login ib_insync subscribes account updates for EVERY
+    managed account, so ib.accountValues() carries both books. Keep only our account's rows
+    (a value row without an account attribute is kept; an unset ibkr.account keeps everything)."""
+    acct = own_account_id()
+    if not acct:
+        return list(values or [])
+    return [v for v in (values or []) if not getattr(v, "account", "") or v.account == acct]
+
+
+def own_positions(positions):
+    """Same filter for ib.positions() / ib.portfolio() items (Position.account / PortfolioItem.account)."""
+    acct = own_account_id()
+    if not acct:
+        return list(positions or [])
+    return [p for p in (positions or []) if not getattr(p, "account", "") or p.account == acct]
+
 log = get_logger(__name__)
 
 
@@ -81,13 +105,13 @@ def get_account_summary() -> AccountSummary:
         # on connection, so it doesn't require a separate request/response cycle.
         # Much more reliable from scheduler threads than accountSummary().
         with get_ib_lock():
-            values = ib.accountValues()
+            values = own_values(ib.accountValues())
 
             if not values:
                 # Trigger a refresh and wait
-                ib.reqAccountUpdates(True, "")
+                ib.reqAccountUpdates(True, own_account_id())
                 ib.sleep(2)
-                values = ib.accountValues()
+                values = own_values(ib.accountValues())
 
         if not values:
             log.warning("account_values_empty")

@@ -159,8 +159,9 @@ def _get_parking_data() -> dict:
         return _PARK_CACHE["parking"] or out
     try:
         ib = get_ib()
-        vals = ib.accountValues()
-        port = ib.portfolio()
+        from src.broker.account import own_values, own_positions
+        vals = own_values(ib.accountValues())
+        port = own_positions(ib.portfolio())
         for v in vals:
             if v.tag == "CashBalance" and v.currency:
                 cur = v.currency.upper()

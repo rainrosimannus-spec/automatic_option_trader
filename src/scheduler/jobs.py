@@ -32,6 +32,8 @@ from src.strategy.wheel import WheelManager
 from src.strategy.profit_taker import ProfitTaker
 from src.strategy.hedge import TailHedge
 from src.broker.connection import is_connected, reconnect
+from src.broker.account import own_values as _own_values  # 2026-12-05: multi-account login filter
+
 
 log = get_logger(__name__)
 
@@ -944,7 +946,7 @@ def job_health_check():
                 pass
 
             # Get net liquidation from account values
-            values = ib.accountValues()
+            values = _own_values(ib.accountValues())
             for v in values:
                 if v.tag == "NetLiquidation" and v.currency in ("EUR", "BASE", "USD"):
                     net_liq = float(v.value)
@@ -1018,7 +1020,7 @@ def job_daily_summary():
 
         ib = get_ib()
         alerts = get_alert_manager()
-        values = ib.accountValues()
+        values = _own_values(ib.accountValues())
 
         net_liq = 0.0
         realized = 0.0
@@ -1334,7 +1336,7 @@ def job_heartbeat():
         if connected:
             try:
                 ib = get_ib()
-                values = ib.accountValues()
+                values = _own_values(ib.accountValues())
                 for v in values:
                     if v.tag == "NetLiquidation" and v.currency in ("EUR", "BASE", "USD"):
                         net_liq = float(v.value)
@@ -1385,7 +1387,7 @@ def job_margin_monitor():
 
         ib = get_ib()
         alerts = get_alert_manager()
-        values = ib.accountValues()
+        values = _own_values(ib.accountValues())
 
         net_liq = 0.0
         margin = 0.0

@@ -501,7 +501,8 @@ def _verify_short_position(symbol: str, expiry: str, strike: float,
     """
     try:
         ib = get_ib()
-        for p in ib.positions():
+        from src.broker.account import own_positions
+        for p in own_positions(ib.positions()):
             c = p.contract
             if (c.symbol == symbol
                 and getattr(c, "right", "") == right
@@ -873,7 +874,8 @@ def sell_index_put_close(symbol: str, expiry: str, strike: float, quantity: int,
         with get_ib_lock():
             ib = get_ib()
             held = 0
-            for p in ib.positions():
+            from src.broker.account import own_positions
+            for p in own_positions(ib.positions()):
                 cc = p.contract
                 if (cc.secType == "OPT" and cc.symbol == symbol and cc.right == "P"
                         and float(cc.strike) == float(strike)

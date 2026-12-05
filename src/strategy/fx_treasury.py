@@ -165,9 +165,10 @@ def fx_conversion_plan(base: str, ccy: str, shortfall_ccy: float, rate_ccy_per_b
 def _per_currency_cash(ib) -> dict:
     """Map of {CURRENCY: cash balance} from the options account (skips the BASE roll-up row)."""
     from src.broker.connection import get_ib_lock
+    from src.broker.account import own_values
     out: dict[str, float] = {}
     with get_ib_lock():
-        vals = ib.accountValues()
+        vals = own_values(ib.accountValues())
     for v in vals:
         if v.tag == "CashBalance" and v.currency and v.currency != "BASE":
             try:
@@ -311,9 +312,10 @@ def _etf_position_shares(ib, symbol: str) -> float | None:
     A genuine flat position returns 0.0, which is different from None and must stay different.
     """
     from src.broker.connection import get_ib_lock
+    from src.broker.account import own_positions
     try:
         with get_ib_lock():
-            positions = ib.positions()
+            positions = own_positions(ib.positions())
     except Exception as e:
         log.warning("fx_treasury_position_lookup_failed", symbol=symbol, error=str(e))
         return None
