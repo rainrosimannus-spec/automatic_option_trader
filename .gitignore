@@ -67,3 +67,4 @@ data/bookkeeping_posted*.jsonl
 config/settings.yaml.bak
 data/xsp_chain.jsonl
 data/options_universe_filter.json
+docs/options_rules_*.html
