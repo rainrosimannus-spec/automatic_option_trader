@@ -39,6 +39,45 @@ def effective_stop_pct(base_pct: float, bear_pct: float, spy_below_ma200: bool |
     return float(base_pct)
 
 
+def drawdown_from_high(closes, lookback: int) -> float | None:
+    """1 − last / max over the last `lookback` closes (completed bars, oldest→newest).
+    None on < 5 closes. The market input of the stop's market gate."""
+    if not closes or len(closes) < 5 or not lookback or lookback <= 0:
+        return None
+    win = [float(c) for c in list(closes)[-int(lookback):] if c and c > 0]
+    if len(win) < 5:
+        return None
+    hi = max(win)
+    return (1.0 - win[-1] / hi) if hi > 0 else None
+
+
+def stop_decision(mark: float | None, assign_strike: float | None, *, stop_pct: float,
+                  hard_pct: float, market_dd: float | None, gate_pct: float,
+                  gate_enabled: bool) -> tuple[bool, str]:
+    """Assigned-lot stop with the MARKET GATE (Rain 2026-12-07: "integrate the wrongness estimation
+    proactively on stops").
+
+    Measured on 2,692 stop hits, S&P 500 ∪ Nasdaq-100 names 2017-2026 (scripts/stop_wrongness_study.py):
+    selling at the 20% line is wrong 62-68% of the time (the stock is higher 10/20/60 bars later,
+    median +9% at 60). The split that separates bounces from breaks is the MARKET: when SPY is ≥ 8%
+    below its 60-bar high the drop is beta and holding beats selling in every year (mean +4.8% per
+    event, never a losing year); in a calm market the 20% line is an idiosyncratic break and the
+    stop stays. A hard line (40% below the strike) always sells.
+
+    Returns (sell, reason): reason ∈ {"hard_stop", "stop_loss", "held_market_gate", ""}.
+    Fails CLOSED on missing mark/strike (no sale); an UNKNOWN market state (None) leaves the plain
+    stop in force — the gate only ever HOLDS when it positively knows the market is in a sell-off."""
+    if not mark or mark <= 0 or not assign_strike or assign_strike <= 0:
+        return False, ""
+    if hard_pct and hard_pct > 0 and mark <= assign_strike * (1.0 - float(hard_pct)):
+        return True, "hard_stop"
+    if not stop_loss_triggered(mark, assign_strike, stop_pct):
+        return False, ""
+    if gate_enabled and market_dd is not None and gate_pct and gate_pct > 0 and market_dd >= float(gate_pct):
+        return False, "held_market_gate"
+    return True, "stop_loss"
+
+
 def armed_stop_decision(mark: float | None, assign_strike: float | None, *, stop_pct: float,
                         arm_pct: float, confirm_days: int, state: dict | None,
                         day_idx: int) -> tuple[bool, dict]:

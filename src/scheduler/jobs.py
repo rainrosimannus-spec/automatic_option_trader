@@ -1222,6 +1222,27 @@ def _run_wheel_stop_check(label: str = "close"):
         _scan_lock.release()
 
 
+def job_exit_wrongness_score():
+    """📏 Exit scorecard (Rain 2026-12-07: "integrate the wrongness estimation … as a rule/modus
+    operandi"). Weekly: every lot sale on the options account is marked against the close 5/10/20
+    trading days later; wrong = the lot would be worth more held. Written to data/exit_wrongness.json
+    (dashboard reads it) and logged. Read-only on the DB; FMP closes only."""
+    try:
+        import json as _json
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+        spec = _ilu.spec_from_file_location("exit_wrongness_report", _P("scripts/exit_wrongness_report.py"))
+        mod = _ilu.module_from_spec(spec); spec.loader.exec_module(mod)
+        from src.core.config import get_settings as _gs
+        summary = mod.compute(str(_gs().app.options_db_path), quiet=True)
+        _P("data").mkdir(exist_ok=True)
+        _P("data/exit_wrongness.json").write_text(_json.dumps(summary, indent=1))
+        log.info("exit_wrongness_scored", **{k: v for k, v in summary.items() if k != "by_rule"},
+                 by_rule=summary.get("by_rule"))
+    except Exception as e:
+        log.error("exit_wrongness_score_error", error=str(e))
+
+
 def job_index_put_scan():
     """📐 Phase 2 — index put sleeve scan (XSP, cash-settled). Off / dry-run until enabled."""
     _ensure_event_loop()
@@ -2039,6 +2060,18 @@ def create_scheduler() -> BackgroundScheduler:
         name="Wheel Stop Check (intraday, every 30 min RTH)",
         max_instances=1,
     )
+
+    # ── Exit scorecard — Saturday 12:00 UTC + once ~2 min after start (Rain 2026-12-07) ──
+    scheduler.add_job(
+        job_exit_wrongness_score,
+        CronTrigger(day_of_week="sat", hour=12, minute=0, timezone="UTC"),
+        id="exit_wrongness_score",
+        name="Exit scorecard (lot sales vs +5/+10/+20 td)",
+        max_instances=1,
+    )
+    scheduler.add_job(job_exit_wrongness_score, "date",
+                      run_date=datetime.utcnow() + timedelta(minutes=2),
+                      id="exit_wrongness_score_boot", name="Exit scorecard (boot)")
 
     # ── Phase 2: index put sleeve — scans at the configured ET times, manage every 5 min RTH ──
     try:

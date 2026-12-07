@@ -81,7 +81,9 @@ def test_live_yaml_values():
     # 2026-12-01 (Rain): three spreads at 3.33% each (the 14:10 scan sells the 2-DTE expiry) — total still 10%
     assert y["index_puts"]["max_open"] == 3 and y["index_puts"]["max_loss_pct"] == 0.10
     assert y["index_puts"]["afternoon_dte"] == 2
-    assert y["risk"]["wheel_stop_intraday_enabled"] is True
+    # 2026-12-07 (Rain "Go"): the intraday pass is OFF in the live file — it sold VRT on a dip that
+    # reversed (+13% in five days); the stop is judged once at the 15:45 close check
+    assert y["risk"]["wheel_stop_intraday_enabled"] is False
 
 
 # ── intraday stop ────────────────────────────────────────────────────────────────────────
@@ -122,7 +124,7 @@ def test_intraday_job_is_registered_and_chips_updated():
     j = (ROOT / "src/scheduler/jobs.py").read_text()
     assert 'id="wheel_stop_check_intraday"' in j and 'CronTrigger(hour="9-15", minute="5,35"' in j
     assert 'id="wheel_stop_check"' in j                       # the 15:45 close check still exists
-    assert RiskConfig().wheel_stop_intraday_enabled is True
+    assert RiskConfig().wheel_stop_intraday_enabled is True      # code default; the live yaml says false (2026-12-07)
     t = (ROOT / "src/web/templates/dashboard.html").read_text()
-    assert "every 30 min 09:35–15:35 ET plus the 15:45 close check" in t
+    assert "once a day at the 15:45 ET close check" in t and "switched OFF 2026-12-07" in t
     assert "own 10%-of-NLV carve-out" in t

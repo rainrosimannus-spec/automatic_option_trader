@@ -91,6 +91,17 @@ def _get_state_val(db, key: str) -> str | None:
     return state.value if state else None
 
 
+def _exit_score() -> dict | None:
+    """data/exit_wrongness.json written weekly by job_exit_wrongness_score (Rain 2026-12-07)."""
+    try:
+        import json as _json
+        from pathlib import Path as _P
+        p = _P("data/exit_wrongness.json")
+        return _json.loads(p.read_text()) if p.exists() else None
+    except Exception:
+        return None
+
+
 def _get_account_data() -> dict:
     """Safely fetch account data — returns zeros if unavailable.
     Reads via the non-blocking cache so a running scan can't stall the page."""
@@ -796,6 +807,7 @@ def dashboard(request: Request):
         "open_puts": len(open_puts),
         "open_stock": len(open_stock),
         "lockup": lockup,
+        "exit_score": _exit_score(),
         "open_calls": len(open_calls),
         # Position slots (NLV-tiered cap; counts only slot-consuming short_put + stock,
         # matching the live check_position_limit gate)

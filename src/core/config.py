@@ -443,6 +443,17 @@ class RiskConfig(BaseModel):
     # Lots first assigned BEFORE this date are exempt (Rain 2026-12-05: "grandfather the THC, as it
     # regularly rises above strike"). ISO date; empty = no exemption.
     wheel_hold_clock_since: str = "2026-12-05"
+    # ── Stop MARKET GATE (Rain 2026-12-07: "integrate the wrongness estimation proactively on stops") ──
+    # scripts/stop_wrongness_study.py, 2,692 stop hits 2017-2026: selling at the 20% line is wrong
+    # 62-68% of the time; when SPY is ≥ gate_dd below its 60-bar high the fall is the market's and
+    # holding beats selling in every year (+4.8%/event, never a losing year) — so the stop HOLDS the
+    # lot while the market is in a sell-off and sells on the first close check with the gate open and
+    # the lot still at/under the line. A hard line (hard_pct below the strike) always sells. Unknown
+    # market state → plain stop. Mirrored in MarsWalk Params.wheel_stop_market_gate_* (sim default off).
+    wheel_stop_market_gate_enabled: bool = True
+    wheel_stop_market_gate_dd: float = 0.08          # SPY drawdown from its rolling high that suspends the stop
+    wheel_stop_market_gate_lookback: int = 60        # bars of the rolling high (completed closes)
+    wheel_stop_hard_pct: float = 0.40                # sells through the gate: mark ≤ strike × (1 − this)
     # ── Package UNWIND (Rain's manual rule, 2026-11-04) ──
     # On a covered lot, whenever stock bid - (call ask + 5c) - fees clears the lot's NET basis
     # (cost basis - realized CC premium/share - this call's premium) by min_profit_pct of the

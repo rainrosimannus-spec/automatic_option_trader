@@ -22,7 +22,8 @@ from src.core.logger import get_logger
 from src.strategy.screener import screen_calls
 from src.strategy.risk import RiskManager
 from src.strategy.universe import UniverseManager
-from src.strategy.wheel_rules import stop_loss_triggered, effective_stop_pct, cc_write_blocked_by_stop, hold_clock_triggered
+from src.strategy.wheel_rules import (stop_loss_triggered, effective_stop_pct, cc_write_blocked_by_stop,
+                                      hold_clock_triggered, stop_decision, drawdown_from_high)
 from src.strategy.lot_sale import sale_limit, reprice_decision, LIQUIDATION_SOURCES_ALL
 
 log = get_logger(__name__)
@@ -936,6 +937,41 @@ class WheelManager:
             log.warning("wheel_stop_spy_regime_unavailable", error=str(e))
             return None
 
+    def _spy_drawdown_from_high(self, rc) -> float | None:
+        """SPY's drawdown from its rolling `wheel_stop_market_gate_lookback`-bar high on COMPLETED
+        closes (today's bar excluded — at 15:45 ET it is still live). Cached per UTC day. None when
+        the gate is off or the data is missing (the stop then runs plain — fail toward the rule)."""
+        if not getattr(rc, "wheel_stop_market_gate_enabled", False):
+            return None
+        today = datetime.utcnow().date().isoformat()
+        cache = getattr(self, "_spy_dd_cache", None)
+        if cache and cache[0] == today:
+            return cache[1]
+        dd = None
+        try:
+            # own FMP call: the wheel never imports the index sleeve (house rule)
+            from datetime import timedelta
+            from src.portfolio.fmp import _get as _fmp_get
+            lookback = int(getattr(rc, "wheel_stop_market_gate_lookback", 60) or 60)
+            _today = datetime.utcnow().date()
+            rows = _fmp_get("historical-price-eod/full", "SPY",
+                            {"from": (_today - timedelta(days=int(lookback * 1.6) + 10)).isoformat(),
+                             "to": _today.isoformat()})
+            rows = rows if isinstance(rows, list) else []
+            closes = [float(r["close"]) for r in sorted(rows, key=lambda r: str(r.get("date")))
+                      if isinstance(r, dict) and r.get("close") and str(r.get("date"))[:10] < today]
+            dd = drawdown_from_high(closes, lookback)
+        except Exception as e:
+            log.warning("wheel_stop_market_gate_unavailable", error=str(e))
+        self._spy_dd_cache = (today, dd)
+        return dd
+
+    def _gate_kwargs(self, rc) -> dict:
+        return dict(hard_pct=float(getattr(rc, "wheel_stop_hard_pct", 0.0) or 0.0),
+                    market_dd=self._spy_drawdown_from_high(rc),
+                    gate_pct=float(getattr(rc, "wheel_stop_market_gate_dd", 0.0) or 0.0),
+                    gate_enabled=bool(getattr(rc, "wheel_stop_market_gate_enabled", False)))
+
     def _stop_pending(self, db, symbol: str, lots_needed: int, rc) -> bool:
         """True when the assigned-lot stop already holds on this lot's live mid (so the next stop
         pass, ≤ 30 min away, will sell it). The CC writer skips such a lot. USD lots only — the
@@ -969,8 +1005,12 @@ class WheelManager:
                                       enabled=bool(getattr(rc, "wheel_stop_bear_enabled", False)))
         hit = cc_write_blocked_by_stop(mid, strike, stop_pct)
         if hit:
+            # 2026-12-07 market gate: a lot HELD through a market sell-off keeps earning calls
+            sell, why = stop_decision(mid, strike, stop_pct=stop_pct, **self._gate_kwargs(rc))
+            if not sell:
+                return False
             log.info("covered_call_skipped_stop_pending", symbol=symbol, mid=round(mid, 2),
-                     assignment_strike=strike, stop_pct=stop_pct,
+                     assignment_strike=strike, stop_pct=stop_pct, reason=why,
                      note="lot is at/under its stop line — the stop pass sells it, no new call")
         return hit
 
@@ -1003,8 +1043,11 @@ class WheelManager:
                                       spy_below, enabled=bool(getattr(rc, "wheel_stop_bear_enabled", False)))
         wait_secs = float(getattr(rc, "wheel_stop_fill_wait_secs", 20.0))
         sold: list[str] = []
+        gate = self._gate_kwargs(rc)
         log.info("wheel_stop_scan_started", stop_pct=stop_pct, spy_below_ma200=spy_below,
-                 base_pct=float(rc.wheel_stop_loss_pct), stop_on=stop_on, hold_clock_days=clock_days)
+                 base_pct=float(rc.wheel_stop_loss_pct), stop_on=stop_on, hold_clock_days=clock_days,
+                 market_gate=gate["gate_enabled"], spy_dd_from_high=(round(gate["market_dd"], 4) if gate["market_dd"] is not None else None),
+                 gate_dd=gate["gate_pct"], hard_pct=gate["hard_pct"])
 
         with get_db() as db:
             _reconcile_liquidation_suggestions(db)
@@ -1073,14 +1116,23 @@ class WheelManager:
                     continue
                 first_assigned = min((p.opened_at for p in all_stock if p.opened_at), default=None)
                 held_days = (datetime.utcnow().date() - first_assigned.date()).days if first_assigned else None
-                stop_hit = stop_on and stop_loss_triggered(mid, strike, stop_pct)
+                stop_hit, stop_why = (stop_decision(mid, strike, stop_pct=stop_pct, **gate) if stop_on else (False, ""))
                 clock_hit = bool(clock_days) and hold_clock_triggered(first_assigned, datetime.utcnow(), clock_days, since=getattr(rc, "wheel_hold_clock_since", None))
+                if stop_why == "held_market_gate" and not clock_hit:
+                    # 2026-12-07 (Rain): the lot is at/under its stop line but SPY is ≥ gate_dd below its
+                    # 60-bar high — the drop is the market's; holding beat selling in every year 2017-2026.
+                    # Sold on the first close check with the gate open and the lot still under the line.
+                    log.info("wheel_stop_held_market_gate", symbol=symbol, mid=round(mid, 2), assignment_strike=strike,
+                             drawdown_pct=round((mid / strike - 1) * 100, 1), spy_dd_from_high=round(gate["market_dd"], 4),
+                             gate_dd=gate["gate_pct"], hard_line=round(strike * (1 - gate["hard_pct"]), 2) if gate["hard_pct"] else None,
+                             held_days=held_days)
+                    continue
                 if not stop_hit and not clock_hit:
                     log.debug("wheel_stop_not_triggered", symbol=symbol, mid=round(mid, 2),
                               strike=strike, trigger=round(strike * (1 - stop_pct), 2),
                               held_days=held_days, hold_clock_days=clock_days)
                     continue
-                reason = "stop_loss" if stop_hit else "hold_clock"
+                reason = (stop_why or "stop_loss") if stop_hit else "hold_clock"
 
                 log.warning("wheel_stop_triggered", symbol=symbol, reason=reason, mid=round(mid, 2),
                             assignment_strike=strike, shares=total_shares, held_days=held_days,

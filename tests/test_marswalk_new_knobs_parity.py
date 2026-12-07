@@ -10,6 +10,9 @@ def test_sim_defaults_are_inert():
     assert p.put_otm_floor_mode == "flat"
     assert p.put_universe_max_breach_rate == 1.0
     assert p.max_single_name_notional_pct == 0.25   # sim keeps the old cap; sweeps pass 0.10
+    # 2026-12-07 market gate ships inert in the sim (live ON)
+    assert p.wheel_stop_market_gate_enabled is False and p.wheel_stop_hard_pct == 0.0
+    assert p.wheel_stop_market_gate_dd == 0.08 and p.wheel_stop_market_gate_lookback == 60
 
 
 def test_knobs_accept_overrides():

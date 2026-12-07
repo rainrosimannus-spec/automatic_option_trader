@@ -18,6 +18,8 @@ def test_stop_chip_reflects_the_12_07_exit_decisions():
     assert "once a day at the 15:45 ET close check" in html
     assert "switched OFF 2026-12-07" in html
     assert "exit_wrongness_report.py" in html
+    assert "MARKET GATE holds it (2026-12-07)" in html and "wheel_stop_market_gate_*" in html
+    assert "exits scored" in html                       # the weekly scorecard line
 
 
 def test_lockup_card_present_in_template():

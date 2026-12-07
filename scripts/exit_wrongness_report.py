@@ -46,16 +46,30 @@ def label(notes: str, source: str | None, sale_dt: date, basis: float | None, px
     return "sale"
 
 
+def compute(db_path: str = "data/options.db", since: str = "2026-11-01", quiet: bool = False) -> dict:
+    """The scorecard as a dict (the weekly scheduler job stores it in data/exit_wrongness.json;
+    the dashboard shows it). quiet=True prints nothing."""
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf if quiet else sys.stdout):
+        summary = _run(db_path, since)
+    return summary
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="2026-11-01")
     ap.add_argument("--db", default="data/options.db")
     a = ap.parse_args()
-    con = sqlite3.connect(a.db)
+    _run(a.db, a.since)
+
+
+def _run(db_path: str, since: str) -> dict:
+    con = sqlite3.connect(db_path)
     sales = con.execute(
         "select symbol, quantity, fill_price, created_at, coalesce(notes,''), source from trades "
         "where trade_type='SELL_STOCK' and order_status='FILLED' and created_at>=? order by created_at",
-        (a.since,)).fetchall()
+        (since,)).fetchall()
     # merge same-symbol same-day partial fills into one exit
     merged: dict[tuple[str, str], dict] = {}
     for sym, qty, px, ts, notes, src in sales:
@@ -68,7 +82,7 @@ def main() -> None:
     # cost basis of the lot sold (closed stock position nearest that day)
     basis_rows = con.execute(
         "select symbol, cost_basis, date(closed_at) from positions where position_type='stock' "
-        "and status!='OPEN' and closed_at>=?", (a.since,)).fetchall()
+        "and status!='OPEN' and closed_at>=?", (since,)).fetchall()
     basis = {(s, d): b for s, b, d in basis_rows}
 
     print(f"{'date':10} {'name':5} {'rule':12} {'sold':>8} {'basis':>8} "
@@ -110,6 +124,9 @@ def main() -> None:
         print(f"  {rule:12} " + "   ".join(parts))
     print("\nread: a rule whose wrongness rate stays above ~50% at +10/+20 td with a large $ column is "
           "selling bounces, not bags. Horizons shorter than the data are shown as '—' and not counted.")
+    return {"since": since, "scored_at": datetime.utcnow().isoformat(timespec="seconds"), "n_sales": len(merged),
+            "by_rule": {rule: {f"+{h}": {"n": hs[h][0], "wrong": hs[h][1], "usd": round(hs[h][2])} for h in HORIZONS if hs[h][0]}
+                        for rule, hs in tally.items()}}
 
 
 if __name__ == "__main__":

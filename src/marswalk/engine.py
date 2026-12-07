@@ -240,6 +240,13 @@ class Params:
     # mark kept falling (wheel_rules.armed_stop_decision); the hard stop_pct still fires at once.
     # 0.0 = plain stop (byte-identical). Sim-only until decided.
     wheel_stop_arm_pct: float = 0.0
+    # 2026-12-07 (Rain): MARKET GATE — the stop holds the lot while the index is ≥ gate_dd below its
+    # rolling high (prior-day closes); a hard line (hard_pct below the strike) always sells. Live
+    # RiskConfig.wheel_stop_market_gate_*. Default OFF / 0.0 → byte-identical.
+    wheel_stop_market_gate_enabled: bool = False
+    wheel_stop_market_gate_dd: float = 0.08
+    wheel_stop_market_gate_lookback: int = 60
+    wheel_stop_hard_pct: float = 0.0
     # ── Assigned-lot HOLD CLOCK (2026-12-05 test of a colleague's "time limit after assignment") ──
     # >0: a lot is sold at the close once it has been held ≥ this many CALENDAR days since its FIRST
     # assignment (a top-up does not reset the clock), regardless of price — CC bought back first at
@@ -861,6 +868,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
     n_bbe_writes = 0         # below-breakeven CC writes (strict last-resort lever)
     n_cc_early_closes = 0    # deep-ITM covered calls bought-to-close + stock sold early
     n_stop_losses = 0        # assigned lots sold at the -X% stop (wheel_stop_loss_*)
+    n_stop_held_gate = 0     # lot-days the stop was HELD by the market gate (wheel_stop_market_gate_*)
     n_time_exits = 0         # assigned lots sold by the hold clock (wheel_max_hold_days)
     index_puts: list = []    # open cash-settled index puts: {strike, expiry(date), premium, qty, iv}
     n_index_puts = 0; n_index_itm = 0; n_index_stops = 0
@@ -890,6 +898,18 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         var = sum((r - mu) ** 2 for r in rets) / len(rets)
         _idx_sigma_cache[day] = var ** 0.5
         return _idx_sigma_cache[day]
+    _idx_dd_cache: dict = {}
+
+    def _idx_dd_prev(day):
+        """Index drawdown from its rolling wheel_stop_market_gate_lookback-bar high on closes
+        STRICTLY BEFORE `day` (the live 15:45 ET check sees completed closes only). None when short."""
+        if day in _idx_dd_cache:
+            return _idx_dd_cache[day]
+        import bisect as _b
+        i = _b.bisect_left(idx_dates, day)
+        win = [idx_closes[k] for k in idx_dates[max(0, i - params.wheel_stop_market_gate_lookback):i]]
+        _idx_dd_cache[day] = wheel_rules.drawdown_from_high(win, params.wheel_stop_market_gate_lookback)
+        return _idx_dd_cache[day]
     n_cc_unwinds = 0         # covered lots unwound as a package above net basis
     margin_interest_total = 0.0  # Σ interest charged on negative (margin-debit) cash
     points = []
@@ -1527,8 +1547,15 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         state=st.get("stop_state"), day_idx=day_idx)
                     if not sell:
                         continue
-                elif not wheel_rules.stop_loss_triggered(spot, k_assign, _stop_pct_today):
-                    continue
+                else:
+                    _sell, _why = wheel_rules.stop_decision(
+                        spot, k_assign, stop_pct=_stop_pct_today, hard_pct=params.wheel_stop_hard_pct,
+                        market_dd=(_idx_dd_prev(d) if params.wheel_stop_market_gate_enabled else None),
+                        gate_pct=params.wheel_stop_market_gate_dd, gate_enabled=params.wheel_stop_market_gate_enabled)
+                    if _why == "held_market_gate":
+                        n_stop_held_gate += 1
+                    if not _sell:
+                        continue
                 keep = []
                 for c in short_calls:
                     if c["sym"] != sym:
@@ -2676,6 +2703,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         "n_bbe_writes": n_bbe_writes,
         "n_cc_early_closes": n_cc_early_closes,
         "n_stop_losses": n_stop_losses,
+        "n_stop_held_gate": n_stop_held_gate,
         "n_time_exits": n_time_exits,
         "n_cc_unwinds": n_cc_unwinds,
         "selloff_active_days": selloff_active_days, "n_selloff_skips": n_selloff_skips,

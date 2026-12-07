@@ -268,3 +268,89 @@ def test_hold_clock_grandfathers_lots_assigned_before_the_rule():
     from pathlib import Path
     y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())
     assert y["risk"]["wheel_hold_clock_since"] == "2026-12-05"
+
+
+# ── 2026-12-07 MARKET GATE (Rain: "integrate the wrongness estimation proactively on stops") ──
+
+def test_market_gate_holds_the_stop_in_a_market_selloff():
+    from src.strategy.wheel_rules import stop_decision
+    # lot 22% under its strike, SPY 9% below its 60-day high → held, not sold
+    assert stop_decision(78.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.09,
+                         gate_pct=0.08, gate_enabled=True) == (False, "held_market_gate")
+    # same lot, market calm (SPY 2% off its high) → the stop sells
+    assert stop_decision(78.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.02,
+                         gate_pct=0.08, gate_enabled=True) == (True, "stop_loss")
+    # gate exactly at the threshold holds (≥)
+    assert stop_decision(78.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.08,
+                         gate_pct=0.08, gate_enabled=True)[1] == "held_market_gate"
+
+
+def test_hard_line_sells_through_the_gate():
+    from src.strategy.wheel_rules import stop_decision
+    assert stop_decision(59.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.15,
+                         gate_pct=0.08, gate_enabled=True) == (True, "hard_stop")
+    # hard line off (0) → the gate holds even deep under water
+    assert stop_decision(59.0, 100.0, stop_pct=0.20, hard_pct=0.0, market_dd=0.15,
+                         gate_pct=0.08, gate_enabled=True) == (False, "held_market_gate")
+
+
+def test_unknown_market_state_leaves_the_plain_stop_in_force():
+    from src.strategy.wheel_rules import stop_decision
+    # the gate only HOLDS when it positively knows SPY is in a sell-off
+    assert stop_decision(78.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=None,
+                         gate_pct=0.08, gate_enabled=True) == (True, "stop_loss")
+    # gate disabled → ignores the market entirely
+    assert stop_decision(78.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.20,
+                         gate_pct=0.08, gate_enabled=False) == (True, "stop_loss")
+    # above the stop line nothing happens whatever the market
+    assert stop_decision(85.0, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.20,
+                         gate_pct=0.08, gate_enabled=True) == (False, "")
+    # fails closed on missing data
+    assert stop_decision(None, 100.0, stop_pct=0.20, hard_pct=0.40, market_dd=0.2, gate_pct=0.08, gate_enabled=True) == (False, "")
+
+
+def test_drawdown_from_high_uses_the_lookback_window_only():
+    from src.strategy.wheel_rules import drawdown_from_high
+    closes = [100.0] * 50 + [120.0] + [110.0] * 10          # the 120 high sits inside a 60-bar window …
+    assert abs(drawdown_from_high(closes, 60) - (1 - 110 / 120)) < 1e-9
+    assert drawdown_from_high(closes, 10) == 0.0             # … but not inside a 10-bar window
+    assert drawdown_from_high([100.0, 99.0], 60) is None     # too short
+    assert drawdown_from_high([], 60) is None
+
+
+def test_live_market_gate_config_and_yaml():
+    from pathlib import Path
+    import yaml
+    from src.core.config import RiskConfig
+    r = RiskConfig()
+    assert r.wheel_stop_market_gate_enabled is True and r.wheel_stop_market_gate_dd == 0.08
+    assert r.wheel_stop_market_gate_lookback == 60 and r.wheel_stop_hard_pct == 0.40
+    p = Path(__file__).resolve().parents[1] / "config/settings.yaml"
+    if p.exists():
+        y = yaml.safe_load(p.read_text())["risk"]
+        assert y["wheel_stop_market_gate_enabled"] is True and y["wheel_stop_market_gate_dd"] == 0.08
+        assert y["wheel_stop_hard_pct"] == 0.40
+
+
+def test_cc_writer_keeps_writing_on_a_lot_held_by_the_gate(monkeypatch):
+    """A lot at/under its stop line that the market gate HOLDS is not 'stop pending' — the CC writer
+    must keep covering it (the hold is a hold, not a sale queued for later)."""
+    from types import SimpleNamespace
+    from src.strategy.wheel import WheelManager
+    import src.strategy.wheel as W
+    wm = WheelManager.__new__(WheelManager)
+    wm.universe = SimpleNamespace(get_currency=lambda s: "USD")
+    wm.risk = SimpleNamespace(get_regime=lambda: SimpleNamespace(spy_distance_below_ma200_close=0.02))
+    wm._spy_dd_cache = ("2099-01-01", 0.12)       # pretend: SPY 12% off its high, cached "today"
+    monkeypatch.setattr(W, "_hold_clock_days", lambda rc: 0)
+    monkeypatch.setattr(W, "_assignment_strike", lambda db, s, n: 100.0)
+    import src.broker.market_data as MD
+    monkeypatch.setattr(MD, "get_stock_live_quote", lambda *a, **k: (77.9, 78.1, 78.0))
+    rc = SimpleNamespace(wheel_stop_loss_enabled=True, wheel_stop_loss_pct=0.20, wheel_stop_bear_pct=0.10,
+                         wheel_stop_bear_enabled=False, wheel_stop_market_gate_enabled=True,
+                         wheel_stop_market_gate_dd=0.08, wheel_stop_market_gate_lookback=60, wheel_stop_hard_pct=0.40)
+    from datetime import datetime as _dt
+    wm._spy_dd_cache = (_dt.utcnow().date().isoformat(), 0.12)
+    assert wm._stop_pending(None, "X", 1, rc) is False          # held by the gate → keep writing calls
+    wm._spy_dd_cache = (_dt.utcnow().date().isoformat(), 0.01)
+    assert wm._stop_pending(None, "X", 1, rc) is True           # calm market → the stop pass will sell
