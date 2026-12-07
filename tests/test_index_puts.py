@@ -224,3 +224,56 @@ def test_credit_ratio_floor_helper_and_live_values():
     assert y["min_credit_ratio"] == 0.018 and y["min_credit_ratio_afternoon"] == 0.014
     from src.web.routes.marswalk import _build_params, _form_defaults
     assert _build_params(_form_defaults()).index_put_min_credit_ratio == 0.018
+
+
+def test_orphan_wing_sweep_settles_a_wing_whose_short_was_closed_by_sync():
+    """2026-12-07: IBKR's $0 expiry fill let trade_sync CLOSE the 718P short before the 09:00 ET
+    settlement ran; the 696P wing (unknown to the sync) sat OPEN for good. The sweep books it."""
+    from datetime import datetime as _dt
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.core.models import Base, Position, Trade, PositionStatus, TradeType
+    from src.strategy import index_puts as ip
+    eng = create_engine("sqlite:///:memory:"); Base.metadata.create_all(eng); db = sessionmaker(bind=eng)()
+    opened = _dt(2026, 12, 3, 15, 10)
+    db.add(Position(symbol="XSP", status=PositionStatus.CLOSED, position_type=ip.POSITION_TYPE, strike=718.0,
+                    expiry="20261204", quantity=3, entry_premium=0.19, cost_basis=696.0, opened_at=opened,
+                    closed_at=_dt(2026, 12, 5, 6, 17)))
+    db.add(Position(symbol="XSP", status=PositionStatus.OPEN, position_type=ip.WING_TYPE, strike=696.0,
+                    expiry="20261204", quantity=3, entry_premium=0.06, opened_at=opened))
+    # a wing whose short is still OPEN must be left to the normal path
+    db.add(Position(symbol="XSP", status=PositionStatus.OPEN, position_type=ip.POSITION_TYPE, strike=714.0,
+                    expiry="20261207", quantity=3, entry_premium=0.18, cost_basis=692.0, opened_at=opened))
+    db.add(Position(symbol="XSP", status=PositionStatus.OPEN, position_type=ip.WING_TYPE, strike=692.0,
+                    expiry="20261207", quantity=3, entry_premium=0.09, opened_at=opened))
+    db.commit()
+    logged = []
+    acted = ip.settle_orphan_wings(db, "20261208", lambda exp: {"20261204": 728.08}.get(exp),
+                                   lambda ev, **kw: logged.append((ev, kw)))
+    assert acted == ["settle wing 696.0"]
+    wing = db.query(Position).filter(Position.strike == 696.0).one()
+    assert wing.status == PositionStatus.EXPIRED and wing.closed_at is not None
+    assert wing.realized_pnl == -0.06 * 100 * 3                       # worthless: lose the premium paid
+    assert db.query(Position).filter(Position.strike == 692.0).one().status == PositionStatus.OPEN
+    assert db.query(Trade).count() == 0                                # no payoff → no settlement trade row
+    assert logged[0][0] == "index_put_orphan_wing_settled"
+    # idempotent + price-missing leaves it alone
+    assert ip.settle_orphan_wings(db, "20261208", lambda exp: None) == []
+
+
+def test_orphan_wing_sweep_books_an_in_the_money_payoff():
+    from datetime import datetime as _dt
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from src.core.models import Base, Position, Trade, PositionStatus, TradeType
+    from src.strategy import index_puts as ip
+    eng = create_engine("sqlite:///:memory:"); Base.metadata.create_all(eng); db = sessionmaker(bind=eng)()
+    db.add(Position(symbol="XSP", status=PositionStatus.OPEN, position_type=ip.WING_TYPE, strike=696.0,
+                    expiry="20261204", quantity=2, entry_premium=0.10, opened_at=_dt(2026, 12, 3)))
+    db.commit()
+    assert ip.settle_orphan_wings(db, "20261208", lambda exp: 690.0) == ["settle wing 696.0"]
+    wing = db.query(Position).one()
+    assert wing.status == PositionStatus.CLOSED
+    assert abs(wing.realized_pnl - ((696 - 690) * 100 * 2 - 0.10 * 100 * 2)) < 1e-6
+    t = db.query(Trade).one()
+    assert t.trade_type == TradeType.SELL_PUT and t.strike == 696.0 and "orphan sweep" in t.notes

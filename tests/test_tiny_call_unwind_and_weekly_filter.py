@@ -63,3 +63,37 @@ def test_build_expiry_counts_caches_per_day(tmp_path, monkeypatch):
     out2 = uf.build_expiry_counts(["APH", "MSFT", "ZZZ"], cfg, today="2026-12-02")
     assert out2 == out
     assert calls == ["APH", "MSFT", "ZZZ", "ZZZ"]      # None is not cached → retried; the others came from the file
+
+
+def test_no_chain_is_a_zero_not_a_none_and_non_usd_names_are_never_asked(monkeypatch, tmp_path):
+    """2026-12-07: eight foreign names in options_universe.yaml were asked for a US option chain on every
+    universe load (~every 13 s, around the clock) because the 'no security definition' answer came back
+    as None, which the per-day cache never stores → ~2,000 failed gateway requests an hour since 12-02."""
+    import src.strategy.universe_filter as uf
+    from datetime import date as _date
+
+    class _Lock:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr("src.broker.connection.is_connected", lambda: True)
+    monkeypatch.setattr("src.broker.connection.get_ib_lock", lambda: _Lock())
+    monkeypatch.setattr("src.broker.market_data.get_option_chains", lambda *a, **k: [])
+    cfg = OptionsUniverseFilterConfig(expiry_cache_path=str(tmp_path / "exp.json"), weekly_window_days=21)
+    assert uf._fetch_expiry_count("ANZ", cfg, _date(2026, 12, 7)) == 0      # connected, no chain → 0, not None
+    out = uf.build_expiry_counts(["ANZ"], cfg, today="2026-12-07")
+    assert out == {"ANZ": 0}
+    monkeypatch.setattr(uf, "_fetch_expiry_count", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked again")))
+    assert uf.build_expiry_counts(["ANZ"], cfg, today="2026-12-07") == {"ANZ": 0}   # cached for the day
+
+    # filtered_symbols never asks for a non-USD listing when usd_only is on
+    asked = []
+    monkeypatch.setattr(uf, "load_raw_options_universe", lambda: [
+        {"symbol": "MSFT", "currency": "USD", "tier": "growth", "options_score": 80},
+        {"symbol": "ANZ", "currency": "AUD", "tier": "dividend", "options_score": 60},
+    ])
+    monkeypatch.setattr(uf, "build_metrics", lambda syms, c: {s: None for s in syms})
+    monkeypatch.setattr(uf, "build_expiry_counts", lambda syms, c: asked.extend(syms) or {s: 4 for s in syms})
+    cfg2 = OptionsUniverseFilterConfig(enabled=True, usd_only=True, require_weekly_expiries=True)
+    kept, dropped = uf.filtered_symbols(cfg2)
+    assert asked == ["MSFT"]
+    assert "ANZ" not in kept and any(e["symbol"] == "ANZ" and "non_usd:AUD" in why for e, why in dropped)

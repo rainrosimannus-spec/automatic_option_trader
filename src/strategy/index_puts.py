@@ -263,6 +263,55 @@ def read_jsonl(path) -> list[dict]:
     return rows
 
 
+def settle_orphan_wings(db, today_yyyymmdd: str, settle_px_for, log_fn=None) -> list[str]:
+    """Settle long wings whose short leg is no longer OPEN/EXPIRED (2026-12-07 incident).
+
+    IBKR books a worthless expiry as a $0 fill on BOTH legs (06:17 UTC the next morning). trade_sync
+    knows the short leg's type and marked it CLOSED from that fill; it does not know WING_TYPE, and the
+    settlement loop in manage() only reaches a wing THROUGH an OPEN/EXPIRED short. The 2026-12-04
+    696P wing therefore sat OPEN with its cost unrealised. This sweep books every past-expiry OPEN wing
+    on its own: payoff max(0, wing − settle) × 100 × qty, realized = payoff − entry premium.
+    `settle_px_for(expiry) -> float | None`; a missing price leaves the wing for the next pass."""
+    acted: list[str] = []
+    wings = db.query(Position).filter(
+        Position.position_type == WING_TYPE,
+        Position.status == PositionStatus.OPEN,
+    ).all()
+    for wp in wings:
+        if not wp.expiry or wp.expiry >= today_yyyymmdd:
+            continue
+        live_short = db.query(Position).filter(
+            Position.symbol == wp.symbol, Position.position_type == POSITION_TYPE,
+            Position.expiry == wp.expiry,
+            Position.status.in_([PositionStatus.OPEN, PositionStatus.EXPIRED]),
+        ).first()
+        if live_short is not None:
+            continue            # the normal path settles this wing together with its short
+        settle_px = settle_px_for(wp.expiry)
+        if settle_px is None:
+            if log_fn:
+                log_fn("index_put_orphan_wing_price_missing", symbol=wp.symbol, strike=wp.strike, expiry=wp.expiry)
+            continue
+        qty = max(int(wp.quantity or 1), 1)
+        wing_pay = max(0.0, float(wp.strike or 0.0) - float(settle_px)) * 100.0 * qty
+        if wing_pay > 0:
+            db.add(Trade(position_id=wp.id, symbol=wp.symbol, trade_type=TradeType.SELL_PUT,
+                         strike=wp.strike, expiry=wp.expiry, premium=wing_pay / (100 * qty),
+                         quantity=qty, fill_price=wing_pay / (100 * qty), commission=0.0,
+                         order_status=OrderStatus.FILLED,
+                         notes=f"index_put settlement wing payoff at {settle_px:.2f} (${wing_pay:,.0f}) [orphan sweep]"))
+        wp.status = PositionStatus.CLOSED if wing_pay > 0 else PositionStatus.EXPIRED
+        wp.closed_at = datetime.utcnow()
+        wp.realized_pnl = wing_pay - float(wp.entry_premium or 0.0) * 100.0 * qty
+        if log_fn:
+            log_fn("index_put_orphan_wing_settled", symbol=wp.symbol, strike=wp.strike, expiry=wp.expiry,
+                   settle=settle_px, wing_payoff=wing_pay, realized=wp.realized_pnl)
+        acted.append(f"settle wing {wp.strike}")
+    if acted:
+        db.commit()
+    return acted
+
+
 def unsettled_expiries(rows: list[dict], today_yyyymmdd: str) -> list[str]:
     """Expiries that have chain rows, are past, and have no settle row yet."""
     have = {r["expiry"] for r in rows if r.get("type") == "chain" and r.get("expiry")}
@@ -764,6 +813,9 @@ class IndexPutSeller:
                 Position.position_type == POSITION_TYPE,
                 Position.status.in_([PositionStatus.OPEN, PositionStatus.EXPIRED]),
             ).all()
+            # wings whose short was already CLOSED by trade_sync (IBKR's $0 expiry fill) never reach
+            # the loop below — sweep them first so no 4-Dec-style orphan survives a morning sync
+            acted += settle_orphan_wings(db, today, lambda exp: self._settlement_price(exp, fetch_spy_dated), log.info)
             for pos in rows:
                 # settlement: expiry has passed and no settlement trade booked yet
                 if pos.expiry and pos.expiry < today:

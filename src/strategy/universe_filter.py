@@ -167,7 +167,13 @@ def _fetch_expiry_count(symbol: str, cfg, today: date) -> Optional[int]:
         for c in chains or []:
             exps.update(getattr(c, "expirations", []) or [])
         if not exps:
-            return None
+            # Connected and IBKR has NO US option chain for this contract (Error 200 "no security
+            # definition" — a foreign listing, or a name without listed options). That is a real
+            # answer, not an outage: 0 expiries → dropped as no_weeklies and CACHED for the day.
+            # Before 2026-12-07 this returned None, which the cache never stores, so eight foreign
+            # names (ANZ, MQG, 883, 8306 …) were re-asked on every universe load — ~2,000 failed
+            # gateway requests an hour, around the clock, since the filter went live on 12-02.
+            return 0
         return count_expiries_in_window(exps, today, int(cfg.weekly_window_days))
     except Exception as e:
         log.warning("universe_filter_expiries_failed", symbol=symbol, error=str(e))
@@ -219,7 +225,10 @@ def filtered_symbols(cfg) -> Optional[tuple[set[str], list[tuple[dict, list[str]
     syms = [str(e["symbol"]) for e in entries]
     metrics = build_metrics(syms, cfg)
     if getattr(cfg, "require_weekly_expiries", False):
-        counts = build_expiry_counts(syms, cfg)
+        # never ask IBKR for a US option chain on a non-USD listing: usd_only drops it anyway
+        ask = [str(e["symbol"]) for e in entries
+               if not getattr(cfg, "usd_only", False) or str(e.get("currency", "USD")).upper() == "USD"]
+        counts = build_expiry_counts(ask, cfg)
         metrics = {s_: (dict(m, n_expiries_window=counts.get(s_)) if m is not None else None)
                    for s_, m in metrics.items()}
     kept, dropped = select_options_universe(entries, metrics, cfg)
