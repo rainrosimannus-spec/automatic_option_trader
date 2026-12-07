@@ -92,3 +92,25 @@ def test_logger_takes_a_file_name():
     from src.core.logger import setup_logging
     assert "log_file" in inspect.signature(setup_logging).parameters
     assert inspect.signature(setup_logging).parameters["log_file"].default == "trader.log"
+
+
+def test_perf_series_is_the_dashboard_style_return_chart():
+    """2026-12-07 (Rain): return-% chart on /scottish like the options dashboard — one point per UTC
+    day (the day's last snapshot), % vs the first day, 12%/yr target, the −40% HALT rail as a return."""
+    from datetime import datetime
+    from src.web.routes.scottish import perf_series
+    pts = [(datetime(2027, 1, 4, 15, 0), 10000.0), (datetime(2027, 1, 4, 20, 0), 10100.0),   # same day → last wins
+           (datetime(2027, 1, 5, 20, 0), 10300.0), (datetime(2027, 1, 7, 20, 0), 9900.0),
+           (datetime(2027, 1, 8, 20, 0), 0.0)]                                                 # zero NLV row dropped
+    p = perf_series(pts, target_annual=0.12, peak_nlv=10300.0, halt_pct=0.40)
+    assert p["labels"] == ["2027-01-04", "2027-01-05", "2027-01-07"]
+    assert p["actual"] == [0.0, round((10300 / 10100 - 1) * 100, 2), round((9900 / 10100 - 1) * 100, 2)]
+    assert p["target"][0] == 0.0 and 0.08 <= p["target"][2] <= 0.10         # 3 days of 12%/yr ≈ +0.093% (rounded to 2 dp)
+    assert p["halt"] == round((10300 * 0.6 / 10100 - 1) * 100, 2)
+    assert perf_series([]) == {"labels": [], "actual": [], "target": [], "halt": None}
+
+
+def test_scottish_page_renders_the_perf_chart_block():
+    from pathlib import Path
+    t = (Path(__file__).resolve().parents[1] / "src/web/templates/scottish.html").read_text()
+    assert 'id="scottishPerfChart"' in t and "Return % vs 12% annual target" in t and "HALT rail" in t

@@ -26,6 +26,32 @@ def _j(s: str, default):
         return default
 
 
+def perf_series(points, *, target_annual: float = 0.12, peak_nlv: float = 0.0, halt_pct: float = 0.0) -> dict:
+    """Return-% chart like the options dashboard's (Rain 2026-12-07: "build a graph for Scottish looser
+    return, too, similar to current options live account"). `points` = (ts, nlv) ascending; one point
+    per UTC day (the day's LAST snapshot). actual = NLV / first-day NLV − 1 in %; target = 12%/yr
+    compounded daily from day one; halt = where the sticky −halt_pct-from-peak rail sits, as a return.
+    No deposit adjustment: the account is funded once — a later top-up needs a new baseline."""
+    by_day: dict[str, float] = {}
+    for ts, nlv in points:
+        if nlv and nlv > 0:
+            by_day[ts.strftime("%Y-%m-%d")] = float(nlv)
+    days = sorted(by_day)
+    if not days:
+        return {"labels": [], "actual": [], "target": [], "halt": None}
+    base = by_day[days[0]]
+    d0 = datetime.strptime(days[0], "%Y-%m-%d")
+    daily = (1.0 + target_annual) ** (1.0 / 365.0) - 1.0
+    labels, actual, target = [], [], []
+    for d in days:
+        n = (datetime.strptime(d, "%Y-%m-%d") - d0).days
+        labels.append(d)
+        actual.append(round((by_day[d] / base - 1.0) * 100.0, 2))
+        target.append(round(((1.0 + daily) ** n - 1.0) * 100.0, 2))
+    halt = round((float(peak_nlv) * (1.0 - float(halt_pct)) / base - 1.0) * 100.0, 2) if (peak_nlv and halt_pct) else None
+    return {"labels": labels, "actual": actual, "target": target, "halt": halt}
+
+
 def _page_data() -> dict:
     cfg = get_scottish_config()
     sdb.get_scot_engine(cfg.db_path)
@@ -38,6 +64,7 @@ def _page_data() -> dict:
         journal = list(s.scalars(select(sdb.Journal).order_by(sdb.Journal.id.desc()).limit(60)).all())
         state = {k: sdb.get_state(s, k) for k in ("halted", "paused", "peak_nlv", "day_start_nlv", "day_start_date", "request_decision")}
         first = s.scalars(select(sdb.Snapshot).order_by(sdb.Snapshot.id.asc()).limit(1)).first()
+        all_pts = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv).order_by(sdb.Snapshot.id.asc())).all())
     series = [{"t": sn.ts.strftime("%m-%d %H:%M"), "nlv": sn.nlv} for sn in reversed(snaps)]
     dec_rows = []
     for d in decisions:
@@ -46,11 +73,12 @@ def _page_data() -> dict:
     peak = float(state["peak_nlv"] or 0) or nlv
     day0 = float(state["day_start_nlv"] or 0) or nlv
     start_nlv = first.nlv if first else nlv
+    perf = perf_series(all_pts, peak_nlv=peak, halt_pct=cfg.rails.drawdown_halt_pct)
     fills = [o for o in orders if o.status in ("filled", "partial")]
     realized_comm = sum(o.commission for o in fills)
     return {
         "cfg": cfg, "armed": cfg.armed, "last": last, "positions": _j(last.positions_json, []) if last else [],
-        "series": series, "decisions": dec_rows, "orders": orders, "rules": rules, "journal": journal, "state": state,
+        "series": series, "perf": perf, "decisions": dec_rows, "orders": orders, "rules": rules, "journal": journal, "state": state,
         "nlv": nlv, "peak": peak, "day0": day0, "start_nlv": start_nlv,
         "ret_total": (nlv / start_nlv - 1) if start_nlv else 0.0,
         "dd_peak": (nlv / peak - 1) if peak else 0.0, "dd_day": (nlv / day0 - 1) if day0 else 0.0,
@@ -68,6 +96,7 @@ async def scottish_page(request: Request):
     except Exception as e:
         log.error("scottish_page_failed", error=str(e))
         data = {"error": str(e), "cfg": get_scottish_config(), "armed": False, "last": None, "positions": [], "series": [],
+                "perf": {"labels": [], "actual": [], "target": [], "halt": None},
                 "decisions": [], "orders": [], "rules": [], "journal": [], "state": {}, "nlv": 0, "peak": 0, "day0": 0,
                 "start_nlv": 0, "ret_total": 0, "dd_peak": 0, "dd_day": 0, "halt_line": 0, "day_halt_line": 0,
                 "per_pos_cap": 0, "commissions": 0, "tokens_in": 0, "tokens_out": 0, "now": datetime.utcnow()}
