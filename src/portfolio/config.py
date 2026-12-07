@@ -285,6 +285,10 @@ class CompounderConfig(BaseModel):
     yellow_clock_start_date: str = "2026-07-07"
     yellow_stage_days: int = 60              # trading days; half the target before, the whole after
     yellow_budget_share: float = 0.25        # of the day's budget, reserved for yellows with a gap
+    # Rain, 2026-12-07: the quarter alone never clears the min-order floor at normal budgets (19k → 4.7k
+    # vs a 44k floor), so each day's unspent share is BANKED and the biggest-gap yellow is bought once the
+    # bank holds a whole brick. Greens never draw on it; a crash neither accrues nor spends it.
+    yellow_bank_enabled: bool = True
     # Rain, 2026-11-30: "stop the after-90-days reserve spending". The calendar backstop below used to
     # bleed the crash reserve into the base from day 90 after compounder_start_date (2026-06-20) whether
     # or not a crash had come, and kept bleeding after one had. OFF: the reserve is spent by tranches only.

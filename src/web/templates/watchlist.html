@@ -35,6 +35,7 @@
         <div class="bg-gray-900 border border-gray-800 rounded-lg p-4">
             <div class="text-xs text-gray-500 uppercase tracking-wider">Today's Budget</div>
             <div class="text-2xl font-bold text-sky-400 mt-1">{{base_sym}}{{"{:,.0f}".format(reserve.daily_budget)}}</div>
+            <div class="text-xs text-gray-500 mt-1" title="A quarter of each day's budget is reserved for yellow names with a gap; the unspent part is carried into the yellow bank and the biggest-gap yellow is bought once the bank holds a whole brick (the min order).">yellows: {{base_sym}}{{"{:,.0f}".format(reserve.yellow_reserved)}} today &middot; bank {{base_sym}}{{"{:,.0f}".format(reserve.yellow_bank)}}</div>
         </div>
         <div class="bg-gray-900 border border-gray-800 rounded-lg p-4">
             <div class="text-xs text-gray-500 uppercase tracking-wider">Mkt Drawdown</div>

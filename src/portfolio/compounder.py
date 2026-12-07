@@ -737,6 +737,72 @@ def yellow_reserved_budget(budget: float, share: float, yellow_gap_total: float,
     return r if r >= max(0.0, hard_floor) else 0.0
 
 
+@dataclass
+class YellowBank:
+    """Rain, 2026-12-07: the yellows' quarter of the daily budget, carried across days.
+
+    The quarter alone almost never clears the min-order floor (budget 19k → 4.7k for yellows vs a 44k
+    floor), so under the 11-30 rule the yellows were never actually bought. Each day's UNSPENT share
+    goes into this bank; once it holds a whole brick the biggest-gap yellow is bought with it. The
+    bank is the yellows' money: greens never draw on it, and a crash never accrues or spends it (crash
+    deployment above the base pace is booked as reserve spend, which the bank is not)."""
+    banked: float = 0.0          # unspent shares of earlier days, net of what the bank has paid out
+    today_reserved: float = 0.0  # today's reserved share (the max seen today — the budget drifts intraday)
+    today_spent: float = 0.0     # today's yellow spend charged against today's share (not the bank)
+    date: str = ""               # the day today_* refer to
+
+
+def yellow_bank_parse(raw: str | None) -> YellowBank:
+    if not raw:
+        return YellowBank()
+    try:
+        import json
+        d = json.loads(raw)
+        return YellowBank(float(d.get("banked", 0.0) or 0.0), float(d.get("today_reserved", 0.0) or 0.0),
+                          float(d.get("today_spent", 0.0) or 0.0), str(d.get("date", "") or ""))
+    except Exception:
+        return YellowBank()
+
+
+def yellow_bank_dump(bank: YellowBank) -> str:
+    import json
+    return json.dumps({"banked": round(max(0.0, bank.banked), 2), "today_reserved": round(bank.today_reserved, 2),
+                       "today_spent": round(bank.today_spent, 2), "date": bank.date})
+
+
+def yellow_bank_roll(bank: YellowBank, today: str) -> YellowBank:
+    """First scan of a new day: yesterday's unspent share is final and joins the bank."""
+    if bank.date == today:
+        return bank
+    carry = max(0.0, bank.today_reserved - bank.today_spent) if bank.date else 0.0
+    return YellowBank(max(0.0, bank.banked) + carry, 0.0, 0.0, today)
+
+
+def yellow_bank_accrue(bank: YellowBank, reserved_now: float) -> YellowBank:
+    """Record today's reserved share (the day's maximum; the budget is re-derived every scan)."""
+    return YellowBank(bank.banked, max(bank.today_reserved, max(0.0, reserved_now)), bank.today_spent, bank.date)
+
+
+def yellow_bank_available(bank: YellowBank, yellow_gap_total: float, crash_active: bool,
+                          enabled: bool = True) -> float:
+    """What the bank may pay out this scan: nothing when off or in a crash, never more than the yellows'
+    open gap (a bank with nobody to buy is not a claim on anything)."""
+    if not enabled or crash_active:
+        return 0.0
+    return max(0.0, min(bank.banked, max(0.0, yellow_gap_total)))
+
+
+def yellow_bank_charge(bank: YellowBank, core_placed: float) -> tuple[YellowBank, float]:
+    """A yellow fill is charged to today's share first, the remainder to the bank. Returns the new
+    bank and the part the bank paid."""
+    amt = max(0.0, core_placed)
+    share_room = max(0.0, bank.today_reserved - bank.today_spent)
+    from_share = min(amt, share_room)
+    from_bank = min(max(0.0, amt - from_share), max(0.0, bank.banked))
+    return (YellowBank(bank.banked - from_bank, bank.today_reserved, bank.today_spent + from_share, bank.date),
+            from_bank)
+
+
 def green_blocks_yellow(attractiveness: float, cur: float, tgt: float, once_full: bool,
                         prefer_yellow_over_refill: bool, full_frac: float = TARGET_FULL_FRAC) -> bool:
     """Does this name, as an outstanding green, block every yellow buy? True only for an underweight

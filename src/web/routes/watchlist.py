@@ -209,6 +209,8 @@ async def watchlist_page(request: Request):
         "live_target": _num("compounder_live_target"),
         "deployed": _num("compounder_deployed"),
         "daily_budget": _num("compounder_daily_budget"),
+        "yellow_reserved": _num("compounder_yellow_reserved"),
+        "yellow_bank": _num("compounder_yellow_bank_available"),
         "reserve_peak": _num("compounder_reserve_peak"),
     }
     strategy = _state("strategy") or "classic"

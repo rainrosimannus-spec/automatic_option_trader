@@ -11,6 +11,14 @@ from src.portfolio import buyer as _buyer
 from src.portfolio.buyer import _ensure_currency_funding, _unpark_yield
 
 
+@pytest.fixture(autouse=True)
+def no_live_reserve_floor(monkeypatch):
+    """_unpark_yield falls back to the LIVE compounder_reserve_floor in trades.db when no floor is passed
+    (e1e12d5). These tests pre-date the floor and model an unprotected park; pin it to 0 so they do not
+    depend on whatever the last real scan ring-fenced (2026-12-07: 708k after the re-arm → 8 failures)."""
+    monkeypatch.setattr(_buyer, "_reserve_floor_from_state", lambda: 0.0)
+
+
 @pytest.fixture
 def park_open(monkeypatch):
     """Pin the park ETF's venue OPEN.

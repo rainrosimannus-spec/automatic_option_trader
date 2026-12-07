@@ -1932,8 +1932,20 @@ class PortfolioBuyer:
             crash_active, greens_outstanding, enabled=_ypat,
             hard_floor=float(getattr(cc, "min_single_buy_floor", 2000.0) or 0.0))
         self._store_state("compounder_yellow_reserved", str(round(yellow_reserved)))
+        # Yellow bank (Rain, 2026-12-07): the quarter alone never clears the min-order floor at normal
+        # budgets, so each day's UNSPENT share is carried forward and the biggest-gap yellow is bought
+        # once the bank holds a whole brick. Greens never draw on it; a crash neither accrues nor spends.
+        _ybank_on = _ypat and bool(getattr(cc, "yellow_bank_enabled", True))
+        _ybank = cmp.yellow_bank_roll(cmp.yellow_bank_parse(self._get_state_value("compounder_yellow_bank")),
+                                      datetime.utcnow().strftime("%Y-%m-%d"))
+        if _ybank_on:
+            _ybank = cmp.yellow_bank_accrue(_ybank, yellow_reserved)
+        _ybank_avail = cmp.yellow_bank_available(_ybank, _ygap_total, crash_active, enabled=_ybank_on)
+        _bank_used = 0.0               # what the bank paid out this scan
+        self._store_state("compounder_yellow_bank", cmp.yellow_bank_dump(_ybank))
+        self._store_state("compounder_yellow_bank_available", str(round(_ybank_avail)))
         _yellow_blocked = ((not crash_active) and cc.late_session_only_green and greens_outstanding
-                           and yellow_reserved <= 0)
+                           and yellow_reserved <= 0 and _ybank_avail <= 0)
         self._store_state("compounder_next_buy_now",
                           next((c[2].symbol for c in queue if c[0] >= 0 or not _yellow_blocked), ""))
 
@@ -1942,7 +1954,8 @@ class PortfolioBuyer:
         greens_exhausted = False       # the greens' share of today's budget is used up (yellow reserve on)
         cash_room = free_cash          # bounds total resting notional placed this scan
         for attractiveness, uw, r, tgt, cur in queue:
-            if spent >= budget:
+            _bank_room = max(0.0, _ybank_avail - _bank_used)
+            if spent - _bank_used >= budget and _bank_room <= 0:
                 break
             stock, a = analyses[r.symbol]
             green = attractiveness >= 0
@@ -1951,17 +1964,21 @@ class PortfolioBuyer:
             _ygated = (not crash_active) and cc.late_session_only_green and greens_outstanding and not green
             if green and greens_exhausted:
                 continue
-            budget_left = budget - spent
+            budget_left = budget - (spent - _bank_used)   # the bank's payouts sit outside today's budget
             if _ygated:
-                budget_left = min(budget_left, yellow_reserved - spent_yellow)
+                # A yellow may use today's reserved share plus whatever the bank holds — never the greens' share.
+                budget_left = min(budget_left + _bank_room, (yellow_reserved - spent_yellow) + _bank_room)
                 if budget_left <= 0:
                     log.info("compounder_hold_yellow_greens_underweight", symbol=stock.symbol)
                     continue
-            elif green and yellow_reserved > 0:
-                budget_left = min(budget_left, (budget - yellow_reserved) - spent_green)
+            elif green:
+                if yellow_reserved > 0:
+                    budget_left = min(budget_left, (budget - yellow_reserved) - spent_green)
                 if budget_left <= 0:
                     greens_exhausted = True
                     continue
+            else:
+                budget_left += _bank_room       # yellow with no green ahead of it: its own money still counts
             brick = min(max_buy, tgt - cur, budget_left)
             # The min-order floor must never make a name PERMANENTLY unbuyable. min_buy is 0.4% of
             # NLV and SCALES WITH IT, while a per-name target is a slice of the tier budget — so on a
@@ -1990,8 +2007,8 @@ class PortfolioBuyer:
                          eff_floor=round(_eff_floor), budget_left=round(budget_left),
                          note="today's allowance cannot fund the leader — banking it rather "
                               "than spending it further down the queue")
-                if green and yellow_reserved > 0:
-                    greens_exhausted = True     # bank the greens' share, still serve the yellow reserve
+                if green and (yellow_reserved > 0 or _bank_room > 0):
+                    greens_exhausted = True     # bank the greens' share, still serve the yellow reserve/bank
                     continue
                 break
             if _verdict == "skip":
@@ -2058,6 +2075,12 @@ class PortfolioBuyer:
                     spent_green += core_placed
                 else:
                     spent_yellow += core_placed
+                    _ybank, _from_bank = cmp.yellow_bank_charge(_ybank, core_placed)
+                    if _from_bank > 0:
+                        _bank_used += _from_bank
+                        log.info("compounder_yellow_bank_spend", symbol=stock.symbol, core=round(core_placed),
+                                 from_bank=round(_from_bank), bank_left=round(_ybank.banked))
+                    self._store_state("compounder_yellow_bank", cmp.yellow_bank_dump(_ybank))
                 cash_room -= total_placed    # dips draw extra cash/reserve, not the base budget
 
         # Park any standing idle cash (the crash reserve + undeployed slack) into the park ETF (XEON) for yield;
