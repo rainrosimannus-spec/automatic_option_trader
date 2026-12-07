@@ -11,11 +11,13 @@ def test_chips_present():
         assert needle in t, needle
 
 
-def test_bear_stop_is_on_the_chip():
+def test_stop_chip_reflects_the_12_07_exit_decisions():
     from pathlib import Path
     html = (Path(__file__).resolve().parents[1] / "src/web/templates/dashboard.html").read_text()
-    assert "≥10% while the S&P 500's last completed close is below its 200-day average" in html
-    assert "prior close, not the live bar" in html
+    # 2026-12-07: bear rule + intraday pass OFF (Rain "Go"); the chip says so and names the scorekeeper
+    assert "once a day at the 15:45 ET close check" in html
+    assert "switched OFF 2026-12-07" in html
+    assert "exit_wrongness_report.py" in html
 
 
 def test_lockup_card_present_in_template():

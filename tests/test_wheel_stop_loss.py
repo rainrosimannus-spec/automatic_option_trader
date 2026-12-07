@@ -145,13 +145,21 @@ def test_effective_stop_pct_follows_the_index_regime():
 
 
 def test_live_bear_stop_config_defaults_and_yaml():
+    """2026-12-07 (Rain "Go"): the 10%-under-MA200 bear stop and the 30-min intraday pass are OFF
+    in the live yaml — both fired on fresh lots that reversed within days (MSFT 12-04, VRT 11-20).
+    The code defaults keep the knobs; the live file carries the decision."""
     from pathlib import Path
     import yaml
     from src.core.config import RiskConfig
     r = RiskConfig()
-    assert r.wheel_stop_bear_enabled is True and r.wheel_stop_bear_pct == 0.10
-    y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())
-    assert y["risk"]["wheel_stop_bear_enabled"] is True and y["risk"]["wheel_stop_bear_pct"] == 0.10
+    assert r.wheel_stop_bear_pct == 0.10
+    p = Path(__file__).resolve().parents[1] / "config/settings.yaml"
+    if not p.exists():          # gitignored; absent on a fresh clone
+        return
+    y = yaml.safe_load(p.read_text())
+    assert y["risk"]["wheel_stop_bear_enabled"] is False
+    assert y["risk"]["wheel_stop_intraday_enabled"] is False
+    assert y["risk"]["wheel_stop_loss_enabled"] is True and y["risk"]["wheel_stop_loss_pct"] == 0.20
 
 
 def test_stop_check_reads_the_spy_regime_from_the_risk_module():
