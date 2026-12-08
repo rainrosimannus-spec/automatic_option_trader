@@ -2278,8 +2278,17 @@ def create_scheduler() -> BackgroundScheduler:
         )
 
         # One wall-clock for the screener, its startup catch-up, and the next-night review.
-        _SCREEN_TZ = pytz.timezone("US/Eastern")
-        _SCREEN_HOUR_ET, _SCREEN_MINUTE_ET = 17, 5
+        # 2026-12-08 (Rain): "set the regular runs to Monday from 00:05 from now on" — pinned to UTC.
+        # The 17:05 ET slot (below, kept for the record) assumed a 75-minute run finishing before the
+        # portfolio gateway's 23:40 UTC restart; the 12-07 run took 110 min, lost its broker connection
+        # at 23:45, ran blind and collapsed (83 < 84 floor). 00:05 UTC starts 20 min after the gateway
+        # has logged back in (23:45:06 on 12-07) and ends ~02:30, inside the Asian session — while the
+        # compounder has no budget to deploy, holding its lock there costs nothing (Rain 2026-12-08),
+        # and the options side never trades Asia. The screener spends Claude API tokens on every run,
+        # so one clean run beats a weekday slot that needs re-runs. Variable names keep the _ET suffix
+        # because the catch-up arithmetic and the review trigger below read them.
+        _SCREEN_TZ = pytz.UTC
+        _SCREEN_HOUR_ET, _SCREEN_MINUTE_ET = 0, 5
 
         # Monthly screener — first Monday of each month, 17:05 US/Eastern (Monday EVENING;
         # 21:05 UTC in summer / 22:05 UTC in winter; 23:05 / 23:05 in Luxembourg — CEST and EST
@@ -2316,6 +2325,10 @@ def create_scheduler() -> BackgroundScheduler:
         # and job_portfolio_monthly_screen aborts on an empty result
         # (portfolio_monthly_screen_empty_results) rather than overwrite a good universe with a
         # bad one. Monday evening gives it a full trading day of fresh data.
+        #
+        # 2026-12-08: the paragraphs above describe the 17:05 ET slot. The live slot is now the first
+        # Monday 00:05 UTC (see _SCREEN_TZ / _SCREEN_HOUR_ET above): Sunday evening in New York, Monday
+        # morning in Tokyo, 20 minutes after the gateway's nightly restart has completed.
         scheduler.add_job(
             partial(job_portfolio_monthly_screen, portfolio_cfg),
             CronTrigger(
