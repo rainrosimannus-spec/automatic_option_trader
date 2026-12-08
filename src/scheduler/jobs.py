@@ -376,6 +376,73 @@ def _catchup_monthly_screen_if_still_needed(portfolio_cfg):
     _run_screen(portfolio_cfg)
 
 
+_REVIEW_MARK_PATH = "data/review_last_run.json"
+
+
+def review_slot_utc(now_utc: datetime, tz, hour: int, minute: int) -> datetime:
+    """This month's holdings-review slot — the Tuesday after the first Monday at hour:minute in tz — as UTC."""
+    first = now_utc.date().replace(day=1)
+    fm = first + timedelta(days=(7 - first.weekday()) % 7)
+    tue = fm + timedelta(days=1)
+    return tz.localize(datetime(tue.year, tue.month, tue.day, hour, minute)).astimezone(pytz.UTC)
+
+
+def _review_ran_since(slot_utc: datetime) -> bool:
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        raw = _json.loads(_Path(_REVIEW_MARK_PATH).read_text())
+        ran = datetime.strptime(raw.get("run_date", ""), "%Y-%m-%d %H:%M UTC").replace(tzinfo=pytz.UTC)
+        return ran >= slot_utc
+    except Exception:
+        return False
+
+
+def job_portfolio_monthly_review_tracked(portfolio_cfg):
+    """The holdings review plus a run marker (data/review_last_run.json) so a missed Tuesday slot is
+    caught up at the next startup. 2026-12-08: the slot moved to 00:05 UTC and fell inside a 16-minute
+    startup outage; the in-memory jobstore rolled it to January — the review had no marker and no catch-up."""
+    from src.portfolio.scheduler import job_portfolio_monthly_review as _run_review
+    _run_review(portfolio_cfg)
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        _Path(_REVIEW_MARK_PATH).parent.mkdir(parents=True, exist_ok=True)
+        _Path(_REVIEW_MARK_PATH).write_text(_json.dumps(
+            {"run_date": datetime.now(pytz.UTC).strftime("%Y-%m-%d %H:%M UTC")}))
+    except Exception as e:
+        log.warning("monthly_review_marker_write_failed", error=str(e))
+
+
+def _catchup_monthly_review_if_still_needed(portfolio_cfg, slot_utc: datetime):
+    """Startup catch-up for the holdings review, re-checked at fire time. A screen in progress (its own
+    catch-up or Run-now) is rebuilding the universe files the review reads: look again in 30 minutes
+    rather than review half-written files or drop the month."""
+    try:
+        from src.portfolio.screener_flag import is_screener_running
+        running = is_screener_running()
+    except Exception:
+        running = False
+    if running:
+        sch = get_scheduler()
+        if sch is None:
+            log.info("monthly_review_catchup_skipped", reason="a screen is running and there is no scheduler to retry on")
+            return
+        from apscheduler.triggers.date import DateTrigger
+        retry_at = datetime.now(pytz.UTC) + timedelta(minutes=30)
+        sch.add_job(partial(_catchup_monthly_review_if_still_needed, portfolio_cfg, slot_utc),
+                    DateTrigger(run_date=retry_at), id="portfolio_review_catchup",
+                    name="Portfolio Monthly Holdings Review (startup catch-up)",
+                    max_instances=1, replace_existing=True)
+        log.info("monthly_review_catchup_deferred", reason="a screen is running right now", retry_at=str(retry_at))
+        return
+    if _review_ran_since(slot_utc):
+        log.info("monthly_review_catchup_skipped", reason="this month's review already ran")
+        return
+    log.info("monthly_review_catchup_running", slot=str(slot_utc))
+    job_portfolio_monthly_review_tracked(portfolio_cfg)
+
+
 def job_check_assignments():
     """Check for put assignments and write covered calls."""
     _ensure_event_loop()
@@ -2407,7 +2474,7 @@ def create_scheduler() -> BackgroundScheduler:
         # the first Monday is day 1-7, so its Tuesday is day 2-8, and only one Tuesday can fall in
         # an span of seven days.
         scheduler.add_job(
-            partial(job_portfolio_monthly_review, portfolio_cfg),
+            partial(job_portfolio_monthly_review_tracked, portfolio_cfg),   # 2026-12-08: writes the run marker
             CronTrigger(
                 day_of_week="tue",
                 day="2-8",
@@ -2421,6 +2488,29 @@ def create_scheduler() -> BackgroundScheduler:
             misfire_grace_time=3600,
             coalesce=True,
         )
+
+        # Startup catch-up for the review (2026-12-08) — the same in-memory-jobstore gap as the screen's:
+        # a Tuesday slot missed while the process was down (this morning: 00:05 UTC inside a startup
+        # crash) is not retried, it rolls to next month. If this month's slot has passed and the run
+        # marker shows no review since, fire one 12 minutes after startup — behind the screen's own
+        # 5-minute catch-up, which the fire-time check then waits out on the screener flag.
+        try:
+            from apscheduler.triggers.date import DateTrigger as _RvDateTrigger
+            from datetime import timedelta as _td_rv
+            _rv_slot = review_slot_utc(dt.now(pytz.UTC), _SCREEN_TZ, _SCREEN_HOUR_ET, _SCREEN_MINUTE_ET)
+            if dt.now(pytz.UTC) > _rv_slot and not _review_ran_since(_rv_slot):
+                _rv_at = dt.now(pytz.UTC) + _td_rv(minutes=12)
+                scheduler.add_job(
+                    partial(_catchup_monthly_review_if_still_needed, portfolio_cfg, _rv_slot),
+                    _RvDateTrigger(run_date=_rv_at),
+                    id="portfolio_review_catchup",
+                    name="Portfolio Monthly Holdings Review (startup catch-up)",
+                    max_instances=1,
+                    replace_existing=True,
+                )
+                log.info("monthly_review_catchup_scheduled", run_at=str(_rv_at), slot=str(_rv_slot))
+        except Exception as e:
+            log.warning("monthly_review_catchup_setup_failed", error=str(e))
 
         # Daily portfolio Flex sync — 8 AM ET (IBKR overnight statements reliably settled by then,
         # and 8h clear of the 16:00 ET options sync so it never inherits that IP throttle).

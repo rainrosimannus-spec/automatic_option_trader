@@ -13,6 +13,7 @@ def test_create_scheduler_registers_every_job_without_starting():
         assert "Exit scorecard (lot sales vs +5/+10/+20 td)" in names
         assert "Exit scorecard (boot)" in names
         assert "Portfolio Monthly Screen" in names
+        assert "Portfolio Monthly Holdings Review" in names
         assert "Wheel Stop Check (assigned-lot −8% stop)" in names
     finally:
         try:

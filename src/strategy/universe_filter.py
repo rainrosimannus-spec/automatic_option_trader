@@ -222,7 +222,12 @@ def filtered_symbols(cfg) -> Optional[tuple[set[str], list[tuple[dict, list[str]
     entries = load_raw_options_universe()
     if not entries:
         return None
-    syms = [str(e["symbol"]) for e in entries]
+    # 2026-12-08: the screener now writes every gate-passer (326 names, 132 on foreign venues). With
+    # usd_only those rows are dropped by judge() whatever their metrics, so no FMP history call is
+    # spent on them (the first filter after that screen fetched 132 series it then threw away).
+    usd_only = bool(getattr(cfg, "usd_only", False))
+    syms = [str(e["symbol"]) for e in entries
+            if not usd_only or str(e.get("currency", "USD")).upper() == "USD"]
     metrics = build_metrics(syms, cfg)
     if getattr(cfg, "require_weekly_expiries", False):
         # never ask IBKR for a US option chain on a non-USD listing: usd_only drops it anyway

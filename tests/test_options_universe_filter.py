@@ -60,3 +60,22 @@ def test_ships_off_and_manager_noop_when_off(monkeypatch):
     from src.core.config import StockEntry
     stocks = [StockEntry(symbol="MSFT", name="x", sector="t", exchange="SMART", currency="USD", category="growth")]
     assert UniverseManager._apply_options_filter(stocks) == stocks
+
+
+def test_no_history_fetch_for_foreign_names_when_usd_only(monkeypatch):
+    """2026-12-08: the screener writes 326 gate-passers, 132 on foreign venues; usd_only drops them
+    whatever their metrics, so build_metrics must never be asked for them."""
+    from src.strategy import universe_filter as uf
+    from src.core.config import OptionsUniverseFilterConfig
+    cfg = OptionsUniverseFilterConfig(enabled=True, usd_only=True, require_weekly_expiries=False)
+    entries = [
+        {"symbol": "MSFT", "currency": "USD", "exchange": "SMART", "tier": "growth", "options_score": 80, "rank": 1},
+        {"symbol": "6857", "currency": "JPY", "exchange": "TSEJ", "tier": "growth", "options_score": 72, "rank": 2},
+    ]
+    asked = []
+    monkeypatch.setattr(uf, "load_raw_options_universe", lambda: entries)
+    monkeypatch.setattr(uf, "build_metrics", lambda syms, cfg, today=None: asked.extend(syms) or {s: None for s in syms})
+    kept, dropped = uf.filtered_symbols(cfg)
+    assert asked == ["MSFT"]
+    assert "MSFT" in kept and "6857" not in kept
+    assert any(e["symbol"] == "6857" and any(r.startswith("non_usd") for r in why) for e, why in dropped)
