@@ -439,6 +439,48 @@ def summarise_call_premium(rows, fx_rates=None, base_ccy=None) -> dict:
             "written": written, "bought_back": bought, "names": len(names)}
 
 
+def summarise_stock_sales(rows, fx_rates=None, base_ccy=None, park_symbol=None) -> dict:
+    """Realised P&L on the PORTFOLIO account's STOCK sales, in BASE currency (Rain, 2026-12-08).
+
+    Rows are the ledger's "buy" and "sell" fills for every symbol that has ever been sold, oldest
+    first. The basis is the running AVERAGE cost of the shares held at the moment of each sale
+    (buy amount plus buy commission), so a full liquidation (MKTX, UNP, EW, TT, VER, 6920, AZN)
+    equals IBKR's FIFO exactly and a partial sale (NU) differs from FIFO only by the lot order.
+    Realised per sale = proceeds − sell commission − shares × average cost, converted at the sale
+    currency's rate (JPY, GBP, EUR and USD names sit side by side). The park ETF has its own card
+    (IBKR FIFO from the Flex statement) and is excluded here. A sale with no recorded buys behind it
+    (ledger gap) is counted in `unmatched` and contributes nothing, never a fake gain."""
+    held: dict[str, list] = {}          # symbol -> [shares, cost_total in LOCAL]
+    realized = proceeds = 0.0
+    sells = unmatched = 0
+    names: set[str] = set()
+    for t in sorted(rows, key=lambda r: (r.created_at or datetime.min, r.id or 0)):
+        if park_symbol and t.symbol == park_symbol:
+            continue
+        pos = held.setdefault(t.symbol, [0, 0.0])
+        n = int(t.shares or 0)
+        if t.action == "buy" and n > 0:
+            pos[0] += n
+            pos[1] += float(t.amount or 0) + float(t.commission or 0)
+        elif t.action == "sell" and n > 0:
+            sells += 1
+            names.add(t.symbol)
+            proceeds += _to_base(float(t.amount or 0), t.currency, fx_rates, base_ccy)
+            if pos[0] <= 0:
+                unmatched += 1
+                continue
+            avg = pos[1] / pos[0]
+            sold = min(n, pos[0])
+            if sold < n:
+                unmatched += 1          # oversold vs the ledger: basis only for the recorded shares
+            gain_local = float(t.amount or 0) * (sold / n) - float(t.commission or 0) - sold * avg
+            realized += _to_base(gain_local, t.currency, fx_rates, base_ccy)
+            pos[0] -= sold
+            pos[1] -= sold * avg
+    return {"realized": realized, "proceeds": proceeds, "sells": sells, "names": len(names),
+            "unmatched": unmatched}
+
+
 def _build_top_performers(holdings) -> list[dict]:
     """Top and bottom performers by unrealized P&L %."""
     performers = []
@@ -571,6 +613,20 @@ async def portfolio_page(request: Request):
     except Exception as e:
         log.warning("portfolio_call_premium_failed", error=str(e))
         call_premium = summarise_call_premium([], fx_rates, _base_ccy)
+
+    # Holdings card sub-line (Rain, 2026-12-08): realised P&L from stock sales — review-card sells,
+    # drop-out liquidations, call-aways. Basis from the ledger's own buy fills; park ETF excluded.
+    try:
+        with get_db() as _db:
+            _sold_syms = [r[0] for r in _db.query(PortfolioTransaction.symbol).filter(
+                PortfolioTransaction.action == "sell").distinct().all()]
+            _sale_rows = _db.query(PortfolioTransaction).filter(
+                PortfolioTransaction.symbol.in_(_sold_syms),
+                PortfolioTransaction.action.in_(("buy", "sell"))).all() if _sold_syms else []
+        stock_sales = summarise_stock_sales(_sale_rows, fx_rates, _base_ccy, park_symbol=_park_symbol)
+    except Exception as e:
+        log.warning("portfolio_stock_sales_failed", error=str(e))
+        stock_sales = summarise_stock_sales([], fx_rates, _base_ccy)
     ibkr_unrealized_pnl = None
     try:
         from src.portfolio.connection import get_cached_portfolio_account
@@ -965,6 +1021,7 @@ async def portfolio_page(request: Request):
         "parked_annual_pct": _park_annual_pct,
         "parked_base_sym": parked_base_sym,
         "call_premium": call_premium,      # summarise_call_premium(): net/gross/fees/written/names, BASE ccy
+        "stock_sales": stock_sales,        # summarise_stock_sales(): realized/proceeds/sells/names/unmatched, BASE ccy
         "park_realized": park_realized,    # parse_park_realized() dict from the daily Flex statement, or None
     })
 
