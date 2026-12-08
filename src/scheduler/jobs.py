@@ -2069,8 +2069,12 @@ def create_scheduler() -> BackgroundScheduler:
         name="Exit scorecard (lot sales vs +5/+10/+20 td)",
         max_instances=1,
     )
+    # local alias: create_scheduler() re-imports `timedelta` further down (the catch-up block), which
+    # makes the bare name a function-local and raised UnboundLocalError here on 2026-12-08 00:00 —
+    # three watchdog relaunches crashed at this line before the alias was added.
+    from datetime import timedelta as _td_boot
     scheduler.add_job(job_exit_wrongness_score, "date",
-                      run_date=datetime.utcnow() + timedelta(minutes=2),
+                      run_date=datetime.utcnow() + _td_boot(minutes=2),
                       id="exit_wrongness_score_boot", name="Exit scorecard (boot)")
 
     # ── Phase 2: index put sleeve — scans at the configured ET times, manage every 5 min RTH ──
