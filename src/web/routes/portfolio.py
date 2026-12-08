@@ -30,7 +30,10 @@ _CCY_SYM = CCY_SYMBOLS
 
 # Drop-out triangle: a flagged holding ranked within these depths of its tier's candidate list
 # in the last screen is a near miss, not a drop-out, and shows no warning (Rain, 2026-11-04).
-TIER_REACH = {"growth": 100, "dividend": 25, "breakthrough": 40}
+# Rain, 2026-12-08: dividend gets the same ~1.6x buffer over its 25 slots as growth has over its 60
+# (100) — 883 at rank 31 and WKL at 39 are near misses like AMD at 61-100, not drop-outs like
+# HSBA at 206. Display only; every dropped name stays frozen in the buyer regardless.
+TIER_REACH = {"growth": 100, "dividend": 40, "breakthrough": 40}
 
 
 def _load_tier_rankings() -> dict:
