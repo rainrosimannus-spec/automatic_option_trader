@@ -14,6 +14,7 @@ def test_create_scheduler_registers_every_job_without_starting():
         assert "Exit scorecard (boot)" in names
         assert "Portfolio Monthly Screen" in names
         assert "Portfolio Monthly Holdings Review" in names
+        assert "XSP GTH quote log 02:00 ET (read-only)" in names and "XSP GTH quote log 10:12 ET (read-only)" in names
         assert "Wheel Stop Check (assigned-lot −8% stop)" in names
     finally:
         try:

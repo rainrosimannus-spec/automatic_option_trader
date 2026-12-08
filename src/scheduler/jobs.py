@@ -1333,6 +1333,24 @@ def job_index_put_scan():
         _scan_lock.release()
 
 
+def job_xsp_gth_quote_log(time_et: str):
+    """Read-only GTH quote log for the XSP sleeve (Rain 2026-12-08 "start the GTH log"): quotes, no orders.
+    Takes no scan lock — the market-data helpers hold the IB lock per call."""
+    _ensure_event_loop()
+    from src.core.config import get_settings as _gs
+    cfg = _gs().index_puts
+    if not getattr(cfg, "gth_log_enabled", False):
+        return
+    if _is_paused() or not is_connected():
+        log.info("xsp_gth_log_skipped", time_et=time_et, reason="paused or not connected")
+        return
+    try:
+        from src.strategy.xsp_gth_log import label_for, snapshot
+        snapshot(label_for(time_et), cfg)
+    except Exception as e:
+        log.warning("xsp_gth_log_error", time_et=time_et, error=str(e))
+
+
 def job_shadow_selector_scan():
     """Shadow selector (Rain 2026-11-25): what the SIMULATOR's price-only rule would sell now — paper only."""
     _ensure_event_loop()
@@ -2163,6 +2181,17 @@ def create_scheduler() -> BackgroundScheduler:
             name="Index Put Manage (stop + settlement)",
             max_instances=1,
         )
+        # Read-only GTH quote log (Rain 2026-12-08): 02:00 / 07:00 / 10:12 ET, Mon–Fri (Monday 02:00 ET
+        # is the Sunday-night session). Registered whenever the sleeve is; the job itself checks the flag.
+        for _t in (getattr(_gs_idx().index_puts, "gth_log_times_et", None) or []):
+            _hh, _mm = [int(x) for x in _t.split(":")]
+            scheduler.add_job(
+                partial(job_xsp_gth_quote_log, _t),
+                CronTrigger(hour=_hh, minute=_mm, day_of_week="mon-fri", timezone=us_tz),
+                id=f"xsp_gth_log_{_hh:02d}{_mm:02d}",
+                name=f"XSP GTH quote log {_t} ET (read-only)",
+                max_instances=1,
+            )
     except Exception as _e:
         log.warning("index_put_jobs_not_registered", error=str(_e))
 

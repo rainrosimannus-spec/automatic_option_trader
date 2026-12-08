@@ -691,6 +691,13 @@ class IndexPutConfig(BaseModel):
     chain_log_enabled: bool = True
     chain_log_max_otm: float = 0.035
     chain_log_path: str = "data/xsp_chain.jsonl"
+    # Read-only Global-Trading-Hours quote log (Rain 2026-12-08 "start the GTH log"): at each ET
+    # checkpoint quote the 1-DTE and 2-DTE spreads the day's scans would consider and append the
+    # executable credit ratio next to the floor — 02:00 (Asia), 07:00 (Europe), 10:12 (regular-session
+    # reference, 2 min after the real scan). No orders. src/strategy/xsp_gth_log.py, scripts/xsp_gth_report.py.
+    gth_log_enabled: bool = False
+    gth_log_times_et: list[str] = ["02:00", "07:00", "10:12"]
+    gth_log_path: str = "data/xsp_gth_quotes.jsonl"
 
 
 # ── Portfolio config ─────────────────────────────────────────
