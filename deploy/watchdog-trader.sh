@@ -151,6 +151,26 @@ else
     echo "$TIMESTAMP [WATCHDOG] trader OK" >> $LOGFILE
 fi
 
+# ── Scottish gateway (2026-12-09): user claudevaska, display :12, API :4003, tmux scottish-gw ──
+# Relaunched only when armed (scottish: enabled: true) and no IB Key push went out in the last 30 min
+# (same pacing as the options gateway: a push storm is worse than a gap).
+if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -qE '^\s+enabled:\s*true'; then
+  if ! tmux has-session -t scottish-gw 2>/dev/null; then
+    SG_TS=$(grep -h "Second Factor Authentication initiated" /home/rain/ibc/logs/scottish/*.txt 2>/dev/null \
+            | sed -E 's/^([0-9-]+ [0-9:]+):[0-9]{3}.*/\1/' | sort | tail -1)
+    SG_AGE=""
+    if [ -n "$SG_TS" ]; then
+      SG_EP=$(TZ=Europe/Luxembourg date -d "$SG_TS" +%s 2>/dev/null) && SG_AGE=$(( ($(date +%s) - SG_EP) / 60 ))
+    fi
+    if [ -n "$SG_AGE" ] && [ "$SG_AGE" -lt 30 ]; then
+      echo "$TIMESTAMP [WATCHDOG] scottish gateway missing — IB Key push sent ${SG_AGE} min ago, holding" >> $LOGFILE
+    else
+      echo "$TIMESTAMP [WATCHDOG] scottish gateway missing — restarting (last push ${SG_AGE:-never} min ago)" >> $LOGFILE
+      tmux new-session -d -s scottish-gw '~/start-gateway-scottish.sh'
+    fi
+  fi
+fi
+
 # ── Scottish Looser (2026-12-05): own process on its own IBKR account ───────────────────────
 # Restarted only when armed in settings.yaml (scottish: enabled: true) — a disarmed process exits at
 # once by design, and respawning it every minute would be noise. Pattern is anchored on
