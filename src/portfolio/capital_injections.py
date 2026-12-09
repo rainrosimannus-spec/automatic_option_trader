@@ -420,10 +420,15 @@ def sync_options_injections_from_ibkr() -> int:
         log.info("options_injection_sync_skipped", reason="flex creds unset")
         return 0
 
+    # 2026-12-09 (Rain approved): withdrawals INCLUDED. Cash that passes through the options
+    # account on its way to the Scottish Looser partition (deposit to the master, internal
+    # transfer out the next day) must net to zero here; deposits-only would have left Total
+    # Invested +10k for good and the return chart ~4.5 pp too low. Same as the portfolio sync.
     return sync_injections_from_ibkr(
         account_id=ibkr.account or None,
         flex_token=token,
         flex_query_id=query_id,
+        include_withdrawals=True,
     )
 
 
