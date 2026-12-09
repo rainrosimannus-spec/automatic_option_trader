@@ -39,6 +39,8 @@ class FakeIB:
     def qualifyContracts(self, *cs):
         for c in cs: c.conId = 99
         return list(cs)
+    def reqContractDetails(self, c):
+        return [NS(stockType="ETF" if c.symbol in ("SPY", "QQQ") else "COMMON")]
     def placeOrder(self, contract, order):
         self.placed.append((contract, order))
         return NS(order=order, contract=contract, orderStatus=NS(status="Submitted", filled=0, avgFillPrice=0.0), log=[], fills=[])
@@ -63,17 +65,34 @@ def test_reads_keep_only_the_scottish_account():
 
 def test_orders_are_stamped_with_the_account_and_refused_without_one():
     b = make()
-    t = b.place_limit("SPY", "BUY", 2, 600.123)
+    t = b.place_limit("MSFT", "BUY", 2, 600.123)
     c, o = b.ib.placed[-1]
     assert o.account == "U_SCOT" and o.lmtPrice == 600.12 and o.tif == "DAY" and o.outsideRth is False
-    assert c.symbol == "SPY" and t is not None
+    assert c.symbol == "MSFT" and t is not None
     t = b.place_limit("AAPL", "BUY", 1, 1.0, sec_type="OPT", right="P", strike=180.0, expiry="20261219")
     c, o = b.ib.placed[-1]
     assert c.secType == "OPT" and c.strike == 180.0 and c.right == "P" and c.multiplier == "100" and o.account == "U_SCOT"
     b2 = ScottishBroker(ScottishConfig(account=""))
     b2.ib = FakeIB()
     try:
-        b2.place_limit("SPY", "BUY", 1, 600.0)
+        b2.place_limit("MSFT", "BUY", 1, 600.0)
         assert False, "must refuse without an account"
     except RuntimeError as e:
         assert "account is empty" in str(e)
+
+
+def test_etf_shares_are_refused_before_the_gateway_but_options_on_them_pass():
+    """2026-12-09: MiFID retail — US ETF shares have no KID, the gateway rejects the buy (Error 201)."""
+    b = make()
+    assert b.place_limit("SPY", "BUY", 1, 600.0) is None
+    assert "ETF" in b.last_reject_reason and "PRIIPs" in b.last_reject_reason
+    assert b.ib.placed == []
+    assert b.place_limit("SPY", "BUY", 1, 2.5, sec_type="OPT", right="P", strike=580.0, expiry="20261219") is not None
+    assert b.place_limit("MSFT", "BUY", 1, 400.0) is not None
+    assert b.place_limit("SPY", "SELL", 1, 600.0) is not None          # closing a (legacy) ETF position is allowed
+    assert len(b.ib.placed) == 3
+
+
+def test_brain_prompt_states_the_etf_rule():
+    from src.scottish.brain import SYSTEM_PROMPT
+    assert "ETF SHARES" in SYSTEM_PROMPT and "PRIIPs" in SYSTEM_PROMPT and "options on those ETFs are fine" in SYSTEM_PROMPT

@@ -323,6 +323,36 @@ class ScottishBroker:
             out["expirations"].append(row)
         return out
 
+    # ── instrument eligibility ─────────────────────────────────────────────────────────────
+    def stock_type(self, symbol: str) -> str:
+        """IBKR ContractDetails.stockType ("COMMON", "ETF", ...) for a US stock; "" when unknown. Cached."""
+        cache = self.__dict__.setdefault("_stock_type_cache", {})
+        sym = symbol.upper()
+        if sym in cache:
+            return cache[sym]
+        ib = self.require()
+        st = ""
+        try:
+            with self.lock:
+                c = self._contract(sym)
+                if ib.qualifyContracts(c):
+                    cds = ib.reqContractDetails(c)
+                    st = str(getattr(cds[0], "stockType", "") or "") if cds else ""
+        except Exception as e:
+            log.debug("scottish_stock_type_failed", symbol=sym, error=str(e))
+        cache[sym] = st
+        return st
+
+    def etf_block_reason(self, symbol: str, action: str, sec_type: str) -> str:
+        """2026-12-09: the Scottish account is a MiFID "Retail" client; US ETF SHARES have no KID and the
+        gateway rejects the buy (Error 201 "No Trading Permission, Customer Ineligible" — seen on the SPY
+        what-if). Options on ETFs are fine. Returns the reason to refuse, or ""."""
+        if sec_type != "STK" or action != "BUY":
+            return ""
+        if self.stock_type(symbol) == "ETF":
+            return f"{symbol.upper()} is an ETF: shares cannot be bought in this account (EU PRIIPs rule, no KID); options on it are allowed"
+        return ""
+
     # ── orders ─────────────────────────────────────────────────────────────────────────────
     def place_limit(self, symbol: str, action: str, quantity: int, limit_price: float, *, sec_type: str = "STK",
                     right: str = "", strike: float = 0.0, expiry: str = ""):
@@ -330,10 +360,17 @@ class ScottishBroker:
         ib = self.require()
         if not self.cfg.account:
             raise RuntimeError("refusing to place an order: scottish.account is empty")
+        self.last_reject_reason = ""
+        why = self.etf_block_reason(symbol, action, sec_type)
+        if why:
+            self.last_reject_reason = why
+            log.error("scottish_etf_blocked", symbol=symbol, reason=why)
+            return None
         c = self._contract(symbol, sec_type, right, strike, expiry)
         with self.lock:
             if not ib.qualifyContracts(c):
                 log.error("scottish_qualify_failed", symbol=symbol, sec_type=sec_type, right=right, strike=strike, expiry=expiry)
+                self.last_reject_reason = "contract did not qualify"
                 return None
             order = LimitOrder(action, quantity, round(limit_price, 2))
             order.account = self.cfg.account

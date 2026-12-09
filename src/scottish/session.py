@@ -328,7 +328,7 @@ class ScottishSession:
         trade = self.broker.place_limit(o.symbol, o.action, o.quantity, o.limit_price, sec_type=o.sec_type,
                                         right=o.right, strike=o.strike, expiry=o.expiry)
         if trade is None:
-            self._mark(oid, "rejected", "gateway rejected or contract did not qualify")
+            self._mark(oid, "rejected", getattr(self.broker, "last_reject_reason", "") or "gateway rejected or contract did not qualify")
             return "rejected", 0, 0.0, 0.0
         self._mark(oid, "submitted", "", ibkr_order_id=int(trade.order.orderId))
         waited = 0

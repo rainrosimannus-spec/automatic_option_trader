@@ -40,17 +40,43 @@ def main() -> int:
     print(f"positions: {[(h.key, h.quantity) for h in b.holdings()] or 'flat'}")
     print(f"open orders: {b.open_orders() or 'none'}")
     q = b.snapshot_quote(b._contract("SPY"))
-    print(f"SPY quote: bid {q.bid} ask {q.ask} last {q.last}")
+    print(f"SPY quote: bid {q.bid} ask {q.ask} last {q.last}  (bid/ask None = no live market data on this user; delayed last only)")
+    print(f"SPY stockType: {b.stock_type('SPY') or '?'} (ETF shares are NOT buyable here — EU PRIIPs/KID; options on them are)")
+    # Permission test (2026-12-09): gateway 10.50 answers every what-if with Error 10349 and an empty
+    # OrderState, so the margin numbers are useless — but a missing permission still comes back as
+    # Error 201 "No Trading Permission". Catch that per what-if.
+    from ib_insync import LimitOrder, Option, Stock
+    errs: list[tuple[int, str]] = []
+    ib.errorEvent += lambda reqId, code, msg, c: errs.append((code, msg))
+    def _whatif(contract, action, qty, px, label):
+        before = len(errs)
+        try:
+            with b.lock:
+                if not ib.qualifyContracts(contract):
+                    print(f"{label}: contract did not qualify"); return
+                o = LimitOrder(action, qty, px); o.account = cfg.account
+                ib.whatIfOrder(contract, o); ib.sleep(1.0)
+        except Exception as e:
+            print(f"{label}: what-if raised {e}"); return
+        bad = [m for code, m in errs[before:] if code in (201, 10147, 10148) or "permission" in m.lower()]
+        print(f"{label}: " + (f"REJECTED — {bad[0][:160]}" if bad else "accepted by the gateway (no permission error)"))
+    _whatif(Stock("MSFT", "SMART", "USD"), "BUY", 1, 300.0, "what-if BUY 1 MSFT share")
     try:
-        from ib_insync import LimitOrder, Stock
-        c = Stock("SPY", "SMART", "USD")
+        from datetime import date, timedelta
+        from ib_insync import Index
+        xsp = Index("XSP", "CBOE", "USD")
         with b.lock:
-            ib.qualifyContracts(c)
-            o = LimitOrder("BUY", 1, round((q.ask or q.last or 600) * 0.9, 2)); o.account = cfg.account
-            st = ib.whatIfOrder(c, o)
-        print(f"what-if BUY 1 SPY on {cfg.account}: init margin {getattr(st, 'initMarginChange', '?')} · maint {getattr(st, 'maintMarginChange', '?')} · commission {getattr(st, 'commission', '?')}")
+            ib.qualifyContracts(xsp)
+            ps = [p for p in ib.reqSecDefOptParams("XSP", "", "IND", xsp.conId) if p.exchange == "CBOE" and p.tradingClass == "XSP"]
+        today = date.today().strftime("%Y%m%d")
+        exp = sorted(e for e in ps[0].expirations if e > today)[2]
+        spot = b.index_level("XSP") or 0.0
+        k = max((s for s in ps[0].strikes if s <= (spot or 700) * 0.95), default=sorted(ps[0].strikes)[0])
+        opt = Option("XSP", exp, k, "P", "CBOE", multiplier="100", tradingClass="XSP", currency="USD")
+        _whatif(opt, "BUY", 1, 0.50, f"what-if BUY 1 XSP {exp} {k:g}P")
+        _whatif(opt, "SELL", 1, 5.00, f"what-if SELL 1 XSP {exp} {k:g}P (short option permission)")
     except Exception as e:
-        print(f"what-if failed: {e}")
+        print(f"index option what-if skipped: {e}")
     vix = b.index_level("VIX")
     print(f"VIX: {vix}")
     b.disconnect()

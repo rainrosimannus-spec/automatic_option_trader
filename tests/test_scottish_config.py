@@ -26,7 +26,7 @@ def test_live_yaml_block_present_and_disarmed_until_rain_arms_it():
     y = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/settings.yaml").read_text())
     sc = y.get("scottish")
     assert sc is not None, "scottish: block missing from settings.yaml"
-    assert sc["client_id"] == 21 and sc["port"] == 4002
+    assert sc["client_id"] == 21 and sc["port"] == 4003 and sc["port"] != y["ibkr"]["port"]   # 12-09: own gateway (user claudevaska)
     assert sc["account"] != y["ibkr"]["account"]
     assert sc["rails"]["per_position_max_loss_pct"] == 0.20
     assert sc["rails"]["daily_loss_halt_pct"] == 0.25
