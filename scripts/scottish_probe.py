@@ -39,8 +39,13 @@ def main() -> int:
     print(f"{cfg.account}: NLV {n.nlv:,.2f} {n.currency} · cash {n.cash:,.2f} · BP {n.buying_power:,.2f} · maint {n.maint_margin:,.2f} · excess liq {n.excess_liquidity:,.2f}")
     print(f"positions: {[(h.key, h.quantity) for h in b.holdings()] or 'flat'}")
     print(f"open orders: {b.open_orders() or 'none'}")
+    if b.quotes_split():
+        md = b.connect_quotes()
+        print(f"quotes: read-only connection to {cfg.quotes_host}:{cfg.quotes_port} client {cfg.quotes_client_id} → {'UP' if md is not None else 'DOWN (falling back to delayed data on the trading login)'}")
+    else:
+        print("quotes: single connection (quotes_port unset) — this user has no subscriptions, expect delayed data")
     q = b.snapshot_quote(b._contract("SPY"))
-    print(f"SPY quote: bid {q.bid} ask {q.ask} last {q.last}  (bid/ask None = no live market data on this user; delayed last only)")
+    print(f"SPY quote: bid {q.bid} ask {q.ask} last {q.last}  (bid/ask None = delayed data only)")
     print(f"SPY stockType: {b.stock_type('SPY') or '?'} (ETF shares are NOT buyable here — EU PRIIPs/KID; options on them are)")
     # Permission test (2026-12-09): gateway 10.50 answers every what-if with Error 10349 and an empty
     # OrderState, so the margin numbers are useless — but a missing permission still comes back as

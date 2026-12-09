@@ -83,6 +83,11 @@ class ScottishBroker:
         self._loop = None
         self.lock = ConnLock("scottish", lambda: self._loop)
         self.ib: Optional[IB] = None
+        # read-only market-data connection (see ScottishConfig.quotes_port); None = use self.ib
+        self._md_loop = None
+        self.md_lock = ConnLock("scottish-md", lambda: self._md_loop)
+        self.md: Optional[IB] = None
+        self._md_last_try = 0.0
 
     # ── connection ─────────────────────────────────────────────────────────────────────────
     def port_open(self, timeout: float = 2.0) -> bool:
@@ -131,12 +136,72 @@ class ScottishBroker:
                 time.sleep(3 * attempt)
         raise ConnectionError(f"scottish connect failed: {last}")
 
-    def disconnect(self) -> None:
+    # ── read-only quote connection ─────────────────────────────────────────────────────────
+    def quotes_split(self) -> bool:
+        return bool(self.cfg.quotes_port) and self.cfg.quotes_port != self.cfg.port
+
+    def quotes_connected(self) -> bool:
+        return self.md is not None and self.md.isConnected()
+
+    def connect_quotes(self) -> Optional[IB]:
+        """Open the read-only market-data connection; None when not configured or not reachable."""
+        if not self.quotes_split():
+            return None
         try:
-            if self.ib is not None:
-                self.ib.disconnect()
-        except Exception:
-            pass
+            with socket.create_connection((self.cfg.quotes_host, self.cfg.quotes_port), timeout=2.0):
+                pass
+        except OSError:
+            log.warning("scottish_quotes_gateway_unreachable", host=self.cfg.quotes_host, port=self.cfg.quotes_port)
+            return None
+        loop = asyncio.new_event_loop()
+        md = BoundIB(self.md_lock, loop)
+        md.errorEvent += self._on_error
+        try:
+            md.connect(host=self.cfg.quotes_host, port=self.cfg.quotes_port, clientId=self.cfg.quotes_client_id,
+                       timeout=30, readonly=True)
+            md.RequestTimeout = 20
+            md.reqMarketDataType(1)
+            md.sleep(1.0)
+        except Exception as e:
+            log.warning("scottish_quotes_connect_failed", error=str(e) or repr(e))
+            try: md.disconnect()
+            except Exception: pass
+            return None
+        self._md_loop = loop
+        self.md = md
+        log.info("scottish_quotes_connected", port=self.cfg.quotes_port, client_id=self.cfg.quotes_client_id,
+                 login_accounts=list(md.managedAccounts() or []))
+        return md
+
+    def ensure_quotes(self) -> None:
+        """Health hook: (re)open the quote connection, at most once a minute."""
+        if not self.quotes_split() or self.quotes_connected():
+            return
+        if time.monotonic() - self._md_last_try < 60:
+            return
+        self._md_last_try = time.monotonic()
+        log.warning("scottish_quotes_reconnecting")
+        self.connect_quotes()
+
+    def _data(self) -> tuple[IB, ConnLock, bool]:
+        """(connection, lock, live) for market-data calls: the read-only quote connection when it is
+        configured and up, else the trading connection (delayed data on a user without subscriptions)."""
+        if self.quotes_connected():
+            return self.md, self.md_lock, True   # type: ignore[return-value]
+        if self.quotes_split():
+            self.ensure_quotes()
+            if self.quotes_connected():
+                return self.md, self.md_lock, True   # type: ignore[return-value]
+            log.debug("scottish_quotes_fallback_trading_connection")
+        return self.require(), self.lock, not self.quotes_split()
+
+    def disconnect(self) -> None:
+        for conn in (self.md, self.ib):
+            try:
+                if conn is not None:
+                    conn.disconnect()
+            except Exception:
+                pass
 
     def require(self) -> IB:
         if not self.is_connected():
@@ -211,9 +276,9 @@ class ScottishBroker:
         return Stock(symbol, "SMART", "USD")
 
     def snapshot_quote(self, contract, wait: float = 3.0) -> Quote:
-        """Live snapshot; falls back to delayed when the live one stays empty."""
-        ib = self.require()
-        with self.lock:
+        """Live snapshot (quote connection); falls back to delayed when the live one stays empty."""
+        ib, lock, _ = self._data()
+        with lock:
             if not ib.qualifyContracts(contract):
                 return Quote()
             for mdt in (1, 3):
@@ -247,9 +312,9 @@ class ScottishBroker:
         return self.snapshot_quote(self._contract(symbol, "OPT", right, strike, expiry))
 
     def history(self, symbol: str, days: int = 260) -> list[tuple[str, float]]:
-        ib = self.require()
+        ib, lock, _ = self._data()
         c = self._contract(symbol.upper())
-        with self.lock:
+        with lock:
             if not ib.qualifyContracts(c):
                 return []
             dur = f"{min(max(days, 5), 365)} D"
@@ -262,30 +327,40 @@ class ScottishBroker:
         return [(str(b.date), float(b.close)) for b in bars or []]
 
     def index_level(self, symbol: str = "VIX", exchange: str = "CBOE") -> Optional[float]:
-        ib = self.require()
-        with self.lock:
+        """CBOE index level: live first, then delayed-frozen (type 4) — neither login subscribes to the
+        CBOE index feed (Error 354), and delayed index values are free; the options side does the same."""
+        ib, lock, _ = self._data()
+        with lock:
             try:
                 c = Index(symbol, exchange, "USD")
                 if not ib.qualifyContracts(c):
                     return None
-                t = ib.reqMktData(c, "", False, False)
-                ib.sleep(3)
-                ib.cancelMktData(c)
-                return _num(t.last) or _num(t.close) or (_num(t.bid) and _num(t.ask) and (t.bid + t.ask) / 2) or None
+                for mdt in (1, 4):
+                    ib.reqMarketDataType(mdt)
+                    t = ib.reqMktData(c, "", False, False)
+                    ib.sleep(3)
+                    ib.cancelMktData(c)
+                    v = _num(t.last) or _num(t.close) or (_num(t.bid) and _num(t.ask) and (t.bid + t.ask) / 2) or None
+                    if v:
+                        ib.reqMarketDataType(1)
+                        return v
+                ib.reqMarketDataType(1)
             except Exception as e:
                 log.debug("scottish_index_failed", symbol=symbol, error=str(e))
-                return None
+                try: ib.reqMarketDataType(1)
+                except Exception: pass
+            return None
 
     def option_chain(self, symbol: str, min_dte: int, max_dte: int, moneyness_pct: float = 0.10,
                      max_contracts: int = 40) -> dict:
         """Expirations in the DTE window and bid/ask for strikes within ±moneyness of spot, both rights."""
-        ib = self.require()
+        ib, lock, _ = self._data()
         sym = symbol.upper()
         stock = self._contract(sym)
         spot = self.snapshot_quote(stock).mid
         if not spot:
             return {"error": f"no quote for {sym}"}
-        with self.lock:
+        with lock:
             try:
                 chains = ib.reqSecDefOptParams(stock.symbol, "", stock.secType, stock.conId)
             except Exception as e:
@@ -312,7 +387,7 @@ class ScottishBroker:
                 for r in ("C", "P"):
                     c = Option(sym, e, k, r, "SMART", currency="USD"); c.multiplier = "100"
                     contracts.append(c)
-            with self.lock:
+            with lock:
                 ib.qualifyContracts(*contracts)
                 live = [(c, ib.reqMktData(c, "", False, False)) for c in contracts if c.conId]
                 ib.sleep(4)

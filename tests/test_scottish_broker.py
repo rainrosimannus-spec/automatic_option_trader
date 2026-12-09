@@ -96,3 +96,65 @@ def test_etf_shares_are_refused_before_the_gateway_but_options_on_them_pass():
 def test_brain_prompt_states_the_etf_rule():
     from src.scottish.brain import SYSTEM_PROMPT
     assert "ETF SHARES" in SYSTEM_PROMPT and "PRIIPs" in SYSTEM_PROMPT and "options on those ETFs are fine" in SYSTEM_PROMPT
+
+
+# ── 2026-12-09: quotes over a read-only connection to the options gateway, orders on the trading one ──
+class FakeMD(FakeIB):
+    def __init__(self):
+        super().__init__()
+        self.ticks = []
+    def reqMarketDataType(self, t): self.mdt = t
+    def reqMktData(self, c, *a):
+        self.ticks.append(c.symbol)
+        return NS(bid=100.0, ask=100.2, last=100.1, close=99.0)
+    def cancelMktData(self, c): pass
+
+
+def _split_broker():
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, port=4003, quotes_port=4002, quotes_client_id=22)
+    b = ScottishBroker(cfg)
+    b.ib = FakeIB(); b.md = FakeMD()
+    return b
+
+
+def test_quotes_come_from_the_read_only_connection_and_orders_from_the_trading_one():
+    b = _split_broker()
+    assert b.quotes_split() and b.quotes_connected()
+    q = b.snapshot_quote(b._contract("MSFT"))
+    assert q.bid == 100.0 and q.ask == 100.2 and b.md.ticks == ["MSFT"]
+    t = b.place_limit("MSFT", "BUY", 1, 100.1)
+    assert t is not None and len(b.ib.placed) == 1 and getattr(b.md, "placed", []) == []
+
+
+def test_quote_connection_down_falls_back_to_the_trading_connection():
+    b = _split_broker()
+    b.md = None
+    b._md_last_try = 10 ** 12          # no reconnect attempt inside the test
+    class TradingWithQuotes(FakeMD): pass
+    b.ib = TradingWithQuotes()
+    q = b.snapshot_quote(b._contract("AAPL"))
+    assert q.last == 100.1 and b.ib.ticks == ["AAPL"]
+
+
+def test_single_connection_when_quotes_port_unset():
+    b = ScottishBroker(ScottishConfig(account="U_SCOT", enabled=True, port=4003, quotes_port=0))
+    b.ib = FakeMD()
+    assert not b.quotes_split()
+    ib, lock, live = b._data()
+    assert ib is b.ib and lock is b.lock
+
+
+def test_disconnect_closes_both():
+    b = _split_broker()
+    closed = []
+    b.ib.disconnect = lambda: closed.append("ib"); b.md.disconnect = lambda: closed.append("md")
+    b.disconnect()
+    assert sorted(closed) == ["ib", "md"]
+
+
+def test_live_yaml_points_quotes_at_the_options_gateway_and_trading_at_its_own():
+    import yaml
+    y = yaml.safe_load(open("config/settings.yaml"))
+    sc, opt = y["scottish"], y["ibkr"]
+    assert sc["quotes_port"] == opt["port"] and sc["port"] != opt["port"]
+    assert sc["quotes_client_id"] not in (opt["client_id"], sc["client_id"])

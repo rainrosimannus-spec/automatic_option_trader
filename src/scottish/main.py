@@ -69,6 +69,9 @@ def main() -> int:
 
     ib = connect_with_retries()
     managed = broker.managed_accounts() if ib is not None else []
+    if broker.quotes_split():
+        md = broker.connect_quotes()
+        log.info("scottish_quotes_split", port=cfg.quotes_port, up=md is not None)
     with sdb.scot_session() as s:
         sdb.journal(s, "start", f"process started; account {cfg.account}; managed {managed}; dry_run {cfg.dry_run}")
     if ib is not None and cfg.account not in managed:
@@ -118,6 +121,7 @@ def main() -> int:
     sched.add_job(control_poll, "interval", seconds=30, id="control", name="Control poll", max_instances=1)
 
     def health():
+        broker.ensure_quotes()
         if broker.is_connected():
             return
         log.warning("scottish_reconnecting")

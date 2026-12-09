@@ -29,8 +29,15 @@ class ScottishConfig(BaseModel):
     enabled: bool = False
     account: str = ""                            # the NEW IBKR account id — empty = disarmed
     host: str = "127.0.0.1"
-    port: int = 4002                             # same gateway/login as the options account
+    port: int = 4002                             # trading gateway (2026-12-09: the partition's own user → its own gateway, 4003 in settings)
     client_id: int = 21                          # 12 = options trader, 97/98 = portfolio, 99 = portfolio docs
+    # Market data (2026-12-09, Rain "yes, build it"): the partition's IBKR user has no market data
+    # subscriptions and the company's are on the options user. Quotes, history, option chains and index
+    # levels are read over a second, READ-ONLY connection to the options gateway; orders, positions and
+    # account values stay on the trading connection above. quotes_port 0 = single connection (old behaviour).
+    quotes_host: str = "127.0.0.1"
+    quotes_port: int = 0
+    quotes_client_id: int = 22                   # 12 = options trader, 21 = Scottish trading, 33/34 = read-only probes
     db_path: str = "data/scottish.db"
     log_file: str = "scottish.log"
     dry_run: bool = False                        # Rain 2026-12-05: live from day one
