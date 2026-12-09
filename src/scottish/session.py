@@ -118,6 +118,9 @@ class ScottishSession:
         vix = self.broker.index_level("VIX")
         if vix:
             snap["VIX"] = round(vix, 2)
+        xsp = self.broker.index_level("XSP")          # 2026-12-09: the trader's index-option underlying
+        if xsp:
+            snap["XSP"] = round(xsp, 2)
         return snap
 
     def build_briefing(self, trigger: str) -> tuple[str, AccountCtx, dict]:
@@ -186,8 +189,9 @@ class ScottishSession:
             return out
         return {"get_quotes": lambda symbols: self.broker.quotes(list(symbols)),
                 "get_history": get_history,
-                "get_option_chain": lambda symbol, min_dte, max_dte, moneyness_pct=0.1:
-                    self.broker.option_chain(symbol, int(min_dte), int(max_dte), float(moneyness_pct))}
+                "get_option_chain": lambda symbol, min_dte, max_dte, moneyness_pct=0.1, right="", max_expirations=3:
+                    self.broker.option_chain(symbol, int(min_dte), int(max_dte), float(moneyness_pct),
+                                             right=str(right or ""), max_expirations=int(max_expirations or 3))}
 
     # ── decision ───────────────────────────────────────────────────────────────────────────
     def decide(self, trigger: str = "scheduled", dry: bool = False, model: Optional[str] = None) -> int:

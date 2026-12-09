@@ -30,6 +30,50 @@ log = get_logger(__name__)
 
 _INFO_CODES = {2103, 2104, 2105, 2106, 2107, 2108, 2119, 2158}
 
+# 2026-12-09: CBOE index options the trader may use (Rain enabled "Index Options" on the account; the
+# probe's XSP what-ifs pass). symbol → (exchange, tradingClass). XSP = Mini-SPX, 1/10 of SPX, cash-settled,
+# European — no assignment risk, the natural size for a five-figure account. Quotes of the underlying
+# come from the Index contract (delayed-frozen fallback, no CBOE index feed on either login).
+INDEX_OPTIONS: dict[str, tuple[str, str]] = {"XSP": ("CBOE", "XSP")}
+
+# Standard strike increments, coarsest-first search picks the finest grid that fits the quote budget.
+_STRIKE_INCREMENTS = (0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0)
+
+
+def normalize_moneyness(m: float) -> float:
+    """The brain writes 8 for ±8% as readily as 0.08 (2026-12-09 first session: 8 → the whole chain,
+    thinned to four strikes, and it could not build a spread). >1 is read as percent; clamp 1%..50%."""
+    try:
+        m = float(m)
+    except (TypeError, ValueError):
+        return 0.10
+    if m > 1.0:
+        m = m / 100.0
+    return min(max(m, 0.01), 0.50)
+
+
+def strike_grid(strikes, spot: float, moneyness: float, budget: int) -> list[float]:
+    """Strikes within ±moneyness of spot, thinned to at most `budget` by keeping the finest standard
+    increment (0.5, 1, 2.5, 5, 10, 25 …) that fits — so the grid is always a tradeable ladder (a vertical
+    needs neighbours), never every Nth strike of the raw union of all expiries' strikes."""
+    near = sorted({float(k) for k in strikes if k and abs(float(k) / spot - 1) <= moneyness})
+    budget = max(2, int(budget))
+    if len(near) <= budget:
+        return near
+    finer: list[float] = []
+    for inc in _STRIKE_INCREMENTS:
+        grid = [k for k in near if abs(k / inc - round(k / inc)) < 1e-6]
+        if 0 < len(grid) <= budget:
+            if finer and len(grid) < budget // 2:
+                # the coarser ladder would waste most of the budget (XSP: $1 strikes, no $2.5 ones → a $5 ladder
+                # of 9 where 40 fit) → spend it on the finer ladder centred on spot; density beats width
+                return sorted(sorted(finer, key=lambda k: abs(k - spot))[:budget])
+            return grid
+        if grid:
+            finer = grid
+    step = -(-len(near) // budget)
+    return near[::step]
+
 
 def _num(v) -> Optional[float]:
     try:
@@ -269,11 +313,19 @@ class ScottishBroker:
 
     # ── market data (brain tools) ──────────────────────────────────────────────────────────
     def _contract(self, symbol: str, sec_type: str = "STK", right: str = "", strike: float = 0.0, expiry: str = ""):
+        sym = symbol.upper()
+        idx = INDEX_OPTIONS.get(sym)
         if sec_type == "OPT":
-            c = Option(symbol, expiry, strike, right, "SMART", currency="USD")
+            if idx:
+                c = Option(sym, expiry, strike, right, idx[0], currency="USD")
+                c.tradingClass = idx[1]
+            else:
+                c = Option(sym, expiry, strike, right, "SMART", currency="USD")
             c.multiplier = "100"
             return c
-        return Stock(symbol, "SMART", "USD")
+        if idx:
+            return Index(sym, idx[0], "USD")
+        return Stock(sym, "SMART", "USD")
 
     def snapshot_quote(self, contract, wait: float = 3.0) -> Quote:
         """Live snapshot (quote connection); falls back to delayed when the live one stays empty."""
@@ -281,7 +333,8 @@ class ScottishBroker:
         with lock:
             if not ib.qualifyContracts(contract):
                 return Quote()
-            for mdt in (1, 3):
+            # indices have no bid/ask and no live feed on either login → also try delayed-frozen (4)
+            for mdt in ((1, 3, 4) if getattr(contract, "secType", "") == "IND" else (1, 3)):
                 try:
                     ib.reqMarketDataType(mdt)
                     t = ib.reqMktData(contract, "", False, False)
@@ -352,41 +405,52 @@ class ScottishBroker:
             return None
 
     def option_chain(self, symbol: str, min_dte: int, max_dte: int, moneyness_pct: float = 0.10,
-                     max_contracts: int = 40) -> dict:
-        """Expirations in the DTE window and bid/ask for strikes within ±moneyness of spot, both rights."""
+                     max_contracts: int = 40, right: str = "", max_expirations: int = 3) -> dict:
+        """Expirations in the DTE window and bid/ask for strikes within ±moneyness of spot.
+        `right` "C"/"P" (or "" for both) and `max_expirations` 1..3 decide how the quote budget is spent:
+        one right × one expiry gives the dense ladder a spread needs; both × three gives ~6 strikes each.
+        Index underlyings (INDEX_OPTIONS) use their CBOE chain; stocks/ETFs the SMART one."""
         ib, lock, _ = self._data()
         sym = symbol.upper()
-        stock = self._contract(sym)
-        spot = self.snapshot_quote(stock).mid
+        moneyness = normalize_moneyness(moneyness_pct)
+        rights = ("C", "P") if right not in ("C", "P") else (right,)
+        n_exp = min(max(int(max_expirations or 3), 1), 3)
+        under = self._contract(sym)
+        q = self.snapshot_quote(under)
+        spot = q.mid or q.last
         if not spot:
             return {"error": f"no quote for {sym}"}
+        idx = INDEX_OPTIONS.get(sym)
         with lock:
             try:
-                chains = ib.reqSecDefOptParams(stock.symbol, "", stock.secType, stock.conId)
+                chains = ib.reqSecDefOptParams(under.symbol, "", under.secType, under.conId)
             except Exception as e:
                 return {"error": f"chain params failed: {e}"}
             exps, strikes = set(), set()
             for ch in chains or []:
-                if ch.exchange != "SMART":
+                if idx:
+                    if ch.exchange != idx[0] or (ch.tradingClass or "") not in ("", idx[1]):
+                        continue
+                elif ch.exchange != "SMART":
                     continue
                 exps.update(ch.expirations or [])
                 strikes.update(ch.strikes or [])
         today = datetime.utcnow().date()
         def dte(e):
             return (datetime.strptime(e, "%Y%m%d").date() - today).days
-        picked_exps = sorted(e for e in exps if min_dte <= dte(e) <= max_dte)[:3]
-        near = sorted(k for k in strikes if abs(k / spot - 1) <= moneyness_pct)
-        # thin the grid so the burst stays small
-        step = max(1, len(near) * len(picked_exps) * 2 // max_contracts)
-        near = near[::step]
-        out = {"symbol": sym, "spot": round(spot, 2), "expirations": [], "note": "bid/ask per contract (100 shares); SMART-routed"}
+        picked_exps = sorted(e for e in exps if min_dte <= dte(e) <= max_dte)[:n_exp]
+        if not picked_exps:
+            return {"symbol": sym, "spot": round(spot, 2), "expirations": [],
+                    "note": f"no expirations {min_dte}..{max_dte} days out"}
+        budget = max(2, max_contracts // (len(picked_exps) * len(rights)))
+        near = strike_grid(strikes, spot, moneyness, budget)
+        out = {"symbol": sym, "spot": round(spot, 2), "moneyness_used": moneyness, "expirations": [],
+               "note": (f"bid/ask per contract (multiplier 100); {'CBOE index options, cash-settled' if idx else 'SMART-routed'}; "
+                        f"grid thinned to ≤{budget} strikes per expiry/right — ask for one right and max_expirations 1 "
+                        f"for a dense ladder")}
         for e in picked_exps:
             row = {"expiry": e, "dte": dte(e), "strikes": []}
-            contracts = []
-            for k in near:
-                for r in ("C", "P"):
-                    c = Option(sym, e, k, r, "SMART", currency="USD"); c.multiplier = "100"
-                    contracts.append(c)
+            contracts = [self._contract(sym, "OPT", r, k, e) for k in near for r in rights]
             with lock:
                 ib.qualifyContracts(*contracts)
                 live = [(c, ib.reqMktData(c, "", False, False)) for c in contracts if c.conId]

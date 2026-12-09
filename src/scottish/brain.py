@@ -90,19 +90,24 @@ class BrainResult:
 
 # ── tools the trader may call ───────────────────────────────────────────────────────────────
 TOOLS: list[dict] = [
-    {"name": "get_quotes", "description": "Live bid/ask/last for up to 12 US stocks or ETFs (SMART, USD).",
+    {"name": "get_quotes", "description": "Live bid/ask/last for up to 12 US stocks or ETFs (SMART, USD); XSP and VIX give the index level (last).",
      "input_schema": {"type": "object", "properties": {"symbols": {"type": "array", "items": {"type": "string"}}},
                       "required": ["symbols"], "additionalProperties": False}, "strict": True},
     {"name": "get_history", "description": "Daily closes for one US stock/ETF (up to 365 days) with moving averages, "
                                            "20-day realised volatility and 5/20/60-day changes.",
      "input_schema": {"type": "object", "properties": {"symbol": {"type": "string"}, "days": {"type": "integer"}},
                       "required": ["symbol", "days"], "additionalProperties": False}, "strict": True},
-    {"name": "get_option_chain", "description": "Option bid/ask for one underlying: expirations with min_dte..max_dte days to expiry "
-                                                "(at most 3), strikes within ±moneyness_pct of spot, calls and puts.",
+    {"name": "get_option_chain", "description": "Option bid/ask for one underlying (US stock, ETF, or the XSP index): expirations with "
+                                                "min_dte..max_dte days to expiry, strikes within ±moneyness_pct of spot. moneyness_pct is a "
+                                                "FRACTION (0.08 = ±8%). The quote budget is ~40 contracts per call: right \"P\" or \"C\" with "
+                                                "max_expirations 1 gives a dense strike ladder (what a vertical needs); right \"\" (both) with "
+                                                "max_expirations 3 gives ~6 strikes per expiry. Call it twice when you need both.",
      "input_schema": {"type": "object", "properties": {"symbol": {"type": "string"}, "min_dte": {"type": "integer"},
                                                        "max_dte": {"type": "integer"},
-                                                       "moneyness_pct": {"type": "number"}},
-                      "required": ["symbol", "min_dte", "max_dte", "moneyness_pct"], "additionalProperties": False}, "strict": True},
+                                                       "moneyness_pct": {"type": "number"},
+                                                       "right": {"type": "string", "enum": ["C", "P", ""]},
+                                                       "max_expirations": {"type": "integer"}},
+                      "required": ["symbol", "min_dte", "max_dte", "moneyness_pct", "right", "max_expirations"], "additionalProperties": False}, "strict": True},
     {"name": "submit_plan", "description": "Hand in today's plan. Call this (or no_action) exactly once, as your last step. "
                                            "Orders are LIMIT/DAY/regular hours; MKT becomes a marketable limit. Legs of one spread share a "
                                            "`group`; long legs are filled before short legs. Rules are enforced by code every 5 minutes.",
@@ -131,7 +136,7 @@ SYSTEM_PROMPT = """You are the Scottish Looser: the sole trader of a small, sepa
 
 Objective: compound the account. Judge yourself on realised growth net of commissions over months, not on activity. Not trading is a position.
 
-What you may trade: US-listed stocks, and listed options on US stocks and ETFs (SMART-routed, USD), long and short, including spreads and covered calls. ETF SHARES themselves (SPY, QQQ, IWM, TLT, GLD and the like) cannot be bought in this account — EU PRIIPs rule, no KID — the gateway rejects the order; options on those ETFs are fine, and you may still quote the ETFs for context. What the rails forbid (enforced by code after you hand in the plan; a vetoed order is simply not sent): undefined risk (short stock, naked short options), a position whose worst case exceeds the per-position rail, leverage on stock, limits far from the quote. The daily and drawdown rails stop new risk by themselves. Worst case is priced by code with no faith in stops: long stock = half its notional, long option = premium, vertical spread = width − credit, covered call = 0 extra.
+What you may trade: US-listed stocks, and listed options on US stocks and ETFs (SMART-routed, USD), long and short, including spreads and covered calls. ETF SHARES themselves (SPY, QQQ, IWM, TLT, GLD and the like) cannot be bought in this account — EU PRIIPs rule, no KID — the gateway rejects the order; options on those ETFs are fine, and you may still quote the ETFs for context. What the rails forbid (enforced by code after you hand in the plan; a vetoed order is simply not sent): undefined risk (short stock, naked short options), a position whose worst case exceeds the per-position rail, leverage on stock, limits far from the quote. The daily and drawdown rails stop new risk by themselves. Worst case is priced by code with no faith in stops: long stock = half its notional, long option = premium, vertical spread = width − credit, covered call = 0 extra. You may also trade CBOE index options on XSP (Mini-SPX, 1/10 of SPX, multiplier 100, strikes in $1 steps, cash-settled, European, expiries every weekday): no shares ever change hands, so there is no assignment or ETF problem — on a five-figure account a defined-risk XSP vertical is the cleanest way to express an index view; sec_type OPT, symbol XSP. Index-option permission is on (verified 2026-12-09).
 
 Costs: IBKR about $1 per option contract per leg and about $1 minimum per stock order. On a five-figure account a 10-leg plan can eat a month of edge — keep plans small and deliberate.
 

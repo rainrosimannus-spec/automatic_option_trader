@@ -22,7 +22,8 @@ def client(tmp_path, monkeypatch):
 
 def test_page_renders_empty_and_with_rows(client):
     r = client.get("/scottish")
-    assert r.status_code == 200 and "Scottish Looser" in r.text and "disarmed" in r.text
+    # armed/disarmed follows the live settings.yaml (armed since 2026-12-09) — accept either
+    assert r.status_code == 200 and "Scottish Looser" in r.text and re.search(r">(armed|disarmed)", r.text)
     from src.scottish import db as sdb
     with sdb.scot_session() as s:
         s.add(sdb.Snapshot(nlv=10_000, account_state="ok", positions_json='[{"key":"SPY","quantity":5,"mark":600,"avg_cost":590}]'))

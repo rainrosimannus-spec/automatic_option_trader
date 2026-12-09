@@ -158,3 +158,107 @@ def test_live_yaml_points_quotes_at_the_options_gateway_and_trading_at_its_own()
     sc, opt = y["scottish"], y["ibkr"]
     assert sc["quotes_port"] == opt["port"] and sc["port"] != opt["port"]
     assert sc["quotes_client_id"] not in (opt["client_id"], sc["client_id"])
+
+
+# ── 2026-12-09 evening: the first live session got a four-strike SPY chain (moneyness 8 read as 800%) ──
+from src.scottish.broker import INDEX_OPTIONS, normalize_moneyness, strike_grid
+
+
+def test_moneyness_percent_or_fraction_both_mean_the_same():
+    assert normalize_moneyness(8) == 0.08 and normalize_moneyness(0.08) == 0.08
+    assert normalize_moneyness(0.5) == 0.5 and normalize_moneyness(80) == 0.5      # clamp 50%
+    assert normalize_moneyness(0.001) == 0.01 and normalize_moneyness("x") == 0.10
+
+
+def test_strike_grid_is_a_standard_ladder_not_every_nth_strike():
+    strikes = [k / 2 for k in range(800, 1800)]            # 400..900 in 0.5 steps (SPY-like union)
+    dense = strike_grid(strikes, 720.0, 0.08, 40)          # one right × one expiry
+    assert len(dense) <= 40 and dense[0] >= 720 * 0.92 and dense[-1] <= 720 * 1.08
+    assert all(abs(k / 5 - round(k / 5)) < 1e-9 for k in dense) and max(b - a for a, b in zip(dense, dense[1:])) == 5.0
+    coarse = strike_grid(strikes, 720.0, 0.08, 6)          # both rights × 3 expiries
+    assert 2 <= len(coarse) <= 6 and all(abs(k / 25 - round(k / 25)) < 1e-9 for k in coarse)
+    assert strike_grid([10, 11, 12], 11.0, 0.2, 40) == [10.0, 11.0, 12.0]   # fewer than budget → all
+    xsp = strike_grid([float(k) for k in range(500, 900)], 725.8, 0.03, 40)   # XSP: $1 strikes only, ±3% = 44 of them
+    assert len(xsp) == 40 and max(b - a for a, b in zip(xsp, xsp[1:])) == 1.0 and xsp[0] <= 710 and xsp[-1] >= 740
+
+
+class FakeChainMD(FakeMD):
+    """Quote connection with chain params: SPY on SMART (0.5-step union), XSP on CBOE ($1 steps)."""
+    def __init__(self):
+        super().__init__()
+        self.params_asked = []
+    def reqSecDefOptParams(self, symbol, fut, sec_type, con_id):
+        self.params_asked.append((symbol, sec_type))
+        exps = ["20270108", "20270115", "20270122", "20270219"]
+        if symbol == "XSP":
+            return [NS(exchange="CBOE", tradingClass="XSP", expirations=exps, strikes=[float(k) for k in range(500, 900)])]
+        return [NS(exchange="SMART", tradingClass="SPY", expirations=exps, strikes=[k / 2 for k in range(800, 1800)]),
+                NS(exchange="CBOE", tradingClass="SPY", expirations=exps, strikes=[k / 2 for k in range(800, 1800)])]
+    def reqMktData(self, c, *a):
+        self.ticks.append((c.symbol, getattr(c, "right", ""), getattr(c, "strike", 0.0)))
+        if getattr(c, "secType", "") == "IND":
+            return NS(bid=float("nan"), ask=float("nan"), last=720.5, close=719.0)
+        return NS(bid=720.0, ask=720.1, last=720.05, close=719.0) if c.secType == "STK" else NS(bid=1.0, ask=1.1, last=1.05, close=1.0)
+
+
+def _chain_broker():
+    b = _split_broker(); b.md = FakeChainMD()
+    return b
+
+
+def test_first_session_chain_call_now_returns_a_tradeable_ladder():
+    import src.scottish.broker as mod
+    b = _chain_broker()
+    class _D(mod.datetime):
+        @classmethod
+        def utcnow(cls): return cls(2026, 12, 9, 20, 15)
+    mod.datetime = _D
+    try:
+        out = b.option_chain("SPY", 30, 50, 8)                      # exactly the 15:15 ET call, both rights, 3 expiries
+        assert out["moneyness_used"] == 0.08 and [r["expiry"] for r in out["expirations"]] == ["20270108", "20270115", "20270122"]
+        ks = sorted({x["strike"] for x in out["expirations"][0]["strikes"]})
+        assert 662.4 <= ks[0] and ks[-1] <= 777.6 and 2 <= len(ks) <= 6
+        assert len(b.md.ticks) - 1 <= 40
+        b.md.ticks.clear()
+        out = b.option_chain("SPY", 28, 45, 0.06, right="P", max_expirations=1)   # the dense ladder a vertical needs
+        row = out["expirations"][0]
+        assert len(out["expirations"]) == 1 and all(x["right"] == "P" for x in row["strikes"])
+        ks = [x["strike"] for x in row["strikes"]]
+        assert len(ks) >= 15 and max(b - a for a, b in zip(ks, ks[1:])) <= 5.0 and all(x["bid"] == 1.0 for x in row["strikes"])
+    finally:
+        mod.datetime = _D.__mro__[1]
+
+
+def test_xsp_is_an_index_option_on_cboe_everywhere():
+    b = _chain_broker()
+    assert INDEX_OPTIONS["XSP"] == ("CBOE", "XSP")
+    u = b._contract("XSP")
+    assert u.secType == "IND" and u.exchange == "CBOE"
+    o = b._contract("xsp", "OPT", "P", 690.0, "20270108")
+    assert o.secType == "OPT" and o.exchange == "CBOE" and o.tradingClass == "XSP" and o.multiplier == "100"
+    q = b.snapshot_quote(u)
+    assert q.bid is None and q.last == 720.5 and q.mid == 720.5        # index: no bid/ask, level from last
+    import src.scottish.broker as mod
+    class _D(mod.datetime):
+        @classmethod
+        def utcnow(cls): return cls(2026, 12, 9, 20, 15)
+    mod.datetime = _D
+    try:
+        out = b.option_chain("XSP", 30, 40, 0.05, right="P", max_expirations=1)
+    finally:
+        mod.datetime = _D.__mro__[1]
+    assert ("XSP", "IND") in b.md.params_asked and "cash-settled" in out["note"]
+    ks = [x["strike"] for x in out["expirations"][0]["strikes"]]
+    assert len(ks) >= 15 and all(684 <= k <= 757 for k in ks) and max(b - a for a, b in zip(ks, ks[1:])) <= 5.0
+    t = b.place_limit("XSP", "SELL", 1, 0.9, sec_type="OPT", right="P", strike=69.0, expiry="20270108")
+    c, o = b.ib.placed[-1]
+    assert t is not None and c.exchange == "CBOE" and c.tradingClass == "XSP" and o.account == "U_SCOT"
+
+
+def test_brain_knows_xsp_and_the_chain_parameters():
+    from src.scottish.brain import SYSTEM_PROMPT, TOOLS
+    assert "XSP" in SYSTEM_PROMPT and "cash-settled" in SYSTEM_PROMPT
+    chain = next(t for t in TOOLS if t["name"] == "get_option_chain")
+    props = chain["input_schema"]["properties"]
+    assert set(chain["input_schema"]["required"]) == set(props) == {"symbol", "min_dte", "max_dte", "moneyness_pct", "right", "max_expirations"}
+    assert props["right"]["enum"] == ["C", "P", ""] and "FRACTION" in chain["description"]
