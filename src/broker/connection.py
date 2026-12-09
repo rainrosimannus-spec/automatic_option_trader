@@ -98,6 +98,34 @@ def initial_connect() -> IB:
     return _ib
 
 
+
+def _install_order_account_tag(ib: IB, account: str) -> None:
+    """Stamp settings.ibkr.account on every order and what-if this connection sends.
+
+    2026-12-09: a second account (the Scottish Looser partition) appears under the options login.
+    IBKR's API has no default account on a multi-account login — an order without Order.account
+    is REJECTED (TWS API docs, "Managed accounts" / "Financial advisor orders"). Until now no
+    options-side caller set the field (22 placeOrder sites), which was fine with one account.
+    Wrapping the instance covers every caller of get_ib(); an order that already names an
+    account is left alone; an unset ibkr.account installs nothing (single-account behaviour)."""
+    if not account or getattr(ib, "_aot_order_account", None):
+        return
+    _place, _whatif = ib.placeOrder, ib.whatIfOrder
+
+    def place_order(contract, order):
+        if not getattr(order, "account", ""):
+            order.account = account
+        return _place(contract, order)
+
+    def what_if_order(contract, order):
+        if not getattr(order, "account", ""):
+            order.account = account
+        return _whatif(contract, order)
+
+    ib.placeOrder = place_order
+    ib.whatIfOrder = what_if_order
+    ib._aot_order_account = account
+
 def _connect(max_retries: int = 3) -> IB:
     """Establish connection to IBKR TWS / Gateway."""
     cfg = get_settings().ibkr
@@ -117,6 +145,7 @@ def _connect(max_retries: int = 3) -> IB:
     asyncio.set_event_loop(loop)
 
     ib = BoundIB(_ib_lock, loop)
+    _install_order_account_tag(ib, (cfg.account or "").strip())
     ib.errorEvent += _on_error
     ib.disconnectedEvent += _on_disconnected
 
