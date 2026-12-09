@@ -155,7 +155,7 @@ fi
 # Relaunched only when armed (scottish: enabled: true) and no IB Key push went out in the last 30 min
 # (same pacing as the options gateway: a push storm is worse than a gap).
 if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -qE '^\s+enabled:\s*true'; then
-  if ! tmux has-session -t scottish-gw 2>/dev/null; then
+  if ! tmux has-session -t =scottish-gw 2>/dev/null; then
     SG_TS=$(grep -h "Second Factor Authentication initiated" /home/rain/ibc/logs/scottish/*.txt 2>/dev/null \
             | sed -E 's/^([0-9-]+ [0-9:]+):[0-9]{3}.*/\1/' | sort | tail -1)
     SG_AGE=""
@@ -178,8 +178,8 @@ fi
 if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -qE '^\s+enabled:\s*true'; then
   if ! pgrep -u rain -f "python.*src.scottish.main" > /dev/null; then
     echo "$(date) Scottish Looser not running — relaunching" >> ~/watchdog.log
-    tmux kill-session -t scottish 2>/dev/null
+    tmux kill-session -t =scottish 2>/dev/null
     tmux new-session -d -s scottish 'cd ~/automatic_option_trader && source .venv/bin/activate && python -m src.scottish.main'
-    tmux pipe-pane -t scottish 'cat >> /home/rain/automatic_option_trader/logs/scottish-console.log'
+    tmux pipe-pane -t =scottish 'cat >> /home/rain/automatic_option_trader/logs/scottish-console.log'
   fi
 fi
