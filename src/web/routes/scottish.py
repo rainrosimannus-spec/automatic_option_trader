@@ -33,23 +33,31 @@ def perf_series(points, *, target_annual: float = 0.12, peak_nlv: float = 0.0, h
     compounded daily from day one; halt = where the sticky −halt_pct-from-peak rail sits, as a return.
     No deposit adjustment: the account is funded once — a later top-up needs a new baseline."""
     by_day: dict[str, float] = {}
-    for ts, nlv in points:
+    spy_day: dict[str, float] = {}
+    for row in points:
+        ts, nlv = row[0], row[1]
+        spy = float(row[2] or 0.0) if len(row) > 2 else 0.0
         if nlv and nlv > 0:
             by_day[ts.strftime("%Y-%m-%d")] = float(nlv)
+            if spy > 0:
+                spy_day[ts.strftime("%Y-%m-%d")] = spy
     days = sorted(by_day)
     if not days:
-        return {"labels": [], "actual": [], "target": [], "halt": None}
+        return {"labels": [], "actual": [], "target": [], "halt": None, "spy": []}
     base = by_day[days[0]]
     d0 = datetime.strptime(days[0], "%Y-%m-%d")
     daily = (1.0 + target_annual) ** (1.0 / 365.0) - 1.0
-    labels, actual, target = [], [], []
+    labels, actual, target, spy_ret = [], [], [], []
+    spy_base = next((spy_day[d] for d in days if d in spy_day), None)     # SPY line starts where the level was first recorded
     for d in days:
         n = (datetime.strptime(d, "%Y-%m-%d") - d0).days
         labels.append(d)
         actual.append(round((by_day[d] / base - 1.0) * 100.0, 2))
         target.append(round(((1.0 + daily) ** n - 1.0) * 100.0, 2))
+        spy_ret.append(round((spy_day[d] / spy_base - 1.0) * 100.0, 2) if (spy_base and d in spy_day) else None)
     halt = round((float(peak_nlv) * (1.0 - float(halt_pct)) / base - 1.0) * 100.0, 2) if (peak_nlv and halt_pct) else None
-    return {"labels": labels, "actual": actual, "target": target, "halt": halt}
+    return {"labels": labels, "actual": actual, "target": target, "halt": halt,
+            "spy": spy_ret if any(v is not None for v in spy_ret) else []}
 
 
 def _page_data() -> dict:
@@ -64,7 +72,10 @@ def _page_data() -> dict:
         journal = list(s.scalars(select(sdb.Journal).order_by(sdb.Journal.id.desc()).limit(60)).all())
         state = {k: sdb.get_state(s, k) for k in ("halted", "paused", "peak_nlv", "day_start_nlv", "day_start_date", "request_decision")}
         first = s.scalars(select(sdb.Snapshot).order_by(sdb.Snapshot.id.asc()).limit(1)).first()
-        all_pts = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv).order_by(sdb.Snapshot.id.asc())).all())
+        all_pts = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv, sdb.Snapshot.spy).order_by(sdb.Snapshot.id.asc())).all())
+        all_fills = list(s.scalars(select(sdb.Order).where(sdb.Order.status.in_(("filled", "partial")))).all())
+        all_decisions = list(s.execute(select(sdb.Decision.id, sdb.Decision.tactic)).all())
+        all_snaps = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv, sdb.Snapshot.spy).order_by(sdb.Snapshot.id.asc())).all())
     series = [{"t": sn.ts.strftime("%m-%d %H:%M"), "nlv": sn.nlv} for sn in reversed(snaps)]
     dec_rows = []
     for d in decisions:
@@ -76,6 +87,10 @@ def _page_data() -> dict:
     perf = perf_series(all_pts, peak_nlv=peak, halt_pct=cfg.rails.drawdown_halt_pct)
     fills = [o for o in orders if o.status in ("filled", "partial")]
     realized_comm = sum(o.commission for o in fills)
+    from types import SimpleNamespace as _NS
+    from src.scottish.scorecard import realized_by_tactic, vs_spy
+    scorecard = realized_by_tactic(all_fills, [_NS(id=i, tactic=t) for i, t in all_decisions])
+    bench = vs_spy([_NS(ts=t, nlv=n, spy=sp) for t, n, sp in all_snaps])
     return {
         "cfg": cfg, "armed": cfg.armed, "last": last, "positions": _j(last.positions_json, []) if last else [],
         "series": series, "perf": perf, "decisions": dec_rows, "orders": orders, "rules": rules, "journal": journal, "state": state,
@@ -85,6 +100,7 @@ def _page_data() -> dict:
         "halt_line": peak * (1 - cfg.rails.drawdown_halt_pct), "day_halt_line": day0 * (1 - cfg.rails.daily_loss_halt_pct),
         "per_pos_cap": nlv * cfg.rails.per_position_max_loss_pct, "commissions": realized_comm,
         "tokens_in": sum(d.input_tokens for d in decisions), "tokens_out": sum(d.output_tokens for d in decisions),
+        "scorecard": sorted(scorecard.items(), key=lambda kv: -kv[1]["pnl"]), "bench": bench,
         "now": datetime.utcnow(),
     }
 

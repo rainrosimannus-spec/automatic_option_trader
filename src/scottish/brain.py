@@ -65,9 +65,29 @@ class PlanRule(BaseModel):
     note: str = ""
 
 
+# 2026-12-10 (Rain: "pre-prepared set of tools … reality check statistics on real fills"): every plan names
+# the playbook tactic it executes; the scorecard groups realised P&L by this key and the briefing shows it back.
+TACTICS: tuple[str, ...] = (
+    "index_premium",   # defined-risk short premium on XSP/SPY/QQQ: credit verticals, iron condors (variance premium)
+    "event_vol",       # earnings / scheduled event: sell or buy the implied move with defined risk
+    "trend",           # directional with the trend: debit verticals, long stock, calls/puts bought on a trend thesis
+    "reversal",        # short-term mean reversion after a sharp move (gap-down fade, −2% day rebound)
+    "stock",           # single-name stock position with a fundamental/catalyst thesis, incl. covered calls on it
+    "hedge",           # protection bought against existing positions
+    "other",
+)
+
+
 class Plan(BaseModel):
     thesis: str = ""
     regime: str = ""
+    tactic: str = "other"                 # one of TACTICS
+
+    @field_validator("tactic")
+    @classmethod
+    def _tactic(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        return v if v in TACTICS else "other"
     orders: list[PlanOrder] = Field(default_factory=list)
     rules: list[PlanRule] = Field(default_factory=list)
     cancel_rule_ids: list[int] = Field(default_factory=list)
@@ -113,6 +133,7 @@ TOOLS: list[dict] = [
                                            "`group`; long legs are filled before short legs. Rules are enforced by code every 5 minutes.",
      "input_schema": {"type": "object", "properties": {
          "thesis": {"type": "string"}, "regime": {"type": "string"},
+         "tactic": {"type": "string", "enum": list(TACTICS)},
          "orders": {"type": "array", "items": {"type": "object", "properties": {
              "symbol": {"type": "string"}, "action": {"type": "string", "enum": ["BUY", "SELL"]}, "quantity": {"type": "integer"},
              "sec_type": {"type": "string", "enum": ["STK", "OPT"]}, "right": {"type": "string", "enum": ["C", "P", ""]},
@@ -127,7 +148,7 @@ TOOLS: list[dict] = [
              "required": ["contract_key", "kind", "level", "note"], "additionalProperties": False}},
          "cancel_rule_ids": {"type": "array", "items": {"type": "integer"}},
          "next_review": {"type": "string"}},
-         "required": ["thesis", "regime", "orders", "rules", "cancel_rule_ids", "next_review"], "additionalProperties": False}, "strict": True},
+         "required": ["thesis", "regime", "tactic", "orders", "rules", "cancel_rule_ids", "next_review"], "additionalProperties": False}, "strict": True},
     {"name": "no_action", "description": "End the session without new orders or rule changes. Say why.",
      "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"], "additionalProperties": False}, "strict": True},
 ]
@@ -141,6 +162,8 @@ What you may trade: US-listed stocks, and listed options on US stocks and ETFs (
 Scheduled events: the briefing lists liquid US names reporting earnings in the next 7 days (earnings_next_7d). You cannot trade headlines — they are in the price before you read them — but a known date with an unknown move is tradeable with defined risk: compare the implied move (near-term straddle ÷ spot) with the name's history and your read, and either sell it (iron condor / credit verticals outside the expected move) or buy it (debit vertical, long straddle) when the price is wrong. Size such trades at the small end of the rails: an earnings gap is the one move no stop can catch.
 
 Regime, not recipe: nothing obliges you to sell premium or to be in the market at all. Calm or grinding tape → defined-risk premium selling (XSP verticals, iron condors); trending sell-off → stay small or in cash, buy protection only when it is cheap; earnings week → event trades; a panic open → the one intraday pattern that tested well on SPY 2005–2026 (open down >1% from the prior close: a +1% rally from the open was touched on 60% of such days, ~13 days a year, positive in 16 of 19 years, worst day −7.6%) — it is spike-and-fade, not direction, and this account cannot buy SPY shares, so it would have to be built with XSP/SPY calls whose cost and theta are untested; treat it as a hypothesis to size very small, never as the plan. Every other pre-open filter (prior day, trend, weekday, small gaps) left the odds of an up day at 51–55%: there is no "skip the bad days" signal in prices.
+
+Toolbox and reality check: every plan names its `tactic` — index_premium (defined-risk short premium on the index), event_vol (earnings/scheduled event, implied vs realised move), trend (directional with the trend), reversal (fade of a sharp move), stock (single-name thesis, covered calls on it), hedge, other. The briefing's track_record shows your realised P&L, hit rate and count PER TACTIC from real fills, and the account's return against SPY since the start. Read it before choosing: a tactic that keeps losing in this account is not saved by the literature behind it; one that works deserves more of the budget. Being below SPY over months means the account has no reason to exist.
 
 Costs: IBKR about $1 per option contract per leg and about $1 minimum per stock order. On a five-figure account a 10-leg plan can eat a month of edge — keep plans small and deliberate.
 

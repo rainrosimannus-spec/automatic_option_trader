@@ -124,6 +124,27 @@ class ScottishSession:
             snap["XSP"] = round(xsp, 2)
         return snap
 
+    def _spy_level(self) -> float:
+        """SPY mid/last for the snapshot (the benchmark line); 0.0 when no quote."""
+        try:
+            q = self.broker.quotes(["SPY"]).get("SPY") or {}
+            return float(q.get("mid") or q.get("last") or 0.0)
+        except Exception:
+            return 0.0
+
+    def track_record(self) -> dict:
+        """Realised P&L per tactic from real fills + account vs SPY since start — the trader's own reality check."""
+        from src.scottish.scorecard import realized_by_tactic, vs_spy
+        try:
+            with sdb.scot_session() as s:
+                orders = s.query(sdb.Order).filter(sdb.Order.status.in_(("filled", "partial"))).all()
+                decisions = s.query(sdb.Decision).all()
+                snaps = s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.asc()).all()
+            return {"by_tactic": realized_by_tactic(orders, decisions), "vs_spy": vs_spy(snaps)}
+        except Exception as e:
+            log.warning("scottish_track_record_failed", error=str(e))
+            return {"by_tactic": {}, "vs_spy": None}
+
     def _upcoming_earnings(self) -> list[dict]:
         """Liquid US names reporting in the next 7 days (S&P 500 ∪ Nasdaq-100); [] when the feed fails."""
         try:
@@ -172,6 +193,7 @@ class ScottishSession:
                           for h in holdings],
             "open_orders": open_orders, "active_rules": rules, "recent_fills": fills, "market": market,
             "earnings_next_7d": earnings,
+            "track_record": self.track_record(),
             "previous_sessions": past,
         }
         text = "BRIEFING (JSON):\n" + json.dumps(brief, default=str, indent=1) + \
@@ -234,6 +256,7 @@ class ScottishSession:
                 return did
             plan = res.plan
             d.thesis, d.regime, d.plan_json = plan.thesis, plan.regime[:128], plan.model_dump_json()
+            d.tactic = plan.tactic
         self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
         self._apply_rules(did, plan)
         state = brief["rails"]["state"]
@@ -387,11 +410,12 @@ class ScottishSession:
     def manage(self) -> dict:
         nums = self.broker.account_numbers()
         holdings = self.broker.holdings()
+        spy = self._spy_level()
         with sdb.scot_session() as s:
             state, reason, peak, day_start = self._bookkeep(s, nums.nlv)
             s.add(sdb.Snapshot(nlv=nums.nlv, cash=nums.cash, buying_power=nums.buying_power, maint_margin=nums.maint_margin,
                                excess_liquidity=nums.excess_liquidity, unrealized=nums.unrealized, realized_day=nums.realized_day,
-                               positions_json=sdb.dumps([asdict(h) for h in holdings]), account_state=state))
+                               positions_json=sdb.dumps([asdict(h) for h in holdings]), account_state=state, spy=spy))
             rules = sdb.active_rules(s)
             want_decision = sdb.get_state(s, "request_decision") == "1"
             if want_decision:

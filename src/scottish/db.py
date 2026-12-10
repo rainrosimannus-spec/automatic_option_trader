@@ -40,6 +40,7 @@ class Snapshot(ScotBase):
     realized_day: Mapped[float] = mapped_column(Float, default=0.0)
     positions_json: Mapped[str] = mapped_column(Text, default="[]")
     account_state: Mapped[str] = mapped_column(String(16), default="ok")   # ok | day_halt | halt | paused
+    spy: Mapped[float] = mapped_column(Float, default=0.0)                 # 2026-12-10: SPY at snapshot time → "vs SPY since start"
 
 
 class Decision(ScotBase):
@@ -58,6 +59,7 @@ class Decision(ScotBase):
     transcript_json: Mapped[str] = mapped_column(Text, default="[]")  # tool calls + trimmed results
     thesis: Mapped[str] = mapped_column(Text, default="")
     regime: Mapped[str] = mapped_column(String(128), default="")
+    tactic: Mapped[str] = mapped_column(String(32), default="")           # 2026-12-10: which playbook tactic the plan used (scorecard key)
     plan_json: Mapped[str] = mapped_column(Text, default="{}")
     rails_json: Mapped[str] = mapped_column(Text, default="[]")    # per-order verdicts
     status: Mapped[str] = mapped_column(String(16), default="proposed")  # proposed|executed|partial|vetoed|no_action|error|dry
@@ -130,8 +132,27 @@ def get_scot_engine(path: str | None = None):
         p.parent.mkdir(parents=True, exist_ok=True)
         _engine = create_engine(f"sqlite:///{p}", echo=False, connect_args={"check_same_thread": False})
         ScotBase.metadata.create_all(_engine)
+        _ensure_columns(_engine)
         _Session = sessionmaker(bind=_engine, expire_on_commit=False)
     return _engine
+
+
+def _ensure_columns(engine) -> None:
+    """Additive migration: columns added to a model after the table existed are created with ALTER TABLE
+    (SQLite has no create_all upgrade). 2026-12-10: Decision.tactic, Snapshot.spy."""
+    from sqlalchemy import text as _text
+    with engine.begin() as conn:
+        for table in ScotBase.metadata.sorted_tables:
+            have = {row[1] for row in conn.execute(_text(f"PRAGMA table_info({table.name})"))}
+            for col in table.columns:
+                if col.name in have:
+                    continue
+                typ = col.type.compile(engine.dialect)
+                default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
+                ddl = f"ALTER TABLE {table.name} ADD COLUMN {col.name} {typ}"
+                if default is not None:
+                    ddl += " DEFAULT " + (repr(default) if isinstance(default, str) else str(default))
+                conn.execute(_text(ddl))
 
 
 def reset_engine_for_tests(path: str) -> None:

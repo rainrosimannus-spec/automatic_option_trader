@@ -108,7 +108,12 @@ def test_perf_series_is_the_dashboard_style_return_chart():
     assert p["actual"] == [0.0, round((10300 / 10100 - 1) * 100, 2), round((9900 / 10100 - 1) * 100, 2)]
     assert p["target"][0] == 0.0 and 0.08 <= p["target"][2] <= 0.10         # 3 days of 12%/yr ≈ +0.093% (rounded to 2 dp)
     assert p["halt"] == round((10300 * 0.6 / 10100 - 1) * 100, 2)
-    assert perf_series([]) == {"labels": [], "actual": [], "target": [], "halt": None}
+    assert perf_series([]) == {"labels": [], "actual": [], "target": [], "halt": None, "spy": []}
+    assert p["spy"] == []                                                      # two-tuples → no benchmark line
+    # 2026-12-10: SPY line from the first day that recorded a level, as a return % (None where no level)
+    pts3 = [(datetime(2027, 1, 4, 20, 0), 10000.0, 0.0), (datetime(2027, 1, 5, 20, 0), 10100.0, 700.0),
+            (datetime(2027, 1, 6, 20, 0), 10200.0, 707.0)]
+    assert perf_series(pts3)["spy"] == [None, 0.0, 1.0]
 
 
 def test_scottish_page_renders_the_perf_chart_block():
