@@ -54,6 +54,26 @@ def _save(d: dict) -> None:
         pass
 
 
+_SUFFIX = re.compile(r"\b(inc|corp|corporation|co|company|ltd|llc|lp|llp|plc|holdings?|group|systems?|the|se|sa|ag|nv|as|a subsidiary of.*)\b\.?", re.I)
+_GENERIC = {"general", "central", "american", "america", "united", "national", "first", "philip", "international", "global", "new", "north", "south",
+            "pacific", "atlantic", "western", "eastern", "standard", "universal", "canadian", "royal", "capital", "advanced", "applied", "digital"}
+
+
+def _name_words(name: str) -> list[str]:
+    q = _SUFFIX.sub(" ", name)
+    return [w.lower() for w in re.sub(r"[^A-Za-z0-9&' ]", " ", q).split() if w]
+
+
+def names_match(query: list[str], result: list[str]) -> bool:
+    """A subsidiary carries the parent's first word (L3Harris Global Communications → L3Harris Technologies), but a
+    generic first word must match two words (General Atomics ≠ General Mills; Philip Yocom ≠ Philip Morris)."""
+    if not query or not result or query[0] != result[0]:
+        return False
+    if len(query[0]) >= 6 and query[0] not in _GENERIC:
+        return True
+    return len(query) >= 2 and len(result) >= 2 and query[1] == result[1]
+
+
 def _name_to_symbol(name: str, cache: dict) -> str:
     """Company name → NYSE/Nasdaq ticker via FMP name search, backing off word by word ("Lockheed Martin Rotary and
     Mission Systems" → "Lockheed Martin"). The first word of the result's name must match; cached (also misses)."""
@@ -66,17 +86,14 @@ def _name_to_symbol(name: str, cache: dict) -> str:
     try:
         from src.core.config import get_settings
         k = (get_settings().raw.get("fmp", {}) or {}).get("api_key", "")
-        q = re.sub(r"\b(inc|corp|corporation|co|company|ltd|llc|lp|plc|holdings?|group|systems?|the|a subsidiary of.*)\b\.?", " ", name, flags=re.I)
-        words = [w for w in re.sub(r"[^A-Za-z0-9&' ]", " ", q).split() if w]
-        first = words[0].lower() if words else ""
+        words = _name_words(name)
         for n in (4, 3, 2, 1):
             if len(words) < n or (n == 1 and len(words[0]) < 5):
                 continue
             rows = _get_json("https://financialmodelingprep.com/stable/search-name", {"query": " ".join(words[:n]), "limit": 8, "apikey": k}) or []
             for row in rows:
                 ex = str(row.get("exchange") or row.get("exchangeShortName") or "").upper()
-                nm = re.sub(r"[^a-z0-9 ]", "", str(row.get("name") or "").lower()).split()
-                if any(x in ex for x in ("NYSE", "NASDAQ", "AMEX")) and re.fullmatch(r"[A-Z]{1,5}", str(row.get("symbol") or "")) and nm and nm[0] == first:
+                if any(x in ex for x in ("NYSE", "NASDAQ", "AMEX")) and re.fullmatch(r"[A-Z]{1,5}", str(row.get("symbol") or "")) and names_match(words, _name_words(str(row.get("name") or ""))):
                     sym = row["symbol"].upper()
                     break
             if sym or rows:
@@ -243,7 +260,7 @@ def hsr_notices() -> list[Item]:
         acquirer, target = m.group(2).strip(), m.group(3).strip()
         tsym = _name_to_symbol(target, cache)
         if tsym:
-            out.append(_item("ftc_hsr", tsym, f"HSR early termination granted: {acquirer} / {target}", Verdict("hsr_clearance", +1, 0.6, True, "footprint", "merger clearance (target)"),
+            out.append(_item("ftc_hsr", tsym, f"HSR early termination granted: {acquirer} / {target}", Verdict("hsr_clearance", +1, 0.55, True, "footprint", "merger clearance (acquired party; often a unit seller → scored, not traded, until measured)"),
                              url="https://www.ftc.gov" + url, published=datetime.utcnow(), acquirer=acquirer))
     _save(st)
     return out

@@ -378,3 +378,15 @@ def test_hsr_and_trials_parsers(monkeypatch, tmp_path):
     monkeypatch.setattr(fp, "_get_json", lambda url, params=None, headers=None: study)
     out = fp.trial_status()
     assert out[0].symbol == "VRNA" and out[0].extra["verdict"].direction == -1 and out[0].extra["verdict"].confidence == 0.8
+
+
+def test_names_match_rejects_generic_first_word():
+    from src.rumor.footprints import _name_words, names_match
+    m = lambda a, b: names_match(_name_words(a), _name_words(b))
+    assert m("L3Harris Global Communications Inc.", "L3Harris Technologies, Inc.")
+    assert m("General Dynamics Land Systems Inc", "General Dynamics Corporation")
+    assert not m("General Atomics Aeronautical Systems Inc.", "General Mills, Inc.")
+    assert not m("Philip Yocom and Kiran Yocom", "Philip Morris International Inc.")
+    assert not m("Central Maine Power", "CBC Holdings")
+    assert m("The Boeing Co.", "The Boeing Company")
+    assert m("Novo Nordisk A/S", "Novo Nordisk A/S")
