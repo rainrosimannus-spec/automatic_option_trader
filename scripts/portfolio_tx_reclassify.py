@@ -4,6 +4,7 @@
 (4,100 shares at the strike, ¥36.9M) because the after-hours Tokyo quote came back NaN and slipped past
 the fail-closed guard. The shares never moved (IBKR 6,500 = DB 6,500); only the ledger row is wrong.
 
+    .venv/bin/python scripts/portfolio_tx_reclassify.py                   # = --id 1039 --expired
     .venv/bin/python scripts/portfolio_tx_reclassify.py --id 1039 --expired
     .venv/bin/python scripts/portfolio_tx_reclassify.py --id N --action put_expired
 """
@@ -22,6 +23,9 @@ def expired_label(action: str) -> str:
 
 
 def main(argv: list[str]) -> None:
+    if not argv:
+        argv = ["--id", "1039", "--expired"]      # the 2026-12-10 IBIDEN row; no arguments = fix that one
+        print("no arguments → relabelling row 1039 (IBIDEN 4062 calls expired 2026-12-10)")
     if "--id" not in argv:
         print(__doc__); return
     tx_id = int(argv[argv.index("--id") + 1])
