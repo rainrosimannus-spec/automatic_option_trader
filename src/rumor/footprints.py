@@ -55,6 +55,8 @@ def _save(d: dict) -> None:
 
 
 def _name_to_symbol(name: str, cache: dict) -> str:
+    """Company name → NYSE/Nasdaq ticker via FMP name search, backing off word by word ("Lockheed Martin Rotary and
+    Mission Systems" → "Lockheed Martin"). The first word of the result's name must match; cached (also misses)."""
     key = re.sub(r"[^a-z0-9 ]", "", name.lower())[:60]
     if not key:
         return ""
@@ -64,14 +66,20 @@ def _name_to_symbol(name: str, cache: dict) -> str:
     try:
         from src.core.config import get_settings
         k = (get_settings().raw.get("fmp", {}) or {}).get("api_key", "")
-        q = re.sub(r"\b(inc|corp|corporation|co|company|ltd|llc|lp|plc|holdings?|group|the|a subsidiary of.*)\b\.?", "", name, flags=re.I).strip(" ,.")[:60]
-        rows = _get_json("https://financialmodelingprep.com/stable/search-name", {"query": q, "limit": 5, "apikey": k}) or []
-        first = re.sub(r"[^a-z0-9 ]", "", q.lower()).split()[:1]
-        for row in rows:
-            ex = str(row.get("exchange") or row.get("exchangeShortName") or "").upper()
-            nm = re.sub(r"[^a-z0-9 ]", "", str(row.get("name") or "").lower()).split()
-            if any(x in ex for x in ("NYSE", "NASDAQ", "AMEX")) and re.fullmatch(r"[A-Z]{1,5}", str(row.get("symbol") or "")) and first and nm and nm[0] == first[0]:
-                sym = row["symbol"].upper()
+        q = re.sub(r"\b(inc|corp|corporation|co|company|ltd|llc|lp|plc|holdings?|group|systems?|the|a subsidiary of.*)\b\.?", " ", name, flags=re.I)
+        words = [w for w in re.sub(r"[^A-Za-z0-9&' ]", " ", q).split() if w]
+        first = words[0].lower() if words else ""
+        for n in (4, 3, 2, 1):
+            if len(words) < n or (n == 1 and len(words[0]) < 5):
+                continue
+            rows = _get_json("https://financialmodelingprep.com/stable/search-name", {"query": " ".join(words[:n]), "limit": 8, "apikey": k}) or []
+            for row in rows:
+                ex = str(row.get("exchange") or row.get("exchangeShortName") or "").upper()
+                nm = re.sub(r"[^a-z0-9 ]", "", str(row.get("name") or "").lower()).split()
+                if any(x in ex for x in ("NYSE", "NASDAQ", "AMEX")) and re.fullmatch(r"[A-Z]{1,5}", str(row.get("symbol") or "")) and nm and nm[0] == first:
+                    sym = row["symbol"].upper()
+                    break
+            if sym or rows:
                 break
     except Exception:
         pass
