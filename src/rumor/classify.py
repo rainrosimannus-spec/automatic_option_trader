@@ -20,6 +20,9 @@ CLASSES: dict[str, int] = {
     "analyst_up": +1, "analyst_down": -1, "insider_buy": +1, "short_report": -1, "index_add": +1, "buyback": +1,
     "offering": -1, "bankruptcy": -1, "contract": +1, "earnings_beat": +1, "earnings_miss": -1, "exec_change": 0,
     "halt_news": 0, "other": 0,
+    # footprints (src/rumor/footprints.py) — records and prints that precede the press release
+    "flow_calls": +1, "flow_puts": -1, "gov_contract": +1, "trial_terminated": -1, "hsr_clearance": +1, "short_pressure": -1,
+    "halt_reopen": 0, "odds_jump": 0,
 }
 
 _R = [
@@ -56,6 +59,8 @@ class Verdict:
 
 def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = None) -> Verdict:
     extra = extra or {}
+    if isinstance(extra.get("verdict"), Verdict):
+        return extra["verdict"]                                   # footprint sources arrive pre-judged
     if source == "fmp_grades":
         act = (extra.get("action") or "").lower()
         if act in ("upgrade",):

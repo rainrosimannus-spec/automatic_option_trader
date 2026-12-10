@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from datetime import datetime
 import socket
 import time
 from dataclasses import dataclass
@@ -152,12 +153,61 @@ class Quotes:
         return Q()
 
     def quote(self, symbol: str) -> Q:
-        self.ensure()
-        if self.connected():
-            q = self._ib_quote(symbol)
-            if q.ok:
-                return q
+        """FMP first: both IBKR logins serve only DELAYED US stock data to the API (probe 2026-12-10, mdt 1 = NaN), while FMP's
+        quote is real-time. The IBKR link stays for scanners and live OPRA option volumes."""
+        if self.cfg.use_ibkr_stock_quotes:
+            self.ensure()
+            if self.connected():
+                q = self._ib_quote(symbol)
+                if q.ok:
+                    return q
         return self._fmp_quote(symbol)
+
+    def fmp_full_quote(self, symbol: str) -> Optional[dict]:
+        try:
+            from src.core.config import get_settings
+            key = (get_settings().raw.get("fmp", {}) or {}).get("api_key", "")
+            r = requests.get("https://financialmodelingprep.com/stable/quote", params={"symbol": symbol, "apikey": key}, timeout=6)
+            rows = r.json() if r.status_code == 200 else []
+            return rows[0] if rows else None
+        except Exception:
+            return None
+
+    def option_volume_split(self, symbol: str, wait: float = 3.0) -> tuple[Optional[float], Optional[float]]:
+        """Live call vs put volume on the front expiry, strikes within ±8% of spot (OPRA is live on the options login)."""
+        if not self.connected():
+            return None, None
+        try:
+            from ib_insync import Option, Stock
+            fq = self.fmp_full_quote(symbol)
+            spot = float((fq or {}).get("price") or 0)
+            if spot <= 0:
+                return None, None
+            with self.lock:
+                c = Stock(symbol, "SMART", "USD")
+                if not self.ib.qualifyContracts(c):
+                    return None, None
+                params = [p for p in self.ib.reqSecDefOptParams(c.symbol, "", c.secType, c.conId) if p.exchange == "SMART"]
+                if not params:
+                    return None, None
+                p = params[0]
+                today = datetime.utcnow().strftime("%Y%m%d")
+                exps = sorted(e for e in p.expirations if e >= today)
+                if not exps:
+                    return None, None
+                strikes = [s for s in sorted(p.strikes) if abs(s - spot) / spot <= 0.08][:14]
+                opts = [Option(symbol, exps[0], s, r, "SMART", tradingClass=p.tradingClass) for s in strikes for r in ("C", "P")]
+                opts = [o for o in self.ib.qualifyContracts(*opts) if o.conId]
+                tks = [self.ib.reqMktData(o, "", False, False) for o in opts]
+                self.ib.sleep(wait)
+                cv = sum((t.volume or 0) for o, t in zip(opts, tks) if o.right == "C" and t.volume == t.volume)
+                pv = sum((t.volume or 0) for o, t in zip(opts, tks) if o.right == "P" and t.volume == t.volume)
+                for o in opts:
+                    self.ib.cancelMktData(o)
+            return float(cv), float(pv)
+        except Exception as e:
+            log.debug("rumor_option_split_failed", symbol=symbol, error=str(e)[:160])
+            return None, None
 
     # ── IBKR scanners as a public signal source ──────────────────────────
     def scanner(self, code: str, location: str = "STK.US.MAJOR", n: int = 25) -> list[dict]:

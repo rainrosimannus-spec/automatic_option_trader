@@ -27,6 +27,8 @@ class RumorConfig(BaseModel):
     quotes_host: str = "127.0.0.1"
     quotes_port: int = 4002                  # read-only quotes from the options gateway (company's market data)
     quotes_client_id: int = 23               # 22 = Scottish quotes, 33/34 = probes
+    use_ibkr_stock_quotes: bool = False      # both logins serve only delayed US stock data to the API (2026-12-10); FMP is real-time
+    footprints_fast_min: int = 5             # option flow + halt reopens cadence inside the session
     db_path: str = "data/rumor.db"
     log_file: str = "rumor.log"
     dry_run: bool = True

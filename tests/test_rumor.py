@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from src.rumor import db as rdb
-from src.rumor.classify import CLASSES, by_rules
+from src.rumor.classify import CLASSES, Verdict, by_rules
 from src.rumor.config import RumorConfig
 from src.rumor.impact import PRIORS, expected_edge_bp, realized_moves, refit_class_stats
 from src.rumor.quotes import Q
@@ -307,3 +307,70 @@ def test_acquirer_side_detection():
     assert acquirer_side("Bristol Myers Squibb to Acquire Halia Therapeutics", "Bristol-Myers Squibb Company")
     assert not acquirer_side("Bristol Myers Squibb to Acquire Halia Therapeutics", "Halia Therapeutics")
     assert not acquirer_side("Halia Therapeutics to be acquired by Bristol Myers for $45 per share", "Halia Therapeutics")
+
+
+# ── footprints ────────────────────────────────────────────────────────────────
+def test_defense_article_parser():
+    from src.rumor.footprints import parse_defense_article
+    txt = ("<p>General Atomics Aeronautical Systems Inc., Poway, California, has been awarded a not-to-exceed $82,432,888 cost-plus-fixed-fee contract. "
+           "Lockheed Martin Corp., Fort Worth, Texas, is awarded a $1,200,000,000 modification. Raytheon Co., Tucson, Arizona, was awarded an $8,500,000 firm-fixed-price contract.</p>")
+    got = parse_defense_article(txt)
+    assert [(n, v) for n, v in got] == [("General Atomics Aeronautical Systems Inc.", 82432888.0), ("Lockheed Martin Corp.", 1.2e9), ("Raytheon Co.", 8.5e6)]
+
+
+def test_footprint_verdict_passes_through_and_ages(fresh_db, monkeypatch):
+    import src.rumor.trader as tr
+    from src.rumor.footprints import _item
+    monkeypatch.setattr(tr, "quote_facts", lambda sym: {"price": 50.0, "market_cap": 5e9, "avg_volume": 3e6, "exchange": "NYSE"})
+    eng = _engine()
+    it = _item("defense", "LMT", "DoD contract award $1,200M (LMT)", Verdict("gov_contract", +1, 0.8, True, "footprint", "x"), published=datetime.utcnow() - timedelta(hours=14))
+    r = eng.poll([it])
+    assert r["stored"] == 1
+    with rdb.rum_session() as s:
+        from sqlalchemy import select
+        sig = s.scalars(select(rdb.Signal)).first()
+        assert sig.klass == "gov_contract" and sig.classifier == "footprint" and sig.in_universe
+        sig.seen_at = datetime.utcnow() - timedelta(hours=14)                        # seen yesterday evening
+        s.flush()
+        assert [c.symbol for c in eng.candidates(s)] == ["LMT"]                      # still actionable (18 h window)
+        sig.klass = "takeover"
+        s.flush()
+        assert eng.candidates(s) == []                                                # a headline that old is not
+
+
+def test_flow_scan_needs_baseline_and_rth(monkeypatch, tmp_path):
+    import src.rumor.footprints as fp
+    monkeypatch.setattr(fp, "_STATE", tmp_path / "fp.json")
+    class FakeQ:
+        def connected(self): return True
+        def scanner(self, code, n=50): return [{"rank": i, "symbol": s} for i, s in enumerate(["NVDA", "ACME", "BETA"])]
+        def option_volume_split(self, sym): return (9000.0, 1000.0) if sym == "ACME" else (1000.0, 9000.0)
+    rth = datetime(2026, 12, 9, 11, 0, tzinfo=fp.ET)
+    class FD(datetime):
+        @classmethod
+        def now(cls, tz=None): return rth if tz else rth.replace(tzinfo=None)
+    monkeypatch.setattr(fp, "datetime", FD)
+    for _ in range(29):
+        assert fp.flow_scan(FakeQ()) == []                                            # baseline building
+    out = fp.flow_scan(FakeQ())
+    assert out == []                                                                  # all three listed in 100% of scans → not rare
+    st = fp._load(); st["flow_baseline"]["seen"]["ACME"] = 2; st["flow_baseline"]["seen"]["BETA"] = 1; fp._save(st)
+    out = fp.flow_scan(FakeQ())
+    kinds = {i.symbol: i.extra["verdict"].klass for i in out}
+    assert kinds == {"ACME": "flow_calls", "BETA": "flow_puts"} and all(i.extra["verdict"].by == "footprint" for i in out)
+
+
+def test_hsr_and_trials_parsers(monkeypatch, tmp_path):
+    import src.rumor.footprints as fp
+    monkeypatch.setattr(fp, "_STATE", tmp_path / "fp.json")
+    monkeypatch.setattr(fp, "_name_to_symbol", lambda name, cache: {"Chevron Corporation": "CVX", "Verona Pharma, Inc.": "VRNA"}.get(name, ""))
+    page = '<h3 class="node-title"><a href="/legal-library/browse/early-termination-notices/20270239" hreflang="en">20270239: Hess Midstream LP; Chevron Corporation</a></h3>'
+    monkeypatch.setattr(fp, "_get_text", lambda url, params=None, headers=None: page)
+    out = fp.hsr_notices()
+    assert len(out) == 1 and out[0].symbol == "CVX" and out[0].extra["verdict"].klass == "hsr_clearance"
+    assert fp.hsr_notices() == []                                                     # deduped
+    study = {"studies": [{"protocolSection": {"identificationModule": {"nctId": "NCT1", "briefTitle": "Phase 3 of X"}, "statusModule": {"overallStatus": "TERMINATED", "whyStopped": "Lack of efficacy at interim analysis"},
+                                              "sponsorCollaboratorsModule": {"leadSponsor": {"name": "Verona Pharma, Inc."}}}}]}
+    monkeypatch.setattr(fp, "_get_json", lambda url, params=None, headers=None: study)
+    out = fp.trial_status()
+    assert out[0].symbol == "VRNA" and out[0].extra["verdict"].direction == -1 and out[0].extra["verdict"].confidence == 0.8

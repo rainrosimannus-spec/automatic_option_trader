@@ -26,6 +26,9 @@ from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_tex
 log = get_logger(__name__)
 ET = pytz.timezone("US/Eastern")
 NOISY_SOURCES = {"finnhub_general", "seekingalpha", "wire_prn", "wire_bw", "wire_gnw", "fmp_news"}   # LLM only when a symbol is known
+# footprints are actionable longer than a headline: a 17:00 ET contract list trades at the next 04:00 ET open
+MAX_AGE_MIN = {"gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_clearance": 26 * 60, "short_pressure": 26 * 60, "odds_jump": 6 * 60,
+               "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30}
 
 
 def now_et() -> datetime:
@@ -141,7 +144,7 @@ class RumorEngine:
             self._seen[key] = now
             new += 1
             v = by_rules(it.title, it.text, it.source, it.extra)
-            if (v.klass == "other" or v.confidence < 0.6) and self.cfg.classify_with_llm and self.llm is not None and llm_used < self.cfg.max_llm_items_per_poll \
+            if v.by != "footprint" and (v.klass == "other" or v.confidence < 0.6) and self.cfg.classify_with_llm and self.llm is not None and llm_used < self.cfg.max_llm_items_per_poll \
                     and sym and not is_etf_like(sym) and (it.source not in NOISY_SOURCES or v.klass != "other"):
                 lv = by_llm(self.llm, self.cfg.classifier_model, sym, it.title, it.text, it.source)
                 llm_used += 1
@@ -176,12 +179,16 @@ class RumorEngine:
 
     # ── 2. select ─────────────────────────────────────────────────────────
     def candidates(self, s) -> list[rdb.Signal]:
-        cutoff = datetime.utcnow() - timedelta(minutes=self.cfg.signal_max_age_min)
+        now = datetime.utcnow()
+        widest = now - timedelta(minutes=max([self.cfg.signal_max_age_min, *MAX_AGE_MIN.values()]))
         rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.in_universe.is_(True), rdb.Signal.direction != 0, rdb.Signal.is_new.is_(True),
                                                         rdb.Signal.confidence >= 0.6, rdb.Signal.traded.is_(False),
-                                                        rdb.Signal.seen_at >= cutoff)).all())
+                                                        rdb.Signal.seen_at >= widest)).all())
         stats = self.stats(s)
-        rows = [r for r in rows if r.published_at is None or r.published_at >= cutoff]
+        def fresh(r):
+            cutoff = now - timedelta(minutes=MAX_AGE_MIN.get(r.klass, self.cfg.signal_max_age_min))
+            return r.seen_at >= cutoff and (r.published_at is None or r.published_at >= cutoff)
+        rows = [r for r in rows if fresh(r)]
         rows = [r for r in rows if (r.direction > 0 or self.cfg.dry_run or self.cfg.rails.allow_short)]
         rows.sort(key=lambda r: -expected_edge_bp(r.klass, r.confidence, stats, 0.0))
         return rows

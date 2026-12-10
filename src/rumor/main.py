@@ -91,6 +91,21 @@ def main() -> int:
             engine.poll(items)
     sched.add_job(safe(slow_poll, "slow_poll"), "interval", minutes=15, id="slow_poll", name="Prediction markets", max_instances=1)
 
+    from src.rumor.footprints import fast_footprints, slow_footprints
+
+    def fp_fast():
+        if engine.market_session(now_et()) in ("pre", "rth"):
+            items = fast_footprints(quotes, quotes.fmp_full_quote)
+            if items:
+                engine.poll(items)
+    sched.add_job(safe(fp_fast, "footprints_fast"), "interval", minutes=cfg.footprints_fast_min, id="fp_fast", name="Footprints: option flow + halt reopens", max_instances=1)
+
+    def fp_slow():
+        items = slow_footprints(quotes.fmp_full_quote)
+        if items:
+            engine.poll(items)
+    sched.add_job(safe(fp_slow, "footprints_slow"), "interval", minutes=60, id="fp_slow", name="Footprints: DoD contracts, trials, HSR, short volume, odds", max_instances=1, next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=90))
+
     def flatten():
         n = engine.flatten_all("eod")
         with rdb.rum_session() as s:

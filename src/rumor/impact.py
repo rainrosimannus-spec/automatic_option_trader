@@ -40,6 +40,15 @@ PRIORS: dict[str, dict] = {
     "exec_change":   {"hit_rate_30m": 0.50, "mean_abs_30m": 200, "mean_signed_30m": 0,   "p_target": 0.25, "half_life_min": 60},
     "halt_news":     {"hit_rate_30m": 0.50, "mean_abs_30m": 900, "mean_signed_30m": 0,   "p_target": 0.40, "half_life_min": 60},
     "other":         {"hit_rate_30m": 0.50, "mean_abs_30m": 80,  "mean_signed_30m": 0,   "p_target": 0.20, "half_life_min": 30},
+    # footprints: priors deliberately let them trade on paper so the dry run measures them; refit at n ≥ 20
+    "flow_calls":    {"hit_rate_30m": 0.58, "mean_abs_30m": 250, "mean_signed_30m": 45,  "p_target": 0.45, "half_life_min": 240},
+    "flow_puts":     {"hit_rate_30m": 0.58, "mean_abs_30m": 250, "mean_signed_30m": 45,  "p_target": 0.45, "half_life_min": 240},
+    "gov_contract":  {"hit_rate_30m": 0.56, "mean_abs_30m": 200, "mean_signed_30m": 40,  "p_target": 0.40, "half_life_min": 240},
+    "trial_terminated": {"hit_rate_30m": 0.62, "mean_abs_30m": 600, "mean_signed_30m": 80, "p_target": 0.45, "half_life_min": 240},
+    "hsr_clearance": {"hit_rate_30m": 0.56, "mean_abs_30m": 150, "mean_signed_30m": 40,  "p_target": 0.40, "half_life_min": 240},
+    "short_pressure": {"hit_rate_30m": 0.50, "mean_abs_30m": 200, "mean_signed_30m": 0,  "p_target": 0.30, "half_life_min": 240},
+    "halt_reopen":   {"hit_rate_30m": 0.58, "mean_abs_30m": 900, "mean_signed_30m": 80,  "p_target": 0.50, "half_life_min": 60},
+    "odds_jump":     {"hit_rate_30m": 0.55, "mean_abs_30m": 200, "mean_signed_30m": 30,  "p_target": 0.35, "half_life_min": 240},
 }
 MIN_N_LIVE = 20
 
