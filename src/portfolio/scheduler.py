@@ -7,6 +7,7 @@ job_portfolio_health_check() is the only place that reconnects.
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from datetime import datetime
@@ -2204,6 +2205,50 @@ def _send_monthly_screen_alert(
     alert._send("\n".join(lines), priority="high", tags="clipboard")
 
 
+def _first_finite_price(*vals) -> float:
+    """First value that is a real, positive number. NaN is TRUTHY in Python and compares False against
+    everything, so `ticker.last or ticker.close or 0` returned NaN when IBKR had no quote — and NaN then
+    slipped past both the `<= 0` fail-closed guard and the `< strike` test. 0.0 when nothing usable."""
+    for v in vals:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(f) and f > 0:
+            return f
+    return 0.0
+
+
+def _settlement_stock_price(ib, contract) -> float:
+    """Stock price used to classify a zero-priced option close as expired (stock below strike) or
+    assigned (at/above). Snapshot last/close first; when that is NaN — Tokyo/OSE after hours has no
+    streaming entitlement (Error 354), which on 2026-12-10 booked 41 expired IBIDEN 9000 calls as an
+    assignment of 4,100 shares at the strike — fall back to the last regular-hours daily close.
+    0.0 when neither is usable, so the caller keeps failing closed."""
+    px = 0.0
+    try:
+        ticker = ib.reqMktData(contract, "", False, False)
+        ib.sleep(2)
+        px = _first_finite_price(getattr(ticker, "last", None), getattr(ticker, "close", None))
+        try:
+            ib.cancelMktData(contract)
+        except Exception:
+            pass
+    except Exception:
+        px = 0.0
+    if px > 0:
+        return px
+    try:
+        bars = ib.reqHistoricalData(contract, "", "5 D", "1 day", "TRADES", useRTH=True, formatDate=1)
+        for b in reversed(bars or []):
+            px = _first_finite_price(getattr(b, "close", None))
+            if px > 0:
+                return px
+    except Exception:
+        pass
+    return 0.0
+
+
 def job_portfolio_sync_trades(cfg: PortfolioConfig):
     """
     Sync IBKR executions into PortfolioTransaction for watchlist symbols.
@@ -2371,13 +2416,9 @@ def job_portfolio_sync_trades(cfg: PortfolioConfig):
                             # Price ~0 means either assigned (ITM) or expired (OTM)
                             # Check current stock price vs strike to distinguish
                             try:
-                                from ib_insync import Stock
                                 stock_contract = _broker_stock(symbol, wl.exchange or "SMART", wl.currency or "USD")
                                 ib.qualifyContracts(stock_contract)
-                                ticker = ib.reqMktData(stock_contract, "", False, False)
-                                ib.sleep(2)
-                                stock_price = ticker.last or ticker.close or 0
-                                ib.cancelMktData(stock_contract)
+                                stock_price = _settlement_stock_price(ib, stock_contract)
                             except Exception:
                                 stock_price = 0
 
@@ -2413,13 +2454,9 @@ def job_portfolio_sync_trades(cfg: PortfolioConfig):
                         # Buying back a call — check if expired, assigned, or genuine close
                         if price <= 0.01:
                             try:
-                                from ib_insync import Stock
                                 stock_contract = _broker_stock(symbol, wl.exchange or "SMART", wl.currency or "USD")
                                 ib.qualifyContracts(stock_contract)
-                                ticker = ib.reqMktData(stock_contract, "", False, False)
-                                ib.sleep(2)
-                                stock_price = ticker.last or ticker.close or 0
-                                ib.cancelMktData(stock_contract)
+                                stock_price = _settlement_stock_price(ib, stock_contract)
                             except Exception:
                                 stock_price = 0
 
