@@ -317,7 +317,7 @@ def odds_jumps(min_jump: float = 0.10) -> list[Item]:
         p = it.extra.get("p_yes")
         if p is None:
             continue
-        key = it.url + "|" + it.title[:60]
+        key = it.extra.get("market_id") or (it.url + "|" + it.title)      # per market: sibling markets share url and title prefix
         prev = last.get(key)
         last[key] = p
         if prev is None or abs(p - prev) < min_jump:

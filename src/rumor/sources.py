@@ -274,7 +274,7 @@ def polymarket(query: str = "acquisition") -> list[Item]:
             except Exception:
                 pass
             out.append(Item("polymarket", "", title, "", f"https://polymarket.com/event/{ev.get('slug','')}", _utc(m.get("startDate")),
-                            {"p_yes": price, "liquidity": m.get("liquidity"), "end": m.get("endDate")}))
+                            {"p_yes": price, "liquidity": m.get("liquidity"), "end": m.get("endDate"), "market_id": str(m.get("id") or m.get("conditionId") or "")}))
     return out
 
 
