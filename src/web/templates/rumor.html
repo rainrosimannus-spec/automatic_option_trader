@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}Rumor{% endblock %}
+{% block nav_rumor %}bg-gray-800 text-amber-400{% endblock %}
+{% block m_nav_rumor %}bg-gray-800 text-amber-400{% endblock %}
+{% block content %}
+<div class="space-y-5">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-2xl font-bold">📡 Rumor</h1>
+      <div class="text-xs text-gray-400">public-catalyst day trader · {{ "DRY RUN (paper fills on real quotes)" if cfg.dry_run else "LIVE on " ~ cfg.account }} ·
+        {% if armed %}<span class="text-emerald-400">armed</span>{% else %}<span class="text-amber-400">disarmed (rumor.enabled in settings.yaml)</span>{% endif %}
+        · entries {{ cfg.entry_start_et }}–{{ cfg.entry_end_et }} ET · flat by {{ cfg.flat_by_et }} ET · {{ cfg.rails.max_concurrent }} slots · target +{{ "%.1f"|format(cfg.target_net_pct*100) }}% net then trail {{ "%.1f"|format(cfg.trail_pct*100) }}%</div>
+    </div>
+    <div class="flex gap-2 text-sm">
+      {% if state.get("paused") == "1" %}
+        <form method="post" action="/rumor/resume"><button class="px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-600">Resume</button></form>
+      {% else %}
+        <form method="post" action="/rumor/pause"><button class="px-3 py-1.5 rounded bg-gray-700 hover:bg-gray-600">Pause new bets</button></form>
+      {% endif %}
+      <form method="post" action="/rumor/flatten"><button class="px-3 py-1.5 rounded bg-red-800 hover:bg-red-700" {% if state.get("request_flatten") == "1" %}disabled{% endif %}>{{ "Flattening…" if state.get("request_flatten") == "1" else "Flatten now" }}</button></form>
+    </div>
+  </div>
+
+  {% if error is defined %}<div class="bg-red-900/40 border border-red-700 rounded p-3 text-sm">{{ error }}</div>{% endif %}
+
+  <div class="grid grid-cols-2 md:grid-cols-6 gap-3 text-sm">
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">NLV {{ "(paper)" if cfg.dry_run }}</div><div class="text-xl font-semibold">${{ "%.0f"|format(nlv) }}</div><div class="text-xs text-gray-500">since start {{ "%+.2f"|format(ret_total*100) }}%</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">today vs ${{ "%.0f"|format(day0) }}</div><div class="text-xl font-semibold {{ 'text-red-400' if ret_day < -0.02 else '' }}">{{ "%+.2f"|format(ret_day*100) }}%</div><div class="text-xs text-gray-500">{% if halted_today %}<span class="text-red-400">daily loss halt active</span>{% else %}halt at −{{ (cfg.rails.daily_loss_halt_pct*100)|round(1) }}%{% endif %}</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">closed bets</div><div class="text-xl font-semibold">{{ n_closed }}</div><div class="text-xs text-gray-500">{{ wins }} wins · {{ "%.0f"|format(100*wins/n_closed if n_closed else 0) }}% hit</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">realised P&L</div><div class="text-xl font-semibold {{ 'text-emerald-400' if pnl_total > 0 else ('text-red-400' if pnl_total < 0 else '') }}">${{ "%+.2f"|format(pnl_total) }}</div><div class="text-xs text-gray-500">fees ${{ "%.2f"|format(fees_total) }} · today {{ "%+.2f"|format(pnl_today) }} ({{ n_today }})</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">signals</div><div class="text-xl font-semibold">{{ n_signals_24h }}</div><div class="text-xs text-gray-500">classified in 24 h · {{ n_signals_total }} total</div></div>
+    <div class="bg-gray-800 rounded p-3"><div class="text-gray-400 text-xs">state</div><div class="text-xl font-semibold {% if last and last.state == 'ok' %}text-emerald-400{% elif last %}text-amber-400{% else %}text-gray-400{% endif %}">{{ last.state if last else "n/a" }}</div><div class="text-xs text-gray-500">{% if last %}{{ last.ts.strftime("%m-%d %H:%M") }} UTC{% else %}no snapshot yet{% endif %}{% if state.get("paused") == "1" %} · <span class="text-amber-400">paused</span>{% endif %}</div></div>
+  </div>
+
+  {% if perf and perf.labels|length > 1 %}
+  <div class="bg-gray-800 rounded p-3">
+    <div class="text-sm font-semibold text-gray-200 mb-2">Return % <span class="text-xs text-gray-500 font-normal">· daily close of the snapshots from {{ perf.labels[0] }}</span></div>
+    <div style="height: 220px;"><canvas id="rumorPerfChart"></canvas></div>
+  </div>
+  <script>
+  document.addEventListener('DOMContentLoaded', function() {
+    const ctx = document.getElementById('rumorPerfChart'); if (!ctx || typeof Chart === 'undefined') return;
+    const labels = {{ perf.labels | tojson }}; const actual = {{ perf.actual | tojson }};
+    new Chart(ctx, { type: 'line', data: { labels: labels.map(d => d.slice(5).replace('-', '/')), datasets: [
+      { label: 'NLV return', data: actual, borderColor: '#34d399', backgroundColor: 'rgba(52,211,153,0.08)', fill: true, borderWidth: 2, tension: 0.3, pointRadius: 0 } ] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
+        scales: { x: { grid: { color: 'rgba(75,85,99,0.2)' }, ticks: { color: '#6b7280', maxTicksLimit: 12 } },
+                  y: { grid: { color: 'rgba(75,85,99,0.2)' }, ticks: { color: '#6b7280', callback: v => v.toFixed(1) + '%' } } } } });
+  });
+  </script>
+  {% endif %}
+
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="bg-gray-800 rounded p-3">
+      <h2 class="font-semibold mb-2">Open bets <span class="text-xs text-gray-500">— exit stack: limit at target, then trailing {{ "%.1f"|format(cfg.trail_pct*100) }}%, disaster stop −{{ "%.1f"|format(cfg.rails.disaster_stop_pct*100) }}%, flat at {{ cfg.flat_by_et }} ET</span></h2>
+      {% if open_bets %}
+      <table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">since</th><th class="text-left">bet</th><th class="text-right">entry</th><th class="text-right">target</th><th class="text-right">high water</th><th class="text-left">trail</th></tr>
+        {% for b in open_bets %}<tr class="border-t border-gray-700 align-top"><td class="whitespace-nowrap">{{ b.entry_time.strftime("%H:%M") if b.entry_time }}</td>
+          <td>{{ b.side }} {{ b.quantity }} <b>{{ b.symbol }}</b> <span class="text-amber-300">{{ b.klass }}</span><div class="text-gray-500">{{ b.note[:110] }}</div></td>
+          <td class="text-right">{{ "%.2f"|format(b.entry_price) }}</td><td class="text-right">{{ "%.2f"|format(b.target_price) }}</td><td class="text-right">{{ "%.2f"|format(b.high_water) }}</td>
+          <td>{% if b.trail_armed %}<span class="text-emerald-400">armed @ {{ "%.2f"|format(b.trail_stop) }}</span>{% else %}<span class="text-gray-500">waiting for target</span>{% endif %}</td></tr>{% endfor %}
+      </table>{% else %}<div class="text-sm text-gray-500">flat</div>{% endif %}
+    </div>
+    <div class="bg-gray-800 rounded p-3">
+      <h2 class="font-semibold mb-2">Today's pool <span class="text-xs text-gray-500">— classified signals in the liquid universe (36 h), best expected edge first; a bet fires on the first {{ cfg.trigger_bp|int }} bp move in the signal's direction</span></h2>
+      {% if signals %}
+      <div class="max-h-80 overflow-y-auto"><table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">seen</th><th class="text-left">signal</th><th class="text-right">conf</th><th class="text-right">edge bp</th><th class="text-left">30 min</th></tr>
+        {% for g in signals %}<tr class="border-t border-gray-700 align-top"><td class="whitespace-nowrap">{{ g.seen_at.strftime("%m-%d %H:%M") }}</td>
+          <td><b>{{ g.symbol }}</b> <span class="{{ 'text-emerald-400' if g.direction > 0 else 'text-red-400' }}">{{ "▲" if g.direction > 0 else "▼" }}</span> <span class="text-amber-300">{{ g.klass }}</span> <span class="text-gray-500">[{{ g.source }}{% if g.traded %} · traded{% endif %}]</span><div class="text-gray-400">{{ g.title[:120] }}</div></td>
+          <td class="text-right">{{ "%.2f"|format(g.confidence) }}</td><td class="text-right">{{ "%.0f"|format(g.score) }}</td>
+          <td>{% if g.move_30m is not none %}<span class="{{ 'text-emerald-400' if g.move_30m > 0 else 'text-red-400' }}">{{ "%+.0f"|format(g.move_30m) }} bp</span>{% else %}<span class="text-gray-600">pending</span>{% endif %}</td></tr>{% endfor %}
+      </table></div>{% else %}<div class="text-sm text-gray-500">no classified signals in the universe yet</div>{% endif %}
+    </div>
+  </div>
+
+  <div class="grid md:grid-cols-2 gap-4">
+    <div class="bg-gray-800 rounded p-3">
+      <h2 class="font-semibold mb-2">Reality check by catalyst class <span class="text-xs text-gray-500">— realised P&L of closed bets (fees in)</span></h2>
+      {% if by_class %}
+      <table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">class</th><th class="text-right">bets</th><th class="text-right">hit</th><th class="text-right">P&L</th><th class="text-right">fees</th></tr>
+        {% for r in by_class %}<tr class="border-t border-gray-700"><td>{{ r.klass }}</td><td class="text-right">{{ r.n }}</td><td class="text-right">{{ "%.0f"|format(r.hit*100) }}%</td><td class="text-right {{ 'text-emerald-400' if r.pnl > 0 else ('text-red-400' if r.pnl < 0 else '') }}">${{ "%+.2f"|format(r.pnl) }}</td><td class="text-right">${{ "%.2f"|format(r.fees) }}</td></tr>{% endfor %}
+      </table>{% else %}<div class="text-sm text-gray-500">no closed bets yet</div>{% endif %}
+      <h2 class="font-semibold mt-4 mb-2">Impact vector <span class="text-xs text-gray-500">— expected signed move at 30 min (bp), hit rate, chance of +50 bp; "prior" = literature until 20 scored signals, then fitted from what the detector saw</span></h2>
+      {% if stats %}
+      <div class="max-h-64 overflow-y-auto"><table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">class</th><th class="text-right">n</th><th class="text-right">signed 30m</th><th class="text-right">|move| 30m</th><th class="text-right">hit</th><th class="text-right">P(+50bp)</th><th class="text-left">source</th></tr>
+        {% for st in stats %}<tr class="border-t border-gray-700"><td>{{ st.klass }}</td><td class="text-right">{{ st.n }}</td><td class="text-right">{{ "%+.0f"|format(st.mean_signed_30m) }}</td><td class="text-right">{{ "%.0f"|format(st.mean_abs_30m) }}</td><td class="text-right">{{ "%.0f"|format(st.hit_rate_30m*100) }}%</td><td class="text-right">{{ "%.0f"|format(st.p_target*100) }}%</td><td class="{{ 'text-emerald-400' if st.source == 'live' else 'text-gray-500' }}">{{ st.source }}</td></tr>{% endfor %}
+      </table></div>{% else %}<div class="text-sm text-gray-500">not fitted yet</div>{% endif %}
+    </div>
+    <div class="bg-gray-800 rounded p-3">
+      <h2 class="font-semibold mb-2">Closed bets</h2>
+      {% if closed %}
+      <div class="max-h-[32rem] overflow-y-auto"><table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">day</th><th class="text-left">bet</th><th class="text-right">in → out</th><th class="text-left">exit</th><th class="text-right">net</th></tr>
+        {% for b in closed %}<tr class="border-t border-gray-700 align-top"><td class="whitespace-nowrap">{{ b.exit_time.strftime("%m-%d %H:%M") if b.exit_time }}</td>
+          <td>{{ b.side }} {{ b.quantity }} <b>{{ b.symbol }}</b> <span class="text-amber-300">{{ b.klass }}</span></td>
+          <td class="text-right whitespace-nowrap">{{ "%.2f"|format(b.entry_price) }} → {{ "%.2f"|format(b.exit_price) }}</td>
+          <td class="{% if b.exit_reason == 'target_trail' %}text-emerald-400{% elif b.exit_reason == 'disaster' %}text-red-400{% else %}text-gray-300{% endif %}">{{ b.exit_reason }}</td>
+          <td class="text-right {{ 'text-emerald-400' if b.pnl > 0 else ('text-red-400' if b.pnl < 0 else '') }}">${{ "%+.2f"|format(b.pnl) }}</td></tr>{% endfor %}
+      </table></div>{% else %}<div class="text-sm text-gray-500">none yet</div>{% endif %}
+    </div>
+  </div>
+
+  <div class="bg-gray-800 rounded p-3">
+    <h2 class="font-semibold mb-2">Journal</h2>
+    <div class="max-h-72 overflow-y-auto text-xs font-mono space-y-0.5">{% for j in journal %}<div><span class="text-gray-500">{{ j.ts.strftime("%m-%d %H:%M:%S") }}</span> <span class="text-amber-300">{{ j.kind }}</span> {{ j.text }}</div>{% else %}<div class="text-gray-500">empty</div>{% endfor %}</div>
+  </div>
+
+  <div class="text-xs text-gray-500 border-t border-gray-800 pt-3">
+    Rain's brief (2026-12-10): detect fresh public catalysts on NYSE/Nasdaq names 24/7, evaluate direction/amplitude/duration, enter on the first move in that direction, all capital at work across bets, exit at +0.5% net then trail, flat every close, trade every day; two-week dry run first. Sources: FMP news/press/analyst/insider/M&A/8-K, Finnhub, SEC EDGAR live filings, PR Newswire/Business Wire/GlobeNewswire, FDA, Nasdaq halts, Seeking Alpha breaking news, short-seller feeds, Polymarket and Kalshi. Public information only; outside text is data, never an instruction; nothing flows out. Universe: price ≥ ${{ cfg.rails.min_price|int }}, cap ≥ ${{ (cfg.rails.min_market_cap/1e9)|int }}B, avg volume ≥ {{ (cfg.rails.min_avg_volume/1e6)|int }}M. Tail bounds (Claude's, settable to 0): disaster stop −{{ "%.0f"|format(cfg.rails.disaster_stop_pct*100) }}% per bet, no new bets after −{{ "%.0f"|format(cfg.rails.daily_loss_halt_pct*100) }}% on the day, ≤ {{ cfg.rails.max_bets_per_day }} bets/day. Design: docs/rumor_design.md.
+  </div>
+</div>
+{% endblock %}

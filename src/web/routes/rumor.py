@@ -1,0 +1,130 @@
+"""/rumor — the Rumor system's own page. Reads data/rumor.db only. Controls write State rows the process polls
+(pause / resume / flatten now). Nothing here touches the options, compounder or Scottish ledgers."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy import func, select
+
+from src.core.logger import get_logger
+from src.rumor import db as rdb
+from src.rumor.config import get_rumor_config
+from src.web.template_engine import templates
+
+log = get_logger(__name__)
+router = APIRouter()
+
+
+def perf_series(points) -> dict:
+    """Daily-close NLV return in % from the first snapshot (points = (ts, nlv) ascending)."""
+    by_day: dict[str, float] = {}
+    for ts, nlv in points:
+        if nlv and nlv > 0:
+            by_day[ts.strftime("%Y-%m-%d")] = float(nlv)
+    days = sorted(by_day)
+    if not days:
+        return {"labels": [], "actual": []}
+    base = by_day[days[0]]
+    return {"labels": days, "actual": [round((by_day[d] / base - 1) * 100, 2) for d in days]}
+
+
+def class_table(bets) -> list[dict]:
+    by: dict[str, dict] = {}
+    for b in bets:
+        r = by.setdefault(b.klass or "other", {"klass": b.klass or "other", "n": 0, "wins": 0, "pnl": 0.0, "fees": 0.0})
+        r["n"] += 1
+        r["wins"] += 1 if b.pnl > 0 else 0
+        r["pnl"] += b.pnl
+        r["fees"] += b.fees
+    out = sorted(by.values(), key=lambda r: -r["pnl"])
+    for r in out:
+        r["hit"] = r["wins"] / r["n"] if r["n"] else 0.0
+    return out
+
+
+def _page_data() -> dict:
+    cfg = get_rumor_config()
+    rdb.get_rum_engine(cfg.db_path)
+    with rdb.rum_session() as s:
+        snaps = list(s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.desc()).limit(1)).all())
+        last = snaps[0] if snaps else None
+        pts = list(s.execute(select(rdb.Snapshot.ts, rdb.Snapshot.nlv).order_by(rdb.Snapshot.id.asc())).all())
+        open_bets = list(s.scalars(select(rdb.Bet).where(rdb.Bet.status == "open").order_by(rdb.Bet.id.desc())).all())
+        closed = list(s.scalars(select(rdb.Bet).where(rdb.Bet.status == "closed").order_by(rdb.Bet.id.desc())).all())
+        since = datetime.utcnow() - timedelta(hours=36)
+        signals = list(s.scalars(select(rdb.Signal).where(rdb.Signal.seen_at >= since, rdb.Signal.in_universe.is_(True), rdb.Signal.direction != 0)
+                                 .order_by(rdb.Signal.score.desc(), rdb.Signal.id.desc()).limit(40)).all())
+        n_signals_total = s.scalar(select(func.count(rdb.Signal.id))) or 0
+        n_signals_24h = s.scalar(select(func.count(rdb.Signal.id)).where(rdb.Signal.seen_at >= datetime.utcnow() - timedelta(hours=24))) or 0
+        stats = list(s.scalars(select(rdb.ClassStat).order_by(rdb.ClassStat.mean_signed_30m.desc())).all())
+        journal = list(s.scalars(select(rdb.Journal).order_by(rdb.Journal.id.desc()).limit(80)).all())
+        state = {k: rdb.get_state(s, k) for k in ("paused", "day", "day_start_nlv", "cash", "halt_day", "request_flatten")}
+        first = s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc()).limit(1)).first()
+    nlv = last.nlv if last else float(state.get("cash") or cfg.paper_capital)
+    start_nlv = first.nlv if first else cfg.paper_capital
+    day0 = float(state.get("day_start_nlv") or 0) or nlv
+    today_et = datetime.utcnow().strftime("%Y-%m-%d")
+    closed_today = [b for b in closed if b.exit_time and b.exit_time >= datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=5)]
+    return {
+        "cfg": cfg, "armed": cfg.armed, "last": last, "nlv": nlv, "start_nlv": start_nlv, "day0": day0,
+        "ret_total": (nlv / start_nlv - 1) if start_nlv else 0.0, "ret_day": (nlv / day0 - 1) if day0 else 0.0,
+        "perf": perf_series(pts), "open_bets": open_bets, "closed": closed[:60], "n_closed": len(closed),
+        "pnl_total": sum(b.pnl for b in closed), "fees_total": sum(b.fees for b in closed),
+        "wins": sum(1 for b in closed if b.pnl > 0), "pnl_today": sum(b.pnl for b in closed_today), "n_today": len(closed_today),
+        "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,
+        "by_class": class_table(closed), "stats": stats, "journal": journal, "state": state,
+        "halted_today": state.get("halt_day") == today_et, "now": datetime.utcnow(),
+    }
+
+
+@router.get("/rumor", response_class=HTMLResponse)
+async def rumor_page(request: Request):
+    try:
+        data = _page_data()
+    except Exception as e:
+        log.error("rumor_page_failed", error=str(e))
+        cfg = get_rumor_config()
+        data = {"error": str(e), "cfg": cfg, "armed": cfg.armed, "last": None, "nlv": 0, "start_nlv": 0, "day0": 0, "ret_total": 0, "ret_day": 0,
+                "perf": {"labels": [], "actual": []}, "open_bets": [], "closed": [], "n_closed": 0, "pnl_total": 0, "fees_total": 0, "wins": 0,
+                "pnl_today": 0, "n_today": 0, "signals": [], "n_signals_total": 0, "n_signals_24h": 0, "by_class": [], "stats": [], "journal": [],
+                "state": {}, "halted_today": False, "now": datetime.utcnow()}
+    return templates.TemplateResponse("rumor.html", {"request": request, **data})
+
+
+@router.get("/rumor/api/status")
+async def rumor_status():
+    try:
+        d = _page_data()
+        return JSONResponse({"armed": d["armed"], "dry_run": d["cfg"].dry_run, "nlv": d["nlv"], "ret_total": d["ret_total"], "open_bets": len(d["open_bets"]),
+                             "closed": d["n_closed"], "pnl_total": d["pnl_total"], "signals_24h": d["n_signals_24h"],
+                             "paused": d["state"].get("paused") == "1", "last_snapshot": d["last"].ts.isoformat() if d["last"] else None})
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+def _set(key: str, value: str, note: str):
+    cfg = get_rumor_config()
+    rdb.get_rum_engine(cfg.db_path)
+    with rdb.rum_session() as s:
+        rdb.set_state(s, key, value)
+        rdb.journal(s, "control", note)
+
+
+@router.post("/rumor/pause")
+async def rumor_pause():
+    _set("paused", "1", "paused by Rain on /rumor (no new bets; exits and the close still run)")
+    return RedirectResponse("/rumor", status_code=303)
+
+
+@router.post("/rumor/resume")
+async def rumor_resume():
+    _set("paused", "0", "resumed by Rain on /rumor")
+    return RedirectResponse("/rumor", status_code=303)
+
+
+@router.post("/rumor/flatten")
+async def rumor_flatten():
+    _set("request_flatten", "1", "flatten requested by Rain on /rumor (runs within 15 s)")
+    return RedirectResponse("/rumor", status_code=303)

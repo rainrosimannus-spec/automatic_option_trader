@@ -1,0 +1,379 @@
+"""Rumor engine: detect → classify → gate → select → execute (paper or live) → exit stack → flat by the close.
+
+Paper mode (dry_run): fills simulated against real quotes (bid/ask), IBKR fixed commissions + SEC/FINRA fees charged,
+every bet and every untraded signal recorded so the two-week dry run can be judged from the ledger.
+Live mode: identical decisions; orders via a LiveBroker on the account's own gateway (built behind the same interface)."""
+from __future__ import annotations
+
+import math
+import re
+import time
+from datetime import datetime, time as dtime, timedelta
+from typing import Optional
+
+import pytz
+from sqlalchemy import select
+
+from src.core.logger import get_logger
+from src.rumor import db as rdb
+from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules
+from src.rumor.config import RumorConfig
+from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
+from src.rumor.quotes import Q, Quotes
+from src.rumor.sources import Item, poll_all
+from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_text
+
+log = get_logger(__name__)
+ET = pytz.timezone("US/Eastern")
+NOISY_SOURCES = {"finnhub_general", "seekingalpha", "wire_prn", "wire_bw", "wire_gnw", "fmp_news"}   # LLM only when a symbol is known
+
+
+def now_et() -> datetime:
+    return datetime.now(ET)
+
+
+def _hhmm(s: str) -> dtime:
+    h, m = s.split(":")
+    return dtime(int(h), int(m))
+
+
+def _bp(a: float, b: float) -> float:
+    return (a / b - 1.0) * 1e4
+
+
+class RumorEngine:
+    def __init__(self, cfg: RumorConfig, quotes: Quotes, alerts=None, llm_client=None):
+        self.cfg = cfg
+        self.quotes = quotes
+        self.alerts = alerts
+        self.llm = llm_client
+        self._seen: dict[str, float] = {}           # dedupe_key → ts
+        self._stats: dict[str, dict] = {}
+        self._stats_at = 0.0
+        self._name_cache: dict[str, str] = {}
+
+    # ── helpers ─────────────────────────────────────────────────────
+    def alert(self, text: str, priority: str = "default") -> None:
+        log.info("rumor_alert", text=text[:200])
+        if self.alerts is not None:
+            try:
+                self.alerts.send(f"{self.cfg.alert_prefix}: {text}", priority=priority)
+            except Exception as e:
+                log.warning("rumor_alert_failed", error=str(e))
+
+    def stats(self, s) -> dict[str, dict]:
+        if time.time() - self._stats_at > 3600 or not self._stats:
+            self._stats = refit_class_stats(s)
+            self._stats_at = time.time()
+        return self._stats
+
+    def fees(self, qty: int, price: float, sell: bool) -> float:
+        c = self.cfg
+        comm = min(max(c.commission_min, c.commission_per_share * qty), 0.01 * qty * price)
+        if sell:
+            comm += c.sec_fee_rate * qty * price + min(c.finra_taf_per_share * qty, c.finra_taf_cap)
+        return round(comm, 4)
+
+    def round_trip_cost_bp(self, price: float, qty: int) -> float:
+        if qty <= 0 or price <= 0:
+            return 1e9
+        return (self.fees(qty, price, False) + self.fees(qty, price, True)) / (qty * price) * 1e4 + 2 * self.cfg.limit_slip_bp
+
+    def _resolve_symbol(self, it: Item) -> str:
+        if it.symbol:
+            return it.symbol.upper()
+        s = symbol_from_text(f"{it.title} {it.text}")
+        if s:
+            return s
+        rel = it.extra.get("related") or []
+        if len(rel) == 1:
+            return rel[0]
+        company = it.extra.get("company")
+        if company:
+            return self._lookup_name(company)
+        return ""
+
+    def _lookup_name(self, company: str) -> str:
+        key = re.sub(r"[^a-z0-9 ]", "", company.lower())[:60]
+        if key in self._name_cache:
+            return self._name_cache[key]
+        sym = ""
+        try:
+            import requests
+            from src.core.config import get_settings
+            k = (get_settings().raw.get("fmp", {}) or {}).get("api_key", "")
+            r = requests.get("https://financialmodelingprep.com/stable/search-name", params={"query": company[:60], "limit": 3, "apikey": k}, timeout=8)
+            rows = r.json() if r.status_code == 200 else []
+            for row in rows:
+                ex = str(row.get("exchange") or row.get("exchangeShortName") or "").upper()
+                if any(x in ex for x in ("NYSE", "NASDAQ", "AMEX")) and re.fullmatch(r"[A-Z]{1,5}", str(row.get("symbol") or "")):
+                    sym = row["symbol"].upper()
+                    break
+        except Exception:
+            pass
+        self._name_cache[key] = sym
+        return sym
+
+    # ── 1. detect + classify + gate ───────────────────────────────────────
+    def poll(self, items: Optional[list[Item]] = None) -> dict:
+        """Network work (classification, quote facts) happens OUTSIDE any DB session; the write is one short transaction."""
+        items = poll_all() if items is None else items
+        now = time.time()
+        for k, ts in list(self._seen.items()):
+            if now - ts > 48 * 3600:
+                del self._seen[k]
+        if not self._seen:
+            with rdb.rum_session() as s:
+                for key, ts in s.execute(select(rdb.Signal.dedupe_key, rdb.Signal.seen_at).where(rdb.Signal.seen_at >= datetime.utcnow() - timedelta(hours=48))).all():
+                    self._seen[key] = ts.timestamp()
+                stats = self.stats(s)
+        else:
+            with rdb.rum_session() as s:
+                stats = self.stats(s)
+        new, llm_used = 0, 0
+        pending: list[tuple[rdb.Signal, bool, Verdict, Item]] = []
+        for it in items:
+            sym = self._resolve_symbol(it)
+            it.symbol = sym
+            key = it.dedupe_key
+            if key in self._seen:
+                continue
+            self._seen[key] = now
+            new += 1
+            v = by_rules(it.title, it.text, it.source, it.extra)
+            if (v.klass == "other" or v.confidence < 0.6) and self.cfg.classify_with_llm and self.llm is not None and llm_used < self.cfg.max_llm_items_per_poll \
+                    and sym and not is_etf_like(sym) and (it.source not in NOISY_SOURCES or v.klass != "other"):
+                lv = by_llm(self.llm, self.cfg.classifier_model, sym, it.title, it.text, it.source)
+                llm_used += 1
+                if lv is not None and (lv.confidence > v.confidence or v.klass == "other"):
+                    v = lv
+            if v.klass == "other" and v.by != "llm":
+                continue                                              # unclassified noise is counted, not stored
+            in_uni, why, px = False, "no symbol", 0.0
+            if sym and not is_etf_like(sym):
+                facts = quote_facts(sym)
+                r = self.cfg.rails
+                in_uni, why = passes(facts, min_price=r.min_price, min_market_cap=r.min_market_cap, min_avg_volume=r.min_avg_volume)
+                px = float((facts or {}).get("price") or 0.0)
+                if v.klass == "takeover" and acquirer_side(it.title, (facts or {}).get("name", "")):
+                    v = Verdict("other", 0, 0.3, v.is_new, v.by, "acquirer side of a takeover (premium goes to the target)")
+            score = expected_edge_bp(v.klass, v.confidence, stats, 0.0) if v.direction else 0.0
+            sig = rdb.Signal(published_at=it.published_at, source=it.source, symbol=sym, title=it.title[:500], text=(it.text or "")[:2000],
+                             url=it.url[:500], dedupe_key=key[:160], klass=v.klass, direction=v.direction, confidence=v.confidence,
+                             is_new=v.is_new, classifier=v.by, in_universe=in_uni, score=score, price_at_seen=px,
+                             note=(v.reason + ("" if in_uni else f"; gate: {why}"))[:400])
+            pending.append((sig, in_uni and bool(v.direction) and v.confidence >= 0.6 and v.is_new, v, it))
+        if pending:
+            with rdb.rum_session() as s:
+                for sig, hot, v, it in pending:
+                    s.add(sig)
+                    if hot:
+                        s.flush()
+                        rdb.journal(s, "signal", f"{sig.symbol} {v.klass} {'+' if v.direction > 0 else '−'} conf {v.confidence:.2f} [{it.source}] {it.title[:120]}", sig.id)
+        if new:
+            log.info("rumor_poll", items=len(items), new=new, stored=len(pending), llm=llm_used)
+        return {"items": len(items), "new": new, "stored": len(pending), "llm": llm_used}
+
+    # ── 2. select ─────────────────────────────────────────────────────────
+    def candidates(self, s) -> list[rdb.Signal]:
+        cutoff = datetime.utcnow() - timedelta(minutes=self.cfg.signal_max_age_min)
+        rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.in_universe.is_(True), rdb.Signal.direction != 0, rdb.Signal.is_new.is_(True),
+                                                        rdb.Signal.confidence >= 0.6, rdb.Signal.traded.is_(False),
+                                                        rdb.Signal.seen_at >= cutoff)).all())
+        stats = self.stats(s)
+        rows = [r for r in rows if r.published_at is None or r.published_at >= cutoff]
+        rows = [r for r in rows if (r.direction > 0 or self.cfg.dry_run or self.cfg.rails.allow_short)]
+        rows.sort(key=lambda r: -expected_edge_bp(r.klass, r.confidence, stats, 0.0))
+        return rows
+
+    # ── 3. session clock ─────────────────────────────────────────────
+    def in_entry_window(self, t: Optional[datetime] = None) -> bool:
+        t = t or now_et()
+        if t.weekday() >= 5:
+            return False
+        return _hhmm(self.cfg.entry_start_et) <= t.time() < _hhmm(self.cfg.entry_end_et)
+
+    def past_flat_time(self, t: Optional[datetime] = None) -> bool:
+        t = t or now_et()
+        return t.weekday() < 5 and t.time() >= _hhmm(self.cfg.flat_by_et)
+
+    def market_session(self, t: Optional[datetime] = None) -> str:
+        t = t or now_et()
+        if t.weekday() >= 5:
+            return "closed"
+        tt = t.time()
+        if dtime(4, 0) <= tt < dtime(9, 30):
+            return "pre"
+        if dtime(9, 30) <= tt < dtime(16, 0):
+            return "rth"
+        if dtime(16, 0) <= tt < dtime(20, 0):
+            return "after"
+        return "closed"
+
+    # ── 4. day bookkeeping ───────────────────────────────────────────
+    def _day_state(self, s) -> dict:
+        today = now_et().strftime("%Y-%m-%d")
+        if rdb.get_state(s, "day") != today:
+            nlv = self.nlv(s)
+            rdb.set_state(s, "day", today)
+            rdb.set_state(s, "day_start_nlv", nlv)
+            rdb.set_state(s, "bets_today", 0)
+            rdb.journal(s, "start", f"new day {today}, start NLV {nlv:.2f}")
+        return {"day": today, "day_start_nlv": float(rdb.get_state(s, "day_start_nlv", "0") or 0), "bets_today": int(rdb.get_state(s, "bets_today", "0") or 0)}
+
+    def cash(self, s) -> float:
+        v = rdb.get_state(s, "cash", "")
+        if v == "":
+            rdb.set_state(s, "cash", self.cfg.paper_capital)
+            return self.cfg.paper_capital
+        return float(v)
+
+    def open_bets(self, s) -> list[rdb.Bet]:
+        return list(s.scalars(select(rdb.Bet).where(rdb.Bet.status == "open")).all())
+
+    def nlv(self, s, marks: Optional[dict[str, float]] = None) -> float:
+        total = self.cash(s)
+        for b in self.open_bets(s):
+            px = (marks or {}).get(b.symbol) or b.high_water or b.entry_price
+            total += b.quantity * px if b.side == "LONG" else b.quantity * (2 * b.entry_price - px)
+        return total
+
+    # ── 5. execute (paper) ──────────────────────────────────────────────
+    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float) -> Optional[rdb.Bet]:
+        side = "LONG" if sig.direction > 0 else "SHORT"
+        px = (q.ask if side == "LONG" else q.bid) or q.mid
+        if not px:
+            return None
+        fill = px * (1 + self.cfg.limit_slip_bp / 1e4) if side == "LONG" else px * (1 - self.cfg.limit_slip_bp / 1e4)
+        qty = int(slot_cash // fill)
+        if qty < 1:
+            return None
+        fee_in = self.fees(qty, fill, sell=(side == "SHORT"))
+        fee_out_est = self.fees(qty, fill, sell=(side == "LONG"))
+        # target: +0.5% NET of all fees → price distance = target + (fees in+out)/notional
+        tgt_dist = self.cfg.target_net_pct + (fee_in + fee_out_est) / (qty * fill)
+        target = fill * (1 + tgt_dist) if side == "LONG" else fill * (1 - tgt_dist)
+        b = rdb.Bet(signal_id=sig.id, symbol=sig.symbol, side=side, klass=sig.klass, quantity=qty, entry_time=datetime.utcnow(),
+                    entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
+                    dry=self.cfg.dry_run, note=f"{sig.source}: {sig.title[:140]}")
+        s.add(b)
+        rdb.set_state(s, "cash", self.cash(s) - (qty * fill if side == "LONG" else -qty * fill) - fee_in)
+        sig.traded = True
+        s.flush()
+        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} target {target:.2f} ({sig.klass}, conf {sig.confidence:.2f})", b.id)
+        self.alert(f"{'paper ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} → target {target:.2f} [{sig.klass}]")
+        return b
+
+    def _exit(self, s, b: rdb.Bet, q: Q, reason: str) -> None:
+        px = (q.bid if b.side == "LONG" else q.ask) or q.mid or b.entry_price
+        fill = px * (1 - self.cfg.limit_slip_bp / 1e4) if b.side == "LONG" else px * (1 + self.cfg.limit_slip_bp / 1e4)
+        fee = self.fees(b.quantity, fill, sell=(b.side == "LONG"))
+        gross = (fill - b.entry_price) * b.quantity if b.side == "LONG" else (b.entry_price - fill) * b.quantity
+        b.exit_time, b.exit_price, b.exit_reason = datetime.utcnow(), round(fill, 4), reason
+        b.fees = round(b.fees + fee, 4)
+        b.pnl = round(gross - b.fees, 2)
+        b.status = "closed"
+        rdb.set_state(s, "cash", self.cash(s) + (b.quantity * fill if b.side == "LONG" else -b.quantity * fill) - fee)
+        rdb.journal(s, "exit", f"{reason}: {b.side} {b.quantity} {b.symbol} {b.entry_price:.2f} → {fill:.2f} net {b.pnl:+.2f}", b.id)
+        self.quotes.release(b.symbol)
+        self.alert(f"exit {reason} {b.symbol} {b.pnl:+.2f}", priority="default" if b.pnl >= 0 else "high")
+
+    def manage(self) -> dict:
+        """Every few seconds inside the session: exits first, then new entries. Idempotent."""
+        out = {"exits": 0, "entries": 0, "open": 0, "halt": ""}
+        t = now_et()
+        with rdb.rum_session() as s:
+            day = self._day_state(s)
+            bets = self.open_bets(s)
+            marks: dict[str, float] = {}
+            for b in bets:
+                q = self.quotes.quote(b.symbol)
+                if not q.ok:
+                    continue
+                last = q.last or q.mid
+                marks[b.symbol] = last
+                favourable = (q.bid if b.side == "LONG" else q.ask) or last
+                if b.side == "LONG":
+                    b.high_water = max(b.high_water, favourable)
+                else:
+                    b.high_water = min(b.high_water or favourable, favourable)
+                reason = ""
+                if self.past_flat_time(t) or self.market_session(t) in ("after", "closed"):
+                    reason = "eod"
+                elif not b.trail_armed and ((b.side == "LONG" and favourable >= b.target_price) or (b.side == "SHORT" and favourable <= b.target_price)):
+                    b.trail_armed = True
+                    b.trail_stop = favourable * (1 - self.cfg.trail_pct) if b.side == "LONG" else favourable * (1 + self.cfg.trail_pct)
+                    rdb.journal(s, "bet", f"target touched on {b.symbol} at {favourable:.2f} → trailing {self.cfg.trail_pct:.2%} from {b.trail_stop:.2f}", b.id)
+                elif b.trail_armed:
+                    if b.side == "LONG":
+                        b.trail_stop = max(b.trail_stop, b.high_water * (1 - self.cfg.trail_pct))
+                        if favourable <= b.trail_stop:
+                            reason = "target_trail"
+                    else:
+                        b.trail_stop = min(b.trail_stop, b.high_water * (1 + self.cfg.trail_pct))
+                        if favourable >= b.trail_stop:
+                            reason = "target_trail"
+                ds = self.cfg.rails.disaster_stop_pct
+                if not reason and ds > 0:
+                    adverse = _bp(favourable, b.entry_price) * (1 if b.side == "LONG" else -1)
+                    if adverse <= -ds * 1e4:
+                        reason = "disaster"
+                if reason:
+                    self._exit(s, b, q, reason)
+                    out["exits"] += 1
+            nlv = self.nlv(s, marks)
+            halted = False
+            dl = self.cfg.rails.daily_loss_halt_pct
+            if dl > 0 and day["day_start_nlv"] > 0 and nlv <= day["day_start_nlv"] * (1 - dl):
+                halted = True
+                out["halt"] = f"daily loss halt: NLV {nlv:.0f} ≤ {day['day_start_nlv'] * (1 - dl):.0f}"
+                if rdb.get_state(s, "halt_day") != day["day"]:
+                    rdb.set_state(s, "halt_day", day["day"])
+                    rdb.journal(s, "halt", out["halt"])
+                    self.alert(out["halt"], priority="high")
+            open_now = [b for b in self.open_bets(s)]
+            out["open"] = len(open_now)
+            r = self.cfg.rails
+            if self.in_entry_window(t) and not halted and rdb.get_state(s, "paused") != "1" and len(open_now) < r.max_concurrent and day["bets_today"] < r.max_bets_per_day:
+                held = {b.symbol for b in open_now}
+                today_syms = [b.symbol for b in s.scalars(select(rdb.Bet).where(rdb.Bet.entry_time >= datetime.utcnow() - timedelta(hours=20))).all()]
+                slots = r.max_concurrent - len(open_now)
+                slot_cash = max(0.0, self.cash(s)) / slots if slots else 0.0
+                for sig in self.candidates(s):
+                    if slots <= 0 or slot_cash < 200:
+                        break
+                    if sig.symbol in held or today_syms.count(sig.symbol) >= r.max_bets_per_symbol_per_day:
+                        continue
+                    q = self.quotes.quote(sig.symbol)
+                    if not q.ok:
+                        continue
+                    ref = sig.price_at_seen or q.mid
+                    if not sig.price_at_seen:
+                        sig.price_at_seen = q.mid
+                        continue                                           # first sight: record the reference, trigger on the next pass
+                    moved = _bp(q.last or q.mid, ref) * (1 if sig.direction > 0 else -1)
+                    spread_bp = _bp(q.ask, q.bid) if (q.bid and q.ask) else 999.0
+                    if moved < self.cfg.trigger_bp or spread_bp > 40:
+                        continue
+                    edge = expected_edge_bp(sig.klass, sig.confidence, self.stats(s), self.round_trip_cost_bp(q.mid, int(slot_cash // q.mid)))
+                    if edge <= 0:
+                        sig.note = (sig.note + f"; skipped: edge {edge:.0f} bp ≤ 0").strip()[:400]
+                        continue
+                    b = self._enter(s, sig, q, slot_cash)
+                    if b is not None:
+                        out["entries"] += 1
+                        slots -= 1
+                        held.add(sig.symbol)
+                        rdb.set_state(s, "bets_today", day["bets_today"] + out["entries"])
+            out["open"] = len(self.open_bets(s))
+            s.add(rdb.Snapshot(nlv=nlv, cash=self.cash(s), open_bets=out["open"], state="halt" if halted else ("paused" if rdb.get_state(s, "paused") == "1" else "ok")))
+        return out
+
+    def flatten_all(self, reason: str = "eod") -> int:
+        n = 0
+        with rdb.rum_session() as s:
+            for b in self.open_bets(s):
+                q = self.quotes.quote(b.symbol)
+                self._exit(s, b, q if q.ok else Q(last=b.high_water or b.entry_price), reason)
+                n += 1
+        return n

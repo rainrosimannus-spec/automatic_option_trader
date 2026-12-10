@@ -183,3 +183,14 @@ if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/
     tmux pipe-pane -t =scottish 'cat >> /home/rain/automatic_option_trader/logs/scottish-console.log'
   fi
 fi
+
+# ── Rumor (2026-12-10): own process, no gateway of its own in dry run ───────────────────────
+# Restarted only when armed in settings.yaml (rumor: enabled: true). Pattern anchored on src.rumor.main.
+if sed -n '/^rumor:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -qE '^\s+enabled:\s*true'; then
+  if ! pgrep -u rain -f "python.*src.rumor.main" > /dev/null; then
+    echo "$(date) Rumor not running — relaunching" >> ~/watchdog.log
+    tmux kill-session -t =rumor 2>/dev/null
+    tmux new-session -d -s rumor 'cd ~/automatic_option_trader && source .venv/bin/activate && python -m src.rumor.main'
+    tmux pipe-pane -t =rumor 'cat >> /home/rain/automatic_option_trader/logs/rumor-console.log'
+  fi
+fi
