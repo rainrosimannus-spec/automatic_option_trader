@@ -149,3 +149,39 @@ def test_per_session_model_override_reaches_the_brain_and_the_row(scot_db, monke
     assert cfg.model == "claude-opus-5-5"            # the override never leaks into the shared config
     with sdb.scot_session() as db:
         assert db.get(sdb.Decision, d1).model == "claude-fable-5-2" and db.get(sdb.Decision, d2).model == "claude-opus-5-5"
+
+
+def test_unfilled_short_leg_walks_to_the_live_bid_and_retries_once(scot_db, monkeypatch):
+    """2026-12-10: the 670P wing filled, the 680P short sat 45 s at a stale limit with 2-cent steps and was cancelled
+    twice → a stray long put all day. Now: the limit walks to the LIVE bid inside the window, the short leg gets one
+    retry starting at the bid, and the cancel message tells the trader it was our window, not a broker rejection."""
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False, fill_wait_secs=45, reprice_every_secs=15)
+    b = FakeBroker()
+    modified = []
+    def wait_fill(trade, secs):
+        sym, action, qty, limit, kw = b.placed[trade.order.orderId - 1]
+        if action == "BUY":
+            return "Filled", qty, 4.18, 1.0
+        return "Submitted", 0, 0.0, 0.0
+    b.wait_fill = wait_fill
+    b.modify_limit = lambda t, p: modified.append(round(p, 2))
+    b.option_quote = lambda symbol, expiry, right, strike: Quote(bid=5.30, ask=5.50) if strike == 680 else Quote(bid=4.15, ask=4.36)   # live 680P sits below the trader's 5.45
+    s = sess_mod.ScottishSession(cfg, b)
+    with sdb.scot_session() as db:
+        db.add(sdb.Snapshot(nlv=10_000.0, cash=10_000.0, account_state="ok", positions_json="[]"))
+    p = plan(orders=[{"symbol": "XSP", "action": "SELL", "quantity": 1, "sec_type": "OPT", "right": "P", "strike": 680, "expiry": "20270107", "limit_price": 5.45, "group": "g"},
+                     {"symbol": "XSP", "action": "BUY", "quantity": 1, "sec_type": "OPT", "right": "P", "strike": 670, "expiry": "20270107", "limit_price": 4.32, "group": "g"}])
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=p))
+    did = s.decide("scheduled")
+    # the first short-leg window laddered from 5.45 toward the live bid and reached it; the retry started AT the bid
+    assert modified and modified[-1] == 5.30 and all(modified[i] >= modified[i + 1] for i in range(len(modified) - 1))
+    sells = [x for x in b.placed if x[1] == "SELL"]
+    assert len(sells) == 2 and sells[1][3] == 5.30                                      # retry placed at the live bid
+    with sdb.scot_session() as db:
+        rows = db.query(sdb.Order).order_by(sdb.Order.id).all()
+        assert [r.status for r in rows] == ["cancelled", "filled", "cancelled"]
+        assert "our cancel, not a broker rejection" in rows[0].message and "bid 5.30" in rows[0].message
+        assert rows[2].limit_price == 5.30 and "retry at the live bid" in rows[2].rationale
+        assert db.get(sdb.Decision, did).status == "executed"                           # the wing filled
+    with sdb.scot_session() as db:
+        assert db.query(sdb.Order).first().message.startswith("not filled within the 45 s working window")   # the trader reads this "why" in its briefing

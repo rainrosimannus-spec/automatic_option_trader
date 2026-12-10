@@ -7,6 +7,8 @@ Nothing here imports the options strategies or their ledger.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import json
 import math
 from dataclasses import asdict
@@ -166,7 +168,7 @@ class ScottishSession:
             past = [{"when": d.ts.strftime("%Y-%m-%d %H:%M UTC"), "trigger": d.trigger, "status": d.status,
                      "regime": d.regime, "thesis": d.thesis[:700]} for d in sdb.recent_decisions(s, 6)]
             fills = [{"when": o.updated_at.strftime("%m-%d %H:%M"), "what": f"{o.action} {o.quantity} {o.symbol} {o.sec_type} {o.right} {o.strike:g} {o.expiry}".replace("  ", " ").strip(),
-                      "fill": o.fill_price, "status": o.status} for o in s.query(sdb.Order).order_by(sdb.Order.id.desc()).limit(12).all()]
+                      "fill": o.fill_price, "status": o.status, "why": (o.message or "")[:160]} for o in s.query(sdb.Order).order_by(sdb.Order.id.desc()).limit(12).all()]
         ctx = self._ctx(nums, holdings)
         ctx.peak_nlv, ctx.day_start_nlv = peak, day_start
         rails = self.cfg.rails
@@ -349,6 +351,20 @@ class ScottishSession:
                     filled_any = True
                 elif o.action == "BUY" and len(idx) > 1:
                     long_ok = False
+                elif st == "cancelled" and o.action == "SELL" and o.sec_type == "OPT" and len(idx) > 1 and long_ok:
+                    # 2026-12-10: the long wing filled and the short leg sat 45 s at a stale limit → a stray long put all
+                    # day. Second chance: one more working window starting AT the live bid (the rails re-check the credit).
+                    bid, ask = self._live_quote(o)
+                    if bid and self._short_leg_still_ok(o, bid, proposed, idx):
+                        o2 = replace(o, limit_price=bid)
+                        oid2 = self._clone_order_row(ids[i], bid, "retry at the live bid after the first window expired")
+                        st2, fq2, fp2, comm2 = self._work_order(o2, oid2)
+                        if st2 == "filled":
+                            filled_any = True
+                        else:
+                            self.alert(f"short leg {o.key} did not fill in two windows — the long leg {proposed[idx[0]].key} is held alone (bounded risk)", priority="high")
+                    else:
+                        self.alert(f"short leg {o.key} did not fill; no retry (no live bid or credit too thin) — long leg held alone", priority="high")
         with sdb.scot_session() as s:
             d = s.get(sdb.Decision, did)
             d.status = "executed" if filled_any else "partial"
@@ -364,8 +380,66 @@ class ScottishSession:
             kind = "fill" if status == "filled" else "order"
             sdb.journal(s, kind, f"{r.action} {r.quantity} {r.symbol} {r.sec_type} {r.right} {r.strike:g} {r.expiry} → {status} {message[:120]}".replace("  ", " "), r.decision_id or 0)
 
+    def _live_quote(self, o: ProposedOrder) -> tuple[Optional[float], Optional[float]]:
+        """Fresh bid/ask for the leg (None, None when the feed has nothing)."""
+        try:
+            if o.sec_type == "OPT":
+                q = self.broker.option_quote(o.symbol, o.expiry, o.right, o.strike)
+            else:
+                q = self.broker.snapshot_quote(self.broker._contract(o.symbol))
+            bid, ask = getattr(q, "bid", None), getattr(q, "ask", None)
+            bid = float(bid) if bid and bid > 0 else None
+            ask = float(ask) if ask and ask > 0 else None
+            return bid, ask
+        except Exception as e:
+            log.warning("scottish_live_quote_failed", key=o.key, error=str(e))
+            return None, None
+
+    def _short_leg_still_ok(self, o: ProposedOrder, new_limit: float, proposed: list, idx: list[int]) -> bool:
+        """Selling the short leg lower shrinks the credit: the vertical's worst case must stay inside the rail."""
+        longs = [proposed[j] for j in idx if proposed[j].action == "BUY" and proposed[j].sec_type == "OPT"]
+        if not longs:
+            return False
+        width = abs(o.strike - longs[0].strike)
+        credit = new_limit - longs[0].limit_price
+        worst = (width - credit) * 100 * o.quantity
+        with sdb.scot_session() as s:
+            snap = s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.desc()).first()
+            nlv = float(snap.nlv) if snap and snap.nlv else 0.0
+        cap = nlv * self.cfg.rails.per_position_max_loss_pct if nlv > 0 else float("inf")
+        return credit > 0 and worst <= cap
+
+    def _clone_order_row(self, oid: int, limit_price: float, note: str) -> int:
+        with sdb.scot_session() as s:
+            r = s.get(sdb.Order, oid)
+            row = sdb.Order(decision_id=r.decision_id, group=r.group, symbol=r.symbol, sec_type=r.sec_type, right=r.right, strike=r.strike,
+                            expiry=r.expiry, action=r.action, quantity=r.quantity, intent=r.intent, limit_price=limit_price,
+                            rationale=(note + " — " + (r.rationale or ""))[:2000], rail_verdict=r.rail_verdict, worst_case=r.worst_case, status="new")
+            s.add(row); s.flush()
+            sdb.journal(s, "order", f"{r.action} {r.quantity} {r.symbol} {r.sec_type} {r.right} {r.strike:g} {r.expiry} → retry at {limit_price:.2f} ({note})".replace("  ", " "), r.decision_id or 0)
+            return row.id
+
+    def _next_price(self, o: ProposedOrder, price: float, ref: float, cycle: int, cycles: int) -> tuple[float, str]:
+        """Ladder toward the far side on a LIVE quote: cycle 1 ≈ mid, then a straight line to the bid (SELL) / ask (BUY)
+        by the last cycle. Never backwards, never beyond the rail distance from the live mid. Falls back to 0.4% steps."""
+        bid, ask = self._live_quote(o)
+        if bid and ask and ask >= bid:
+            mid = (bid + ask) / 2
+            frac = min(1.0, cycle / max(1, cycles - 1))
+            target = (mid - frac * (mid - bid)) if o.action == "SELL" else (mid + frac * (ask - mid))
+            lim = self.cfg.rails.max_limit_distance_pct
+            target = max(mid * (1 - lim), target) if o.action == "SELL" else min(mid * (1 + lim), target)
+            new = min(price, target) if o.action == "SELL" else max(price, target)
+            return round(new, 2), f"bid {bid:.2f} / ask {ask:.2f}"
+        step = max(0.01, round(ref * 0.004, 2))
+        new = price + step if o.action == "BUY" else price - step
+        if abs(new - ref) / ref <= self.cfg.rails.max_limit_distance_pct:
+            return round(new, 2), "no live quote"
+        return price, "no live quote"
+
     def _work_order(self, o: ProposedOrder, oid: int) -> tuple[str, int, float, float]:
-        """Place, then re-price toward the far side every `reprice_every_secs` within the rail distance."""
+        """Place, then walk the limit toward the far side of a LIVE quote every `reprice_every_secs`, reaching the
+        bid/ask by the end of `fill_wait_secs`. The cancel message carries the last quote so the trader sees WHY."""
         trade = self.broker.place_limit(o.symbol, o.action, o.quantity, o.limit_price, sec_type=o.sec_type,
                                         right=o.right, strike=o.strike, expiry=o.expiry)
         if trade is None:
@@ -375,9 +449,13 @@ class ScottishSession:
         waited = 0
         price = o.limit_price
         ref = price
+        cycles = max(1, self.cfg.fill_wait_secs // max(1, self.cfg.reprice_every_secs))
+        cycle = 0
+        last_q = ""
         while waited < self.cfg.fill_wait_secs:
             st, fq, fp, comm = self.broker.wait_fill(trade, self.cfg.reprice_every_secs)
             waited += self.cfg.reprice_every_secs
+            cycle += 1
             if st == "Filled":
                 self._mark(oid, "filled", f"avg {fp:.2f}", filled_qty=fq, fill_price=fp, commission=comm)
                 self.alert(f"filled {o.action} {fq} {o.key} @ {fp:.2f}")
@@ -385,13 +463,12 @@ class ScottishSession:
             if st in ("Cancelled", "Inactive", "ApiCancelled"):
                 self._mark(oid, "cancelled", f"gateway status {st}", filled_qty=fq, fill_price=fp)
                 return "cancelled", fq, fp, comm
-            # step 0.4% toward the far side, never beyond the rail distance from the first price
-            step = max(0.01, round(ref * 0.004, 2))
-            new = price + step if o.action == "BUY" else price - step
-            if abs(new - ref) / ref <= self.cfg.rails.max_limit_distance_pct:
+            new, last_q = self._next_price(o, price, ref, cycle, cycles)
+            if new != price:
                 price = new
                 try:
                     self.broker.modify_limit(trade, price)
+                    log.info("scottish_repriced", key=o.key, action=o.action, limit=price, quote=last_q)
                 except Exception as e:
                     log.warning("scottish_reprice_failed", error=str(e))
         st, fq, fp, comm = self.broker.wait_fill(trade, 1)
@@ -403,7 +480,7 @@ class ScottishSession:
         if fq > 0:
             self._mark(oid, "partial", f"{fq}/{o.quantity} filled, rest cancelled", filled_qty=fq, fill_price=fp, commission=comm)
             return "partial", fq, fp, comm
-        self._mark(oid, "cancelled", "not filled within the working window")
+        self._mark(oid, "cancelled", f"not filled within the {self.cfg.fill_wait_secs} s working window (last limit {price:.2f}, {last_q or 'no quote'}) — our cancel, not a broker rejection")
         return "cancelled", 0, 0.0, 0.0
 
     # ── management pass ────────────────────────────────────────────────────────────────────
