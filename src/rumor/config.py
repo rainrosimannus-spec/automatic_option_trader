@@ -14,7 +14,8 @@ class RumorRails(BaseModel):
     max_bets_per_symbol_per_day: int = 2
     min_price: float = 5.0
     min_market_cap: float = 2e9
-    min_avg_volume: float = 1e6
+    min_avg_volume: float = 1e6              # shares — OR —
+    min_avg_dollar_volume: float = 5e7       # $50M a day (a $600 stock trades fewer shares)
     allow_short: bool = False                # dry run scores shorts on paper; live shorts need locate/borrow
 
 

@@ -60,9 +60,19 @@ def quote_facts(symbol: str, fetch=None, now: float | None = None) -> Optional[d
             rows = r.json() if r.status_code == 200 else []
         if rows:
             q = rows[0]
-            facts = {"price": float(q.get("price") or 0), "market_cap": float(q.get("marketCap") or 0),
-                     "avg_volume": float(q.get("avgVolume") or q.get("volume") or 0), "exchange": str(q.get("exchange") or ""),
-                     "name": str(q.get("name") or "")}
+            avg = float(q.get("avgVolume") or 0)
+            prof = {}
+            if fetch is None and (not avg or not q.get("marketCap")):
+                # /quote carries no avgVolume early in the day (seen 2026-12-10: LMT 841k today's volume vs 1.24M average) → /profile
+                try:
+                    pr = requests.get(FMP + "profile", params={"symbol": sym, "apikey": _key()}, timeout=10)
+                    prof = (pr.json() or [{}])[0] if pr.status_code == 200 else {}
+                except Exception:
+                    prof = {}
+                avg = float(prof.get("averageVolume") or avg or 0)
+            facts = {"price": float(q.get("price") or prof.get("price") or 0), "market_cap": float(q.get("marketCap") or prof.get("marketCap") or 0),
+                     "avg_volume": avg, "exchange": str(q.get("exchange") or prof.get("exchange") or ""),
+                     "name": str(q.get("name") or prof.get("companyName") or ""), "is_fund": bool(prof.get("isEtf") or prof.get("isFund"))}
     except Exception as e:
         log.debug("rumor_quote_facts_failed", symbol=sym, error=str(e)[:120])
     cache[sym] = {"ts": now, "facts": facts}
@@ -70,7 +80,7 @@ def quote_facts(symbol: str, fetch=None, now: float | None = None) -> Optional[d
     return facts
 
 
-def passes(facts: Optional[dict], *, min_price: float, min_market_cap: float, min_avg_volume: float) -> tuple[bool, str]:
+def passes(facts: Optional[dict], *, min_price: float, min_market_cap: float, min_avg_volume: float, min_avg_dollar_volume: float = 5e7) -> tuple[bool, str]:
     if not facts:
         return False, "no quote facts"
     ex = facts.get("exchange", "").upper()
@@ -80,8 +90,10 @@ def passes(facts: Optional[dict], *, min_price: float, min_market_cap: float, mi
         return False, f"price {facts['price']:.2f} < {min_price}"
     if facts["market_cap"] < min_market_cap:
         return False, f"cap {facts['market_cap']/1e9:.1f}B < {min_market_cap/1e9:.0f}B"
-    if facts["avg_volume"] < min_avg_volume:
-        return False, f"avg vol {facts['avg_volume']/1e6:.1f}M < {min_avg_volume/1e6:.0f}M"
+    if facts.get("is_fund"):
+        return False, "ETF/fund"
+    if facts["avg_volume"] < min_avg_volume and facts["avg_volume"] * facts["price"] < min_avg_dollar_volume:
+        return False, f"avg vol {facts['avg_volume']/1e6:.1f}M sh / ${facts['avg_volume']*facts['price']/1e6:.0f}M < {min_avg_volume/1e6:.0f}M / ${min_avg_dollar_volume/1e6:.0f}M"
     return True, "ok"
 
 

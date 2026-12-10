@@ -156,7 +156,7 @@ class RumorEngine:
             if sym and not is_etf_like(sym):
                 facts = quote_facts(sym)
                 r = self.cfg.rails
-                in_uni, why = passes(facts, min_price=r.min_price, min_market_cap=r.min_market_cap, min_avg_volume=r.min_avg_volume)
+                in_uni, why = passes(facts, min_price=r.min_price, min_market_cap=r.min_market_cap, min_avg_volume=r.min_avg_volume, min_avg_dollar_volume=r.min_avg_dollar_volume)
                 px = float((facts or {}).get("price") or 0.0)
                 if v.klass == "takeover" and acquirer_side(it.title, (facts or {}).get("name", "")):
                     v = Verdict("other", 0, 0.3, v.is_new, v.by, "acquirer side of a takeover (premium goes to the target)")
