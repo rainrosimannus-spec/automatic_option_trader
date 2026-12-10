@@ -49,6 +49,7 @@ class ScottishSession:
         self.broker = broker
         self.alerts = alerts
         self._spy_at_last_decision: Optional[float] = None
+        self.events_fn = None                 # 2026-12-10: scheduled events for the briefing (default: events.upcoming_earnings)
         self._event_decisions_today = 0
         self._event_day: Optional[date] = None
 
@@ -123,6 +124,17 @@ class ScottishSession:
             snap["XSP"] = round(xsp, 2)
         return snap
 
+    def _upcoming_earnings(self) -> list[dict]:
+        """Liquid US names reporting in the next 7 days (S&P 500 ∪ Nasdaq-100); [] when the feed fails."""
+        try:
+            fn = self.events_fn
+            if fn is None:
+                from src.scottish.events import upcoming_earnings as fn
+            return list(fn() or [])
+        except Exception as e:
+            log.warning("scottish_earnings_calendar_failed", error=str(e))
+            return []
+
     def build_briefing(self, trigger: str) -> tuple[str, AccountCtx, dict]:
         nums = self.broker.account_numbers()
         holdings = self.broker.holdings()
@@ -138,6 +150,7 @@ class ScottishSession:
         ctx.peak_nlv, ctx.day_start_nlv = peak, day_start
         rails = self.cfg.rails
         market = self.market_snapshot()
+        earnings = self._upcoming_earnings()
         now = now_et()
         brief = {
             "now_et": now.strftime("%A %Y-%m-%d %H:%M ET"), "trigger": trigger,
@@ -158,6 +171,7 @@ class ScottishSession:
                            "unrl": round((h.mark - h.avg_cost) * h.quantity * (100 if h.sec_type == "OPT" else 1), 2) if h.mark and h.avg_cost else None}
                           for h in holdings],
             "open_orders": open_orders, "active_rules": rules, "recent_fills": fills, "market": market,
+            "earnings_next_7d": earnings,
             "previous_sessions": past,
         }
         text = "BRIEFING (JSON):\n" + json.dumps(brief, default=str, indent=1) + \
