@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
@@ -192,6 +193,23 @@ def _trim(obj: Any, limit: int = 6000) -> str:
     return s if len(s) <= limit else s[:limit] + f"...(+{len(s) - limit} chars)"
 
 
+PLAYBOOK_PATH = Path("config/scottish_playbook.md")
+
+
+def playbook_text(path: Path = PLAYBOOK_PATH) -> str:
+    """2026-12-10: the desk-research playbook (regime map, tactics, sizing, reality check). Editable without a
+    code change; journaled on every revision. Empty string when the file is missing."""
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return ""
+
+
+def system_prompt_text() -> str:
+    pb = playbook_text()
+    return SYSTEM_PROMPT + ("\n\n=== PLAYBOOK (config/scottish_playbook.md) ===\n" + pb if pb else "")
+
+
 def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable[..., Any]],
               client=None) -> BrainResult:
     """Drive one decision conversation. `tools_impl` maps get_quotes/get_history/get_option_chain to
@@ -204,7 +222,7 @@ def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable
         res.error = f"client: {e}"
         return res
     messages: list[dict] = [{"role": "user", "content": briefing}]
-    system = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
+    system = [{"type": "text", "text": system_prompt_text(), "cache_control": {"type": "ephemeral"}}]
     for _round in range(cfg.max_tool_calls + 2):
         try:
             resp = client.beta.messages.create(

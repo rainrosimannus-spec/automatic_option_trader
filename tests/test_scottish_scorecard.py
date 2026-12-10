@@ -89,3 +89,11 @@ def test_page_template_has_the_scorecard_block_and_spy_line():
     from pathlib import Path
     t = (Path(__file__).resolve().parents[1] / "src/web/templates/scottish.html").read_text()
     assert "Track record by tactic" in t and "const spy =" in t and "vs SPY" in t
+
+
+def test_playbook_is_loaded_into_the_system_prompt(tmp_path):
+    from src.scottish import brain
+    assert brain.playbook_text(tmp_path / "missing.md") == ""
+    text = brain.system_prompt_text()
+    assert "=== PLAYBOOK" in text and "Regime map" in text and "index_premium" in text and "Dry-run baseline" in text
+    assert text.startswith(brain.SYSTEM_PROMPT)
