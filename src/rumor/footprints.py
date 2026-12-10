@@ -125,6 +125,23 @@ def flow_scan(quotes, n_rows: int = 50, min_scans: int = 30, rare_pct: float = 0
 _AWARD = re.compile(r"([A-Z][A-Za-z0-9&.,'\- ]{2,80}?),\s+[A-Z][a-zA-Z.\- ]+,\s+[A-Z][a-zA-Z ]+,\s+(?:is|has been|was)\s+(?:being\s+)?awarded\s+(?:a|an)\s+(?:not-to-exceed\s+|maximum\s+|ceiling\s+)?\$([\d,]+(?:\.\d+)?)")
 
 
+_SECTION = {"ARMY", "NAVY", "AIR", "FORCE", "SPACE", "DEFENSE", "LOGISTICS", "AGENCY", "MARINE", "CORPS", "U.S.", "US", "WASHINGTON", "HEADQUARTERS", "SERVICE", "COMMAND", "MISSILE", "AGENCY,"}
+
+
+def clean_contractor(name: str) -> str:
+    """The regex captures from the previous sentence boundary; keep only the company: drop leading ALL-CAPS section
+    headers (ARMY, NAVY…) and anything up to 'activity' / a sentence end, then the last ≤ 7 words."""
+    words = name.split()
+    cut = 0
+    for i, w in enumerate(words):
+        if w.lower().rstrip(".,;)") in ("activity", "activity)") or w.endswith(".)") or (w.endswith(".") and w.lower() not in ("inc.", "co.", "corp.", "ltd.", "l.p.", "llc.", "n.a.", "s.a.", "jr.")):
+            cut = i + 1
+    words = words[cut:]
+    while words and (words[0].upper() == words[0] and words[0].strip(",.") in _SECTION):
+        words.pop(0)
+    return " ".join(words[-7:]).strip(" ,")
+
+
 def parse_defense_article(text: str) -> list[tuple[str, float]]:
     body = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)))
     out = []
@@ -134,8 +151,7 @@ def parse_defense_article(text: str) -> list[tuple[str, float]]:
             value = float(m.group(2).replace(",", ""))
         except ValueError:
             continue
-        name = re.sub(r"^(?:.*?\.\s+)?([A-Z][^.]*)$", r"\1", name)       # drop a trailing fragment of the previous sentence
-        out.append((name[-80:], value))
+        out.append((clean_contractor(name), value))
     return out
 
 

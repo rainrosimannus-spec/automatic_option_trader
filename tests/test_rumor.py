@@ -316,6 +316,10 @@ def test_defense_article_parser():
            "Lockheed Martin Corp., Fort Worth, Texas, is awarded a $1,200,000,000 modification. Raytheon Co., Tucson, Arizona, was awarded an $8,500,000 firm-fixed-price contract.</p>")
     got = parse_defense_article(txt)
     assert [(n, v) for n, v in got] == [("General Atomics Aeronautical Systems Inc.", 82432888.0), ("Lockheed Martin Corp.", 1.2e9), ("Raytheon Co.", 8.5e6)]
+    from src.rumor.footprints import clean_contractor
+    assert clean_contractor("ARMY L3Harris Global Communications Inc.") == "L3Harris Global Communications Inc."
+    assert clean_contractor("Aberdeen Proving Ground, Maryland, is the contracting activity. General Dynamics Mission Systems Inc.") == "General Dynamics Mission Systems Inc."
+    assert clean_contractor("round Maryland is the contracting activity General Dynamics Mission Systems Inc") == "General Dynamics Mission Systems Inc"
 
 
 def test_footprint_verdict_passes_through_and_ages(fresh_db, monkeypatch):
