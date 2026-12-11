@@ -59,6 +59,8 @@ PRIORS: dict[str, dict] = {
     "late_filing":        {"hit_rate_30m": 0.60, "mean_abs_30m": 400, "mean_signed_30m": 60,  "p_target": 0.40, "half_life_min": 240},
     "borrow_squeeze":     {"hit_rate_30m": 0.50, "mean_abs_30m": 300, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
     "threshold_list":     {"hit_rate_30m": 0.50, "mean_abs_30m": 250, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
+    "insider_cluster":    {"hit_rate_30m": 0.56, "mean_abs_30m": 200, "mean_signed_30m": 40,  "p_target": 0.35, "half_life_min": 240},
+    "insider_sell_unusual": {"hit_rate_30m": 0.54, "mean_abs_30m": 200, "mean_signed_30m": 30, "p_target": 0.30, "half_life_min": 240},
 }
 MIN_N_LIVE = 20
 

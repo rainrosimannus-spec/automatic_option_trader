@@ -145,13 +145,22 @@ def fmp_insiders(limit: int = 100) -> list[Item]:
     rows = _get_json(FMP + "insider-trading/latest", {"page": 0, "limit": limit, "apikey": key}) or []
     out = []
     for r in rows:
-        if (r.get("transactionType") or "")[:1].upper() != "P" or (r.get("acquisitionOrDisposition") or "A") != "A":
-            continue
+        kind = (r.get("transactionType") or "")[:1].upper()
+        ad = (r.get("acquisitionOrDisposition") or "")
+        if not ((kind == "P" and ad in ("A", "")) or (kind == "S" and ad in ("D", ""))):
+            continue                                                      # open-market buys and sales only (awards, gifts, exercises are noise)
         sym = (r.get("symbol") or "").upper()
         shares = float(r.get("securitiesTransacted") or 0); px = float(r.get("price") or 0)
-        title = f"Insider buy: {r.get('reportingName') or '?'} ({r.get('typeOfOwner') or ''}) bought {shares:,.0f} sh @ {px:.2f} ({sym})"
-        out.append(Item("fmp_insider", sym, title, "", r.get("link") or "", _et_to_utc(r.get("filingDate")),
-                        {"value": shares * px, "owner": r.get("typeOfOwner"), "name": r.get("reportingName"), "txn_date": r.get("transactionDate")}))
+        verb = "bought" if kind == "P" else "sold"
+        title = f"Insider {'buy' if kind == 'P' else 'sale'}: {r.get('reportingName') or '?'} ({r.get('typeOfOwner') or ''}) {verb} {shares:,.0f} sh @ {px:.2f} ({sym})"
+        out.append(Item("fmp_insider", sym, title, "", r.get("link") or r.get("url") or "", _et_to_utc(r.get("filingDate")),
+                        {"value": shares * px, "owner": r.get("typeOfOwner"), "name": r.get("reportingName"), "txn_date": r.get("transactionDate"), "kind": kind}))
+    try:
+        from src.rumor.insiders import enrich                            # context: routine vs opportunistic, clusters, unusual sales
+        from src.rumor.riskdata import vol_beta
+        enrich(out, risk=lambda sym: vol_beta(sym))
+    except Exception as e:
+        log.debug("rumor_insider_enrich_skipped", error=str(e)[:120])
     return out
 
 

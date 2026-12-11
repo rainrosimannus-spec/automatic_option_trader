@@ -26,6 +26,8 @@ CLASSES: dict[str, int] = {
     # records batch 2 (src/rumor/records.py, 2026-12-11): filings, scoops, stock loan, threshold lists
     "takeover_rumor": +1, "accounting_flag": -1, "listing_deficiency": -1, "cyber_incident": -1, "debt_default": -1, "late_filing": -1,
     "borrow_squeeze": -1, "threshold_list": -1,
+    # insiders in context (src/rumor/insiders.py, 2026-12-12)
+    "insider_cluster": +1, "insider_sell_unusual": -1,
 }
 # short-seller publishers whose every post is a report (Hindenburg closed 2025-01; Citron/Kerrisdale/Culper sit behind Cloudflare)
 SHORT_SELLER_SOURCES = {"grizzly", "fuzzypanda", "bearcave"}
@@ -76,6 +78,8 @@ def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = 
     if source == "fmp_insider":
         v = float(extra.get("value") or 0)
         owner = (extra.get("owner") or "").lower()
+        if extra.get("kind", "P") == "S":
+            return Verdict("other", 0, 0.1, False, "rules", "insider sale without context (history unavailable)")
         if v >= 100_000 and any(w in owner for w in ("officer", "director", "ceo", "cfo", "president", "10%")):
             return Verdict("insider_buy", +1, min(0.9, 0.5 + v / 2e6), True, "rules", f"insider buy ${v:,.0f}")
         return Verdict("other", 0, 0.1, False, "rules", "small/other insider")
