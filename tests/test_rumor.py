@@ -136,8 +136,13 @@ class FakeQuotes:
         pass
 
 
-def _engine(cfg=None):
+def _engine(cfg=None, intraday_all=True):
+    """intraday_all: the pre-2026-12-11 behaviour (every class trades the intraday trigger/target/trail engine) for the
+    older tests; the strategy tests pass False to get the real seed table."""
     cfg = cfg or RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 2, "min_market_cap": 1e9})
+    if intraday_all and not cfg.strategies:
+        from src.rumor.classify import CLASSES
+        cfg.strategies = {k: {"mode": "with", "entry": "now", "hold_days": 0} for k in CLASSES}
     return RumorEngine(cfg, FakeQuotes(), alerts=None, llm_client=None)
 
 
@@ -336,7 +341,7 @@ def test_footprint_verdict_passes_through_and_ages(fresh_db, monkeypatch):
         assert sig.klass == "gov_contract" and sig.classifier == "footprint" and sig.in_universe
         sig.seen_at = datetime.utcnow() - timedelta(hours=14)                        # seen yesterday evening
         s.flush()
-        assert [c.symbol for c in eng.candidates(s)] == ["LMT"]                      # still actionable (18 h window)
+        assert [c.symbol for c, _st in eng.candidates(s)] == ["LMT"]                 # still actionable (18 h window)
         sig.klass = "takeover"
         s.flush()
         assert eng.candidates(s) == []                                                # a headline that old is not
@@ -447,3 +452,112 @@ def test_court_rulings_parser_judge_and_dedupe(monkeypatch, tmp_path):
     out = fp.court_rulings(client=None, fetch=lambda since: results, today=today)
     assert out[0].extra["verdict"].direction == 0 and out[0].extra["judged_direction"] == 0
     assert out[1].extra["judged_direction"] == -1 and out[1].extra["verdict"].direction == 0 and out[1].extra["verdict"].confidence == 0.5
+
+
+# ── per-class strategies (Rain 2026-12-11) ───────────────────────────────────
+def test_strategy_table_resolution_and_calendar():
+    from datetime import date, datetime
+    from src.rumor import strategies as S
+    t = S.resolve()
+    assert t["gov_contract"].mode == "with" and t["short_pressure"].mode == "fade" and t["trial_terminated"].mode == "fade"
+    assert t["short_pressure"].side_for(-1) == "LONG" and t["gov_contract"].side_for(1) == "LONG" and "takeover" not in t
+    t2 = S.resolve({"takeover": {"mode": "with", "entry": "now", "hold_days": 0}, "gov_contract": {"mode": "off"}})
+    assert t2["takeover"].active and t2["takeover"].entry == "now" and t2["takeover"].source == "settings" and not t2["gov_contract"].active
+    # a 17:00 ET DoD list (22:00 UTC) trades at the next session's open; a Friday evening → Monday; Thanksgiving skipped
+    assert S.trade_day(datetime(2026, 12, 10, 22, 0)) == date(2026, 12, 11)
+    assert S.trade_day(datetime(2026, 12, 11, 22, 0)) == date(2026, 12, 14)
+    assert S.trade_day(datetime(2026, 12, 11, 13, 0)) == date(2026, 12, 11)          # 08:00 ET same day
+    assert S.hold_until(date(2026, 11, 23), 5) == date(2026, 11, 30)                  # Mon → Mon across Thanksgiving
+    assert S.exit_due(S.ET.localize(datetime(2026, 11, 30, 15, 50)), date(2026, 11, 30)) and not S.exit_due(S.ET.localize(datetime(2026, 11, 30, 15, 49)), date(2026, 11, 30))
+    assert S.exit_due(S.ET.localize(datetime(2026, 12, 24, 12, 50)), date(2026, 12, 24))   # early close 13:00
+
+
+def test_multiday_bet_lifecycle_and_eod_keeps_it(fresh_db, monkeypatch):
+    """A gov_contract signal seen at 17:00 ET: no entry that evening, entry at the next open, NOT flattened at 15:55,
+    exit 10 min before the close of the 5th session; a short_pressure (−1) signal is FADED → LONG."""
+    from datetime import date, datetime
+    import src.rumor.trader as tr
+    eng = _engine(RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 3, "min_market_cap": 1e9}), intraday_all=False)
+    with rdb.rum_session() as s:
+        s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 22, 0), published_at=datetime(2026, 12, 10, 21, 30), source="dod", symbol="LMT", klass="gov_contract", direction=1, confidence=0.8, in_universe=True, dedupe_key="a"))
+        s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 23, 0), published_at=datetime(2026, 12, 10, 23, 0), source="finra", symbol="XYZ", klass="short_pressure", direction=-1, confidence=0.7, in_universe=True, dedupe_key="b"))
+        s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 23, 0), published_at=datetime(2026, 12, 10, 23, 0), source="fmp", symbol="TKO", klass="takeover", direction=1, confidence=0.9, in_universe=True, dedupe_key="c"))
+    eng.quotes.set("LMT", 99.9, 100.1, 100.0); eng.quotes.set("XYZ", 49.95, 50.05, 50.0); eng.quotes.set("TKO", 20.0, 20.02, 20.01)
+    clock = {"t": tr.ET.localize(datetime(2026, 12, 10, 18, 0))}
+    monkeypatch.setattr(tr, "now_et", lambda: clock["t"])
+    eng.manage()
+    with rdb.rum_session() as s:
+        assert eng.open_bets(s) == []                                                  # evening: open-entry strategies wait
+    clock["t"] = tr.ET.localize(datetime(2026, 12, 11, 9, 32))
+    eng.manage()
+    with rdb.rum_session() as s:
+        bets = {b.symbol: b for b in eng.open_bets(s)}
+        assert set(bets) == {"LMT", "XYZ"}                                             # takeover has no strategy → scored only
+        assert bets["XYZ"].side == "LONG" and bets["XYZ"].strategy == "fade" and bets["LMT"].strategy == "with"
+        assert bets["LMT"].hold_until == "2026-12-17" and abs(bets["LMT"].stop_price - bets["LMT"].entry_price * 0.95) < 0.01
+    assert eng.flatten_all("eod") == 0                                                 # the close keeps multi-day bets
+    clock["t"] = tr.ET.localize(datetime(2026, 12, 15, 15, 56))
+    eng.manage()
+    with rdb.rum_session() as s:
+        assert len(eng.open_bets(s)) == 2                                              # day 3: still held
+    eng.quotes.set("XYZ", 47.3, 47.4, 47.35)                                           # −5.3%: stop
+    clock["t"] = tr.ET.localize(datetime(2026, 12, 16, 11, 0))
+    eng.manage()
+    clock["t"] = tr.ET.localize(datetime(2026, 12, 17, 15, 51))
+    eng.quotes.set("LMT", 102.9, 103.1, 103.0)
+    eng.manage()
+    with rdb.rum_session() as s:
+        closed = {b.symbol: b for b in s.query(rdb.Bet).filter(rdb.Bet.status == "closed").all()}
+        assert closed["XYZ"].exit_reason == "stop" and closed["XYZ"].pnl < 0
+        assert closed["LMT"].exit_reason == "hold_end" and closed["LMT"].pnl > 0
+        assert eng.open_bets(s) == []
+    # a settings override can switch a class to the intraday engine
+    eng.cfg.strategies = {"takeover": {"mode": "with", "entry": "now", "hold_days": 0}}
+    eng._strategies_at = 0.0
+    with rdb.rum_session() as s:
+        assert eng.strategies(s)["takeover"].entry == "now"
+
+
+def test_multiday_scorer_and_live_refit(fresh_db):
+    from datetime import date, datetime, timedelta
+    from src.rumor.impact import refit_strategies, score_multiday_signals
+    days = [date(2026, 11, 2) + timedelta(days=i) for i in range(40)]
+    sess = [d for d in days if d.weekday() < 5 and d != date(2026, 11, 26)]
+    def fetch(sym, start, end):
+        rows = []
+        for i, d in enumerate(sess):
+            base = 100.0 if sym != "SPY" else 500.0
+            drift = (1.01 ** i) if sym == "UP" else (0.99 ** i if sym == "DN" else 1.0)
+            rows.append({"date": d.isoformat(), "open": base * drift, "close": base * drift * 1.001})
+        return rows
+    with rdb.rum_session() as s:
+        for i in range(32):                                                            # 32 odds_jump signals, all +1 on a riser → promote WITH
+            s.add(rdb.Signal(seen_at=datetime(2026, 11, 2 + (i % 10), 22, 0), source="pm", symbol="UP", klass="odds_jump", direction=1, confidence=0.7, in_universe=True, dedupe_key=f"u{i}"))
+        for i in range(32):                                                            # 32 gov_contract +1 on a faller → demote the seed
+            s.add(rdb.Signal(seen_at=datetime(2026, 11, 2 + (i % 10), 22, 0), source="dod", symbol="DN", klass="gov_contract", direction=1, confidence=0.7, in_universe=True, dedupe_key=f"d{i}"))
+        s.add(rdb.Signal(seen_at=datetime(2026, 12, 9, 22, 0), source="dod", symbol="DN", klass="gov_contract", direction=1, confidence=0.7, in_universe=True, dedupe_key="fresh"))
+        n = score_multiday_signals(s, fetch=fetch, today=date(2026, 12, 11))
+        assert n == 64
+        fresh = s.query(rdb.Signal).filter(rdb.Signal.dedupe_key == "fresh").one()
+        assert fresh.scored_d5_at is None                                              # d5 not in yet
+        up = s.query(rdb.Signal).filter(rdb.Signal.symbol == "UP").first()
+        assert up.move_d5 > 350 and up.xs_d5 > 350                                     # ~+4% over 4 sessions from the open, SPY flat
+        table = refit_strategies(s)
+        assert table["odds_jump"].mode == "with" and table["odds_jump"].source == "live"
+        assert table["gov_contract"].mode == "off" and "demote" in table["gov_contract"].note
+        assert table["short_pressure"].mode == "fade"                                  # untouched seed (no live evidence)
+        rows = {r.klass: r for r in s.query(rdb.StrategyRow).all()}
+        assert rows["odds_jump"].live_n == 32 and rows["gov_contract"].live_t < -2
+
+
+def test_db_migration_adds_new_columns(tmp_path):
+    import sqlite3
+    from src.rumor import db as rdb2
+    p = tmp_path / "old.db"
+    con = sqlite3.connect(p)
+    con.execute("create table rum_bets (id integer primary key, symbol varchar(16), status varchar(12))")
+    con.execute("insert into rum_bets (symbol, status) values ('AAA', 'open')"); con.commit(); con.close()
+    rdb2.reset_engine_for_tests(str(p))
+    with rdb2.rum_session() as s:
+        b = s.query(rdb2.Bet).first()
+        assert b.symbol == "AAA" and b.strategy is None and b.hold_until is None     # row survived, columns exist

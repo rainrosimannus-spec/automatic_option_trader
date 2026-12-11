@@ -52,13 +52,13 @@
 
   <div class="grid md:grid-cols-2 gap-4">
     <div class="bg-gray-800 rounded p-3">
-      <h2 class="font-semibold mb-2">Open bets <span class="text-xs text-gray-500">— exit stack: limit at target, then trailing {{ "%.1f"|format(cfg.trail_pct*100) }}%, disaster stop −{{ "%.1f"|format(cfg.rails.disaster_stop_pct*100) }}%, flat at {{ cfg.flat_by_et }} ET</span></h2>
+      <h2 class="font-semibold mb-2">Open bets <span class="text-xs text-gray-500">— multi-day strategies hold to the close of their last day (stop per strategy); intraday ones: target → trail {{ "%.1f"|format(cfg.trail_pct*100) }}%, stop −{{ "%.1f"|format(cfg.rails.disaster_stop_pct*100) }}%, flat at {{ cfg.flat_by_et }} ET</span></h2>
       {% if open_bets %}
       <table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">since</th><th class="text-left">bet</th><th class="text-right">entry</th><th class="text-right">target</th><th class="text-right">high water</th><th class="text-left">trail</th></tr>
         {% for b in open_bets %}<tr class="border-t border-gray-700 align-top"><td class="whitespace-nowrap">{{ b.entry_time.strftime("%H:%M") if b.entry_time }}</td>
           <td>{{ b.side }} {{ b.quantity }} <b>{{ b.symbol }}</b> <span class="text-amber-300">{{ b.klass }}</span><div class="text-gray-500">{{ b.note[:110] }}</div></td>
           <td class="text-right">{{ "%.2f"|format(b.entry_price) }}</td><td class="text-right">{{ "%.2f"|format(b.target_price) }}</td><td class="text-right">{{ "%.2f"|format(b.high_water) }}</td>
-          <td>{% if b.trail_armed %}<span class="text-emerald-400">armed @ {{ "%.2f"|format(b.trail_stop) }}</span>{% else %}<span class="text-gray-500">waiting for target</span>{% endif %}</td></tr>{% endfor %}
+          <td>{% if b.strategy and b.strategy != "intraday" %}<span class="text-sky-300">{{ b.strategy }} · hold to {{ b.hold_until }}</span>{% if b.stop_price %}<div class="text-gray-500">stop {{ "%.2f"|format(b.stop_price) }}</div>{% endif %}{% elif b.trail_armed %}<span class="text-emerald-400">armed @ {{ "%.2f"|format(b.trail_stop) }}</span>{% else %}<span class="text-gray-500">waiting for target</span>{% endif %}</td></tr>{% endfor %}
       </table>{% else %}<div class="text-sm text-gray-500">flat</div>{% endif %}
     </div>
     <div class="bg-gray-800 rounded p-3">
@@ -80,6 +80,13 @@
       <table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">class</th><th class="text-right">bets</th><th class="text-right">hit</th><th class="text-right">P&L</th><th class="text-right">fees</th></tr>
         {% for r in by_class %}<tr class="border-t border-gray-700"><td>{{ r.klass }}</td><td class="text-right">{{ r.n }}</td><td class="text-right">{{ "%.0f"|format(r.hit*100) }}%</td><td class="text-right {{ 'text-emerald-400' if r.pnl > 0 else ('text-red-400' if r.pnl < 0 else '') }}">${{ "%+.2f"|format(r.pnl) }}</td><td class="text-right">${{ "%.2f"|format(r.fees) }}</td></tr>{% endfor %}
       </table>{% else %}<div class="text-sm text-gray-500">no closed bets yet</div>{% endif %}
+      <h2 class="font-semibold mt-4 mb-2">Strategies by class <span class="text-xs text-gray-500">— Rain 2026-12-11: trade the direction and horizon the data earn on. Seeded from the 60-day study (market-adjusted vs SPY); "live" = re-decided from the detector's own 5-day scores (promote at n ≥ 30, |t| ≥ 2.5; demote when the sign disagrees). OFF = scored only.</span></h2>
+      {% if strategies %}
+      <table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">class</th><th class="text-left">mode</th><th class="text-left">entry</th><th class="text-right">hold</th><th class="text-right">stop</th><th class="text-right">edge bp</th><th class="text-right">live n</th><th class="text-right">live xs d5</th><th class="text-right">t</th><th class="text-left">source</th></tr>
+        {% for r in strategies %}<tr class="border-t border-gray-700 {% if r.mode == 'off' %}text-gray-500{% endif %}"><td>{{ r.klass }}</td><td>{% if r.mode == 'with' %}<span class="text-emerald-400">with</span>{% elif r.mode == 'fade' %}<span class="text-amber-300">fade</span>{% else %}off{% endif %}</td>
+          <td>{{ r.entry }}</td><td class="text-right">{{ r.hold_days }} d</td><td class="text-right">{{ "%.0f"|format(r.stop_pct*100) }}%</td><td class="text-right">{{ "%.0f"|format(r.edge_bp) }}</td>
+          <td class="text-right">{{ r.live_n }}</td><td class="text-right">{{ "%+.0f"|format(r.live_xs_d5) if r.live_n else "–" }}</td><td class="text-right">{{ "%.1f"|format(r.live_t) if r.live_n else "–" }}</td><td title="{{ r.note }}">{{ r.source }}</td></tr>{% endfor %}
+      </table>{% else %}<div class="text-sm text-gray-500">strategy table not built yet (process start writes it)</div>{% endif %}
       <h2 class="font-semibold mt-4 mb-2">Impact vector <span class="text-xs text-gray-500">— expected signed move at 30 min (bp), hit rate, chance of +50 bp; "prior" = literature until 20 scored signals, then fitted from what the detector saw</span></h2>
       {% if stats %}
       <div class="max-h-64 overflow-y-auto"><table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">class</th><th class="text-right">n</th><th class="text-right">signed 30m</th><th class="text-right">|move| 30m</th><th class="text-right">hit</th><th class="text-right">P(+50bp)</th><th class="text-left">source</th></tr>

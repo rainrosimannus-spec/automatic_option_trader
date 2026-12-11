@@ -17,6 +17,8 @@ class RumorRails(BaseModel):
     min_avg_volume: float = 1e6              # shares — OR —
     min_avg_dollar_volume: float = 5e7       # $50M a day (a $600 stock trades fewer shares)
     allow_short: bool = False                # dry run scores shorts on paper; live shorts need locate/borrow
+    allow_overnight: bool = True             # Rain 2026-12-11: multi-day holds where the data earn (per-class strategies); False = intraday only
+    max_hold_days: int = 10                  # cap on any strategy's hold
 
 
 class RumorConfig(BaseModel):
@@ -54,6 +56,7 @@ class RumorConfig(BaseModel):
     finra_taf_per_share: float = 0.000195    # on sells, cap 9.79 (FINRA 2026; $0 holiday Oct–Dec 2026 — charged anyway, conservative)
     finra_taf_cap: float = 9.79
     rails: RumorRails = RumorRails()
+    strategies: dict = {}                    # per-class overrides of src/rumor/strategies.SEED: {klass: {mode, entry, hold_days, stop_pct, edge_bp, note}}
     alert_prefix: str = "📡 Rumor"
 
     @property

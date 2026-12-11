@@ -41,6 +41,11 @@ class Signal(RumBase):
     move_60m: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     move_close: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     scored_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # multi-day horizon (daily closes from the first reachable open; bp signed in the signal's direction; xs = minus SPY)
+    move_d1: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    move_d5: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    xs_d5: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    scored_d5_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     traded: Mapped[bool] = mapped_column(Boolean, default=False)
     note: Mapped[str] = mapped_column(Text, default="")
 
@@ -65,6 +70,10 @@ class Bet(RumBase):
     fees: Mapped[float] = mapped_column(Float, default=0.0)
     pnl: Mapped[float] = mapped_column(Float, default=0.0)                    # net of fees, USD
     status: Mapped[str] = mapped_column(String(12), default="open")           # pending | open | closed | rejected
+    strategy: Mapped[str] = mapped_column(String(24), default="intraday")     # intraday | with | fade
+    hold_until: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)   # ISO date of the last session held (multi-day)
+    stop_price: Mapped[float] = mapped_column(Float, default=0.0)
+    last_mark: Mapped[float] = mapped_column(Float, default=0.0)
     dry: Mapped[bool] = mapped_column(Boolean, default=True)
     ibkr_order_ids: Mapped[str] = mapped_column(Text, default="[]")
     note: Mapped[str] = mapped_column(Text, default="")
@@ -130,8 +139,38 @@ def get_rum_engine(path: str | None = None):
         with _engine.connect() as c:                      # WAL: the fast loop and the poller write concurrently
             c.exec_driver_sql("PRAGMA journal_mode=WAL")
         RumBase.metadata.create_all(_engine)
+        _migrate(_engine)
         _Session = sessionmaker(bind=_engine, expire_on_commit=False)
     return _engine
+
+
+def _migrate(engine) -> None:
+    """create_all never alters an existing table: add the columns that later versions introduced (idempotent)."""
+    with engine.connect() as c:
+        for table in RumBase.metadata.sorted_tables:
+            have = {row[1] for row in c.exec_driver_sql(f"PRAGMA table_info({table.name})").fetchall()}
+            for col in table.columns:
+                if col.name not in have:
+                    typ = col.type.compile(engine.dialect)
+                    c.exec_driver_sql(f"ALTER TABLE {table.name} ADD COLUMN {col.name} {typ}")
+        c.commit()
+
+
+class StrategyRow(RumBase):
+    """The live strategy table (seed → nightly refit → settings override), kept for the page and the journal."""
+    __tablename__ = "rum_strategies"
+    klass: Mapped[str] = mapped_column(String(32), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), default="off")
+    entry: Mapped[str] = mapped_column(String(8), default="open")
+    hold_days: Mapped[int] = mapped_column(Integer, default=5)
+    stop_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    edge_bp: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(16), default="seed")
+    live_n: Mapped[int] = mapped_column(Integer, default=0)
+    live_xs_d5: Mapped[float] = mapped_column(Float, default=0.0)      # mean excess move at d5 in the SIGNAL's direction (bp)
+    live_t: Mapped[float] = mapped_column(Float, default=0.0)
+    note: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 def reset_engine_for_tests(path: str) -> None:

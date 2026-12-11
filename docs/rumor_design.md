@@ -49,6 +49,31 @@ spot: the name lookup can land on a same-first-word company (Kestra Advisory →
 0-direction on unclear entries limits it. Volume seen at launch: ~10 material company entries per two days, 3–4 mapping to tickers,
 mostly consumer-suit settlements that the model should rate 0.
 
+## Per-class strategies (2026-12-11, Rain: "rebuild the system to the direction it actually earns")
+The intraday engine lost on every class both WITH the signal and INVERTED (scripts/rumor_exit_variants.py, variants H–J): no same-day
+drift survives the trigger slippage and costs, whichever side you stand on. Measured over 0–10 trading days instead
+(scripts/rumor_horizon_study.py, market-adjusted against SPY, entry at the first reachable open, daily closes), four classes carry a
+multi-day move that is consistent across both months of the sample:
+
+| class | direction | hold | mean vs SPY | t | hit | n |
+|---|---|---|---|---|---|---|
+| gov_contract (DoD award list) | with | open → close d5 | +273 bp | 4.4 | 76% | 54 |
+| trial_terminated (ClinicalTrials.gov) | **fade** (long) | open → close d5 | +244 bp | 3.6 | 70% | 47 |
+| short_pressure (FINRA short volume) | **fade** (long) | open → close d5 | +209 bp | 3.1 | 65% | 75 |
+| earnings_beat (headlines) | with | open → close d5, 3% stop | +96 bp | 3.4 | 54% | 385 |
+
+Everything else (takeover, guidance, FDA, analyst, flow, halts, court rulings, odds…) is OFF = scored only. Implementation
+(src/rumor/strategies.py, engine in trader.py): a signal's trade day is the session whose open follows it (today if seen before
+09:25 ET); entry at the first RTH quote 09:31–10:30 ET with spread ≤ 40 bp, marketable limit, no trigger; the bet holds through the
+closes (the 15:55 flatten touches only intraday bets) and exits 10 min before the close of its 5th session or at the strategy's stop.
+Fade = the bet takes the opposite side of the signal; all four seeded strategies end up LONG, so live mode stays long-only. Ranking:
+strategy edge × confidence; 5 slots of cash / 5. Nightly the scorer fills move_d1 / move_d5 / xs_d5 (excess over SPY from the trade-day
+open) for EVERY in-universe signal, traded or not, and `refit_strategies` promotes an OFF class when its live xs_d5 has n ≥ 30 and
+|t| ≥ 2.5 (sign picks with/fade) and demotes a seeded one when live n ≥ 30 disagrees; changes are journaled and alerted. Rain's hand
+wins via settings.yaml `rumor.strategies: {klass: {mode, entry, hold_days, stop_pct}}`. Caveats stated up front: 60 days, 47–75
+observations per footprint class, horizons chosen in-sample (multiple comparisons), market-adjusted but not beta-adjusted; the live
+5-day scorer is the judge and will demote what does not hold.
+
 ## Why it may fail (stated up front, to be judged by the dry run)
 News-driven moves are mostly complete within seconds for machine-read sources; a 60-second poller buys after the move. The
 evidence sweep ranks catalyst classes by how much is left minutes later; the dry run measures it. A 0.5% target with no stop

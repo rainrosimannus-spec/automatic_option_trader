@@ -159,3 +159,88 @@ def expected_edge_bp(klass: str, confidence: float, stats: dict[str, dict], cost
     """Selection score: confidence-weighted expected signed move at 30 min, minus round-trip costs (bp)."""
     st = stats.get(klass) or PRIORS.get(klass) or PRIORS["other"]
     return confidence * float(st.get("mean_signed_30m", 0.0)) - cost_bp
+
+
+# ── multi-day horizon (Rain 2026-12-11: trade the direction and the horizon the data earn on) ─────────────────────────
+def daily_closes(symbol: str, start, end, fetch=None) -> list[dict]:
+    """[{d, o, c}] oldest first from FMP historical-price-eod/full ([] on failure)."""
+    try:
+        if fetch is not None:
+            rows = fetch(symbol, start, end)
+        else:
+            r = requests.get(FMP + "historical-price-eod/full", params={"symbol": symbol, "from": start.isoformat(), "to": end.isoformat(), "apikey": _key()}, timeout=20)
+            rows = r.json() if r.status_code == 200 else []
+        out = [{"d": str(x["date"])[:10], "o": float(x["open"]), "c": float(x["close"])} for x in rows if isinstance(x, dict) and x.get("close") and x.get("open")]
+        return sorted(out, key=lambda x: x["d"])
+    except Exception as e:
+        log.debug("rumor_daily_failed", symbol=symbol, error=str(e)[:120])
+        return []
+
+
+def score_multiday_signals(s, fetch=None, today=None, max_n: int = 300) -> int:
+    """Nightly: for signals whose trade day is ≥ 5 sessions old and still unscored at d5, fill move_d1 / move_d5 (from the
+    trade-day open, bp signed in the signal's direction) and xs_d5 (minus SPY over the same window). Traded or not."""
+    from sqlalchemy import select
+    from src.rumor.strategies import add_sessions, trade_day
+    today = today or datetime.now(ET).date()
+    rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.scored_d5_at.is_(None), rdb.Signal.symbol != "", rdb.Signal.direction != 0,
+                                                     rdb.Signal.in_universe.is_(True)).order_by(rdb.Signal.id.asc()).limit(max_n)).all())
+    cache: dict[str, list[dict]] = {}
+    def closes(sym, start):
+        if sym not in cache:
+            cache[sym] = daily_closes(sym, start - timedelta(days=3), today, fetch=fetch)
+        return cache[sym]
+    n = 0
+    for sig in rows:
+        day = trade_day(sig.seen_at)
+        if add_sessions(day, 4) >= today:               # d5 close not in yet
+            continue
+        dl = closes(sig.symbol, day); sp = closes("SPY", day)
+        i = next((k for k, r in enumerate(dl) if r["d"] >= day.isoformat()), None)
+        j = next((k for k, r in enumerate(sp) if r["d"] >= day.isoformat()), None)
+        sig.scored_d5_at = datetime.utcnow()
+        if i is None or j is None or i + 4 >= len(dl) or j + 4 >= len(sp) or dl[i]["d"] != day.isoformat():
+            continue
+        sgn = 1 if sig.direction > 0 else -1
+        e, se = dl[i]["o"], sp[j]["o"]
+        sig.move_d1 = (dl[i]["c"] / e - 1) * 1e4 * sgn
+        sig.move_d5 = (dl[i + 4]["c"] / e - 1) * 1e4 * sgn
+        sig.xs_d5 = sig.move_d5 - (sp[j + 4]["c"] / se - 1) * 1e4 * sgn
+        n += 1
+    return n
+
+
+def refit_strategies(s, overrides: dict | None = None) -> dict:
+    """Live evidence per class (mean xs_d5, t) → promote an OFF class when n ≥ 30 and |t| ≥ 2.5 (sign picks with/fade), demote a
+    seeded one when live n ≥ 30 and the sign disagrees or |t| < 1. Writes rum_strategies; returns the resolved table."""
+    import math
+    from sqlalchemy import select
+    from src.rumor.strategies import LIVE_DEMOTE_N, LIVE_PROMOTE_N, LIVE_PROMOTE_T, SEED, Strategy, resolve
+    rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.xs_d5.isnot(None), rdb.Signal.direction != 0)).all())
+    by: dict[str, list[float]] = {}
+    for r in rows:
+        by.setdefault(r.klass or "other", []).append(float(r.xs_d5))
+    live: dict[str, Strategy] = {}
+    evidence: dict[str, tuple[int, float, float]] = {}
+    for klass, xs in by.items():
+        n = len(xs); m = sum(xs) / n
+        sd = math.sqrt(sum((x - m) ** 2 for x in xs) / n) or 1.0
+        t = m / (sd / math.sqrt(n))
+        evidence[klass] = (n, m, t)
+        seed = SEED.get(klass)
+        if seed is None or not seed.active:
+            if n >= LIVE_PROMOTE_N and abs(t) >= LIVE_PROMOTE_T:
+                live[klass] = Strategy(klass, "with" if m > 0 else "fade", "open", 5, 0.05, abs(m), "live", f"live promote: xs_d5 {m:+.0f} bp, t {t:.1f}, n {n}")
+        else:
+            seed_sign = 1 if seed.mode == "with" else -1
+            if n >= LIVE_DEMOTE_N and (m * seed_sign <= 0 or abs(t) < 1.0):
+                live[klass] = Strategy(klass, "off", seed.entry, seed.hold_days, seed.stop_pct, 0.0, "live", f"live demote: xs_d5 {m:+.0f} bp, t {t:.1f}, n {n} disagrees with the seed")
+    table = resolve(overrides, live)
+    for klass in set(table) | set(evidence):
+        st = table.get(klass) or Strategy(klass)
+        row = s.get(rdb.StrategyRow, klass) or rdb.StrategyRow(klass=klass)
+        n, m, t = evidence.get(klass, (0, 0.0, 0.0))
+        row.mode, row.entry, row.hold_days, row.stop_pct, row.edge_bp, row.source, row.note = st.mode, st.entry, st.hold_days, st.stop_pct, st.edge_bp, st.source, st.note[:400]
+        row.live_n, row.live_xs_d5, row.live_t, row.updated_at = n, m, t, datetime.utcnow()
+        s.add(row)
+    return table

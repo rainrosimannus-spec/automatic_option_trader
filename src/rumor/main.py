@@ -62,9 +62,13 @@ def main() -> int:
     quotes = Quotes(cfg)
     quotes.connect()
     engine = RumorEngine(cfg, quotes, _alerts(settings), _llm(cfg))
+    from src.rumor.impact import refit_strategies, score_multiday_signals
     with rdb.rum_session() as s:
         rdb.journal(s, "start", f"process started; dry_run {cfg.dry_run}; paper capital {cfg.paper_capital:.0f}; quotes via :{cfg.quotes_port} ({'up' if quotes.connected() else 'FMP fallback'})")
         engine.stats(s)
+        table = refit_strategies(s, cfg.strategies)
+        act = [f"{k}:{st.mode}/{st.entry}/{st.hold_days}d" for k, st in sorted(table.items()) if st.active]
+        rdb.journal(s, "stats", f"strategies active: {', '.join(act) or 'none'}; all other classes scored only")
     engine.alert(f"started — {'DRY RUN' if cfg.dry_run else 'LIVE'}, capital {cfg.paper_capital:.0f}, {cfg.rails.max_concurrent} slots, target +{cfg.target_net_pct:.1%} net")
 
     sched = BackgroundScheduler(timezone=pytz.UTC)
@@ -132,7 +136,15 @@ def main() -> int:
             stats = refit_class_stats(s)
             live = {k: v for k, v in stats.items() if v["source"] == "live"}
             rdb.journal(s, "stats", f"scored {n} signals; live-fitted classes: {', '.join(sorted(live)) or 'none yet (priors)'}")
+            n5 = score_multiday_signals(s)
+            before = {k: st.mode for k, st in engine.strategies(s).items()}
+            table = refit_strategies(s, cfg.strategies)
+            changed = [f"{k}: {before.get(k, 'off')} → {st.mode} ({st.note[:80]})" for k, st in table.items() if before.get(k, "off") != st.mode]
+            rdb.journal(s, "stats", f"5-day scores filled for {n5} signals" + (f"; STRATEGY CHANGES: {'; '.join(changed)}" if changed else "; strategies unchanged"))
+            if changed:
+                engine.alert("strategy table changed by live evidence: " + "; ".join(changed)[:300], priority="high")
         engine._stats_at = 0.0
+        engine._strategies_at = 0.0
     sched.add_job(safe(nightly, "nightly"), CronTrigger(hour=20, minute=30, day_of_week="mon-fri", timezone=et), id="nightly", name="Score signals + refit", misfire_grace_time=3600)
 
     def control():

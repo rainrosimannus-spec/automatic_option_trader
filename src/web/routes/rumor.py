@@ -60,6 +60,7 @@ def _page_data() -> dict:
         n_signals_24h = s.scalar(select(func.count(rdb.Signal.id)).where(rdb.Signal.seen_at >= datetime.utcnow() - timedelta(hours=24))) or 0
         stats = list(s.scalars(select(rdb.ClassStat).order_by(rdb.ClassStat.mean_signed_30m.desc())).all())
         journal = list(s.scalars(select(rdb.Journal).order_by(rdb.Journal.id.desc()).limit(80)).all())
+        strategies = list(s.scalars(select(rdb.StrategyRow).order_by(rdb.StrategyRow.edge_bp.desc(), rdb.StrategyRow.klass.asc())).all())
         state = {k: rdb.get_state(s, k) for k in ("paused", "day", "day_start_nlv", "cash", "halt_day", "request_flatten")}
         first = s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc()).limit(1)).first()
     nlv = last.nlv if last else float(state.get("cash") or cfg.paper_capital)
@@ -74,7 +75,7 @@ def _page_data() -> dict:
         "pnl_total": sum(b.pnl for b in closed), "fees_total": sum(b.fees for b in closed),
         "wins": sum(1 for b in closed if b.pnl > 0), "pnl_today": sum(b.pnl for b in closed_today), "n_today": len(closed_today),
         "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,
-        "by_class": class_table(closed), "stats": stats, "journal": journal, "state": state,
+        "by_class": class_table(closed), "stats": stats, "journal": journal, "state": state, "strategies": strategies,
         "halted_today": state.get("halt_day") == today_et, "now": datetime.utcnow(),
     }
 
@@ -88,7 +89,7 @@ async def rumor_page(request: Request):
         cfg = get_rumor_config()
         data = {"error": str(e), "cfg": cfg, "armed": cfg.armed, "last": None, "nlv": 0, "start_nlv": 0, "day0": 0, "ret_total": 0, "ret_day": 0,
                 "perf": {"labels": [], "actual": []}, "open_bets": [], "closed": [], "n_closed": 0, "pnl_total": 0, "fees_total": 0, "wins": 0,
-                "pnl_today": 0, "n_today": 0, "signals": [], "n_signals_total": 0, "n_signals_24h": 0, "by_class": [], "stats": [], "journal": [],
+                "pnl_today": 0, "n_today": 0, "signals": [], "n_signals_total": 0, "n_signals_24h": 0, "by_class": [], "stats": [], "journal": [], "strategies": [],
                 "state": {}, "halted_today": False, "now": datetime.utcnow()}
     return templates.TemplateResponse("rumor.html", {"request": request, **data})
 

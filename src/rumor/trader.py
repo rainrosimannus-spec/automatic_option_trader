@@ -21,6 +21,7 @@ from src.rumor.config import RumorConfig
 from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
 from src.rumor.quotes import Q, Quotes
 from src.rumor.sources import Item, poll_all
+from src.rumor.strategies import Strategy, exit_due, hold_until, in_open_entry_window, resolve, trade_day
 from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_text
 
 log = get_logger(__name__)
@@ -54,6 +55,8 @@ class RumorEngine:
         self._stats: dict[str, dict] = {}
         self._stats_at = 0.0
         self._name_cache: dict[str, str] = {}
+        self._strategies: dict[str, Strategy] = {}
+        self._strategies_at = 0.0
 
     # ── helpers ─────────────────────────────────────────────────────
     def alert(self, text: str, priority: str = "default") -> None:
@@ -69,6 +72,24 @@ class RumorEngine:
             self._stats = refit_class_stats(s)
             self._stats_at = time.time()
         return self._stats
+
+    def strategies(self, s) -> dict[str, Strategy]:
+        """Seed ← live refit rows ← settings overrides; multi-day strategies drop out when overnight holds are not allowed."""
+        if time.time() - self._strategies_at > 600 or not self._strategies:
+            live = {}
+            for row in s.scalars(select(rdb.StrategyRow).where(rdb.StrategyRow.source == "live")).all():
+                live[row.klass] = Strategy(row.klass, row.mode, row.entry, row.hold_days, row.stop_pct, row.edge_bp, "live", row.note)
+            table = resolve(self.cfg.strategies, live)
+            r = self.cfg.rails
+            out = {}
+            for k, st in table.items():
+                if st.hold_days > 0 and not r.allow_overnight:
+                    st = Strategy(k, "off", st.entry, st.hold_days, st.stop_pct, 0.0, st.source, "overnight holds disabled by the rails")
+                if st.hold_days > r.max_hold_days:
+                    st = Strategy(k, st.mode, st.entry, r.max_hold_days, st.stop_pct, st.edge_bp, st.source, st.note)
+                out[k] = st
+            self._strategies, self._strategies_at = out, time.time()
+        return self._strategies
 
     def fees(self, qty: int, price: float, sell: bool) -> float:
         c = self.cfg
@@ -178,20 +199,34 @@ class RumorEngine:
         return {"items": len(items), "new": new, "stored": len(pending), "llm": llm_used}
 
     # ── 2. select ─────────────────────────────────────────────────────────
-    def candidates(self, s) -> list[rdb.Signal]:
+    def candidates(self, s, t: Optional[datetime] = None) -> list[tuple[rdb.Signal, Strategy]]:
+        """Signals whose class has an ACTIVE strategy: 'open' strategies on their trade day inside the opening window, 'now'
+        strategies while fresh. Ranked by the strategy's expected edge × confidence."""
+        t = t or now_et()
         now = datetime.utcnow()
-        widest = now - timedelta(minutes=max([self.cfg.signal_max_age_min, *MAX_AGE_MIN.values()]))
+        table = self.strategies(s)
+        active = {k for k, st in table.items() if st.active}
+        if not active:
+            return []
+        oldest = now - timedelta(hours=96)
         rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.in_universe.is_(True), rdb.Signal.direction != 0, rdb.Signal.is_new.is_(True),
-                                                        rdb.Signal.confidence >= 0.6, rdb.Signal.traded.is_(False),
-                                                        rdb.Signal.seen_at >= widest)).all())
-        stats = self.stats(s)
-        def fresh(r):
-            cutoff = now - timedelta(minutes=MAX_AGE_MIN.get(r.klass, self.cfg.signal_max_age_min))
-            return r.seen_at >= cutoff and (r.published_at is None or r.published_at >= cutoff)
-        rows = [r for r in rows if fresh(r)]
-        rows = [r for r in rows if (r.direction > 0 or self.cfg.dry_run or self.cfg.rails.allow_short)]
-        rows.sort(key=lambda r: -expected_edge_bp(r.klass, r.confidence, stats, 0.0))
-        return rows
+                                                        rdb.Signal.confidence >= 0.6, rdb.Signal.traded.is_(False), rdb.Signal.seen_at >= oldest,
+                                                        rdb.Signal.klass.in_(sorted(active)))).all())
+        out = []
+        for r in rows:
+            st = table[r.klass]
+            if st.entry == "open":
+                if not in_open_entry_window(t, trade_day(r.seen_at)):
+                    continue
+            else:
+                cutoff = now - timedelta(minutes=MAX_AGE_MIN.get(r.klass, self.cfg.signal_max_age_min))
+                if r.seen_at < cutoff or (r.published_at is not None and r.published_at < cutoff):
+                    continue
+            if st.side_for(r.direction) == "SHORT" and not (self.cfg.dry_run or self.cfg.rails.allow_short):
+                continue
+            out.append((r, st))
+        out.sort(key=lambda rs: -(rs[1].edge_bp * rs[0].confidence))
+        return out
 
     # ── 3. session clock ─────────────────────────────────────────────
     def in_entry_window(self, t: Optional[datetime] = None) -> bool:
@@ -241,13 +276,14 @@ class RumorEngine:
     def nlv(self, s, marks: Optional[dict[str, float]] = None) -> float:
         total = self.cash(s)
         for b in self.open_bets(s):
-            px = (marks or {}).get(b.symbol) or b.high_water or b.entry_price
+            px = (marks or {}).get(b.symbol) or b.last_mark or b.high_water or b.entry_price
             total += b.quantity * px if b.side == "LONG" else b.quantity * (2 * b.entry_price - px)
         return total
 
     # ── 5. execute (paper) ──────────────────────────────────────────────
-    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float) -> Optional[rdb.Bet]:
-        side = "LONG" if sig.direction > 0 else "SHORT"
+    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float, st: Optional[Strategy] = None) -> Optional[rdb.Bet]:
+        st = st or Strategy(sig.klass, "with", "now", 0, self.cfg.rails.disaster_stop_pct)
+        side = st.side_for(sig.direction)
         px = (q.ask if side == "LONG" else q.bid) or q.mid
         if not px:
             return None
@@ -260,15 +296,20 @@ class RumorEngine:
         # target: +0.5% NET of all fees → price distance = target + (fees in+out)/notional
         tgt_dist = self.cfg.target_net_pct + (fee_in + fee_out_est) / (qty * fill)
         target = fill * (1 + tgt_dist) if side == "LONG" else fill * (1 - tgt_dist)
+        multi = st.hold_days > 0
+        until = hold_until(trade_day(sig.seen_at) if st.entry == "open" else now_et().date(), st.hold_days).isoformat() if multi else None
+        stop = (fill * (1 - st.stop_pct) if side == "LONG" else fill * (1 + st.stop_pct)) if (multi and st.stop_pct > 0) else 0.0
         b = rdb.Bet(signal_id=sig.id, symbol=sig.symbol, side=side, klass=sig.klass, quantity=qty, entry_time=datetime.utcnow(),
                     entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
+                    strategy=(st.mode if multi else "intraday"), hold_until=until, stop_price=round(stop, 4), last_mark=round(fill, 4),
                     dry=self.cfg.dry_run, note=f"{sig.source}: {sig.title[:140]}")
         s.add(b)
         rdb.set_state(s, "cash", self.cash(s) - (qty * fill if side == "LONG" else -qty * fill) - fee_in)
         sig.traded = True
         s.flush()
-        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} target {target:.2f} ({sig.klass}, conf {sig.confidence:.2f})", b.id)
-        self.alert(f"{'paper ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} → target {target:.2f} [{sig.klass}]")
+        plan = f"hold to {until} close{', stop ' + format(stop, '.2f') if stop else ''} [{st.mode} {sig.klass}]" if multi else f"target {target:.2f} [{sig.klass}]"
+        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} {plan} (conf {sig.confidence:.2f})", b.id)
+        self.alert(f"{'paper ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} → {plan}")
         return b
 
     def _exit(self, s, b: rdb.Bet, q: Q, reason: str) -> None:
@@ -299,7 +340,18 @@ class RumorEngine:
                     continue
                 last = q.last or q.mid
                 marks[b.symbol] = last
+                b.last_mark = last
                 favourable = (q.bid if b.side == "LONG" else q.ask) or last
+                if b.strategy != "intraday":
+                    reason = ""
+                    if b.hold_until and exit_due(t, datetime.strptime(b.hold_until, "%Y-%m-%d").date()):
+                        reason = "hold_end"
+                    elif b.stop_price and ((b.side == "LONG" and favourable <= b.stop_price) or (b.side == "SHORT" and favourable >= b.stop_price)):
+                        reason = "stop"
+                    if reason:
+                        self._exit(s, b, q, reason)
+                        out["exits"] += 1
+                    continue
                 if b.side == "LONG":
                     b.high_water = max(b.high_water, favourable)
                 else:
@@ -346,7 +398,7 @@ class RumorEngine:
                 today_syms = [b.symbol for b in s.scalars(select(rdb.Bet).where(rdb.Bet.entry_time >= datetime.utcnow() - timedelta(hours=20))).all()]
                 slots = r.max_concurrent - len(open_now)
                 slot_cash = max(0.0, self.cash(s)) / slots if slots else 0.0
-                for sig in self.candidates(s):
+                for sig, st in self.candidates(s, t):
                     if slots <= 0 or slot_cash < 200:
                         break
                     if sig.symbol in held or today_syms.count(sig.symbol) >= r.max_bets_per_symbol_per_day:
@@ -354,19 +406,27 @@ class RumorEngine:
                     q = self.quotes.quote(sig.symbol)
                     if not q.ok:
                         continue
-                    ref = sig.price_at_seen or q.mid
-                    if not sig.price_at_seen:
-                        sig.price_at_seen = q.mid
-                        continue                                           # first sight: record the reference, trigger on the next pass
-                    moved = _bp(q.last or q.mid, ref) * (1 if sig.direction > 0 else -1)
                     spread_bp = _bp(q.ask, q.bid) if (q.bid and q.ask) else 999.0
-                    if moved < self.cfg.trigger_bp or spread_bp > 40:
+                    if spread_bp > 40:
                         continue
-                    edge = expected_edge_bp(sig.klass, sig.confidence, self.stats(s), self.round_trip_cost_bp(q.mid, int(slot_cash // q.mid)))
-                    if edge <= 0:
-                        sig.note = (sig.note + f"; skipped: edge {edge:.0f} bp ≤ 0").strip()[:400]
-                        continue
-                    b = self._enter(s, sig, q, slot_cash)
+                    if st.entry == "open":
+                        if self.market_session(t) != "rth":
+                            continue
+                        if not sig.price_at_seen:
+                            sig.price_at_seen = q.mid
+                    else:
+                        ref = sig.price_at_seen or q.mid
+                        if not sig.price_at_seen:
+                            sig.price_at_seen = q.mid
+                            continue                                           # first sight: record the reference, trigger on the next pass
+                        moved = _bp(q.last or q.mid, ref) * (1 if sig.direction > 0 else -1)
+                        if moved < self.cfg.trigger_bp:
+                            continue
+                        edge = expected_edge_bp(sig.klass, sig.confidence, self.stats(s), self.round_trip_cost_bp(q.mid, int(slot_cash // q.mid)))
+                        if edge <= 0:
+                            sig.note = (sig.note + f"; skipped: edge {edge:.0f} bp ≤ 0").strip()[:400]
+                            continue
+                    b = self._enter(s, sig, q, slot_cash, st)
                     if b is not None:
                         out["entries"] += 1
                         slots -= 1
@@ -377,9 +437,12 @@ class RumorEngine:
         return out
 
     def flatten_all(self, reason: str = "eod") -> int:
+        """eod: only intraday bets (multi-day strategies hold overnight by design); manual/halt: everything."""
         n = 0
         with rdb.rum_session() as s:
             for b in self.open_bets(s):
+                if reason == "eod" and b.strategy != "intraday":
+                    continue
                 q = self.quotes.quote(b.symbol)
                 self._exit(s, b, q if q.ok else Q(last=b.high_water or b.entry_price), reason)
                 n += 1
