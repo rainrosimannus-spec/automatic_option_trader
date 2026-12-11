@@ -54,17 +54,35 @@ def should_autorun(sig: str) -> bool:
     return True
 
 
-def _replace_prior(regime_id: str, params: Params):
+def _replace_prior(regime_id: str, params: Params) -> dict | None:
     """Drop the previous run for this regime+param-set so the page shows one
-    current curve per regime (avoids pile-up)."""
+    current curve per regime (avoids pile-up). Returns the prior run's luck band when its
+    parameters are byte-identical to the new ones, so a Run-button rerun (single draw) keeps
+    the Sunday band instead of blanking it until the next sweep (2026-12-11)."""
+    import json as _json
+    from dataclasses import asdict as _asdict
+    carried = None
+    same = _json.dumps(_asdict(params))
     with get_mw_db() as db:
         prior = db.query(Run).filter_by(
             regime_id=regime_id, dte_min=params.dte_min, dte_max=params.dte_max,
             delta_min=params.delta_min, delta_max=params.delta_max,
         ).all()
         for r in prior:
+            if r.band_n and r.params_json == same:
+                carried = dict(band_lo=r.band_lo, band_hi=r.band_hi, band_med=r.band_med,
+                               band_n=r.band_n, band_dd_hi=r.band_dd_hi)
             db.query(Point).filter_by(run_id=r.id).delete()
             db.delete(r)
+    return carried
+
+
+def _carry_band(regime_id: str, carried: dict) -> None:
+    with get_mw_db() as db:
+        run = db.query(Run).filter_by(regime_id=regime_id).order_by(Run.id.desc()).first()
+        if run:
+            for k, v in carried.items():
+                setattr(run, k, v)
 
 
 def band_stats(values: list[float]) -> tuple[float, float, float, int]:
@@ -141,8 +159,10 @@ def run_one_regime(reg, universe, params: Params, fetch: bool = True, band_draws
                      cash_yield_annual=reg.cash_yield_annual,
                      universe_schedule=universe_schedule)
     if res:
-        _replace_prior(reg.id, params)
+        carried = _replace_prior(reg.id, params)
         save_run(res)
+        if carried and not band_draws:
+            _carry_band(reg.id, carried)
         log.info("marswalk_run_done", regime=reg.id,
                  final=res["final_return_pct"], target=res["target_return_pct"])
         if band_draws > 0 and getattr(params, "selection_mode", "") == "random":

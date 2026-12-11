@@ -59,3 +59,45 @@ def test_card_headline_is_the_worst_draw_when_a_band_exists():
     assert "headline_raw = run.band_lo" in src and "headline_dd = max(run.max_drawdown_pct or 0.0, run.band_dd_hi)" in src
     tpl = open("src/web/templates/marswalk.html").read()
     assert "format(hl_raw)" in tpl and "format(hl_dd)" in tpl and "worst of {{ c.run.band_n }} scan-order draws" in tpl
+
+
+def test_rerun_with_identical_params_keeps_the_luck_band(tmp_path, monkeypatch):
+    """Run button after a Sunday sweep: same params → the band is carried onto the new run; changed params → gone."""
+    import json
+    from dataclasses import asdict
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from contextlib import contextmanager
+    from src.marswalk import models, service
+    from src.marswalk.engine import Params
+    eng = create_engine(f"sqlite:///{tmp_path}/mw.db"); models.Base.metadata.create_all(eng)
+    S = sessionmaker(bind=eng)
+
+    @contextmanager
+    def _db():
+        s = S()
+        try:
+            yield s; s.commit()
+        finally:
+            s.close()
+    monkeypatch.setattr(service, "get_mw_db", _db)
+    p = Params(selection_mode="random")
+    with _db() as db:
+        db.add(models.Run(regime_id="r1", regime_name="n", category="c", rank=1, dte_min=p.dte_min, dte_max=p.dte_max,
+                          delta_min=p.delta_min, delta_max=p.delta_max, params_json=json.dumps(asdict(p)),
+                          start_capital=1, final_nlv=1, final_return_pct=5.0, target_return_pct=1, max_drawdown_pct=1,
+                          n_trades=0, n_assignments=0, status="done",
+                          band_lo=1.0, band_hi=9.0, band_med=5.0, band_n=5, band_dd_hi=12.0))
+    carried = service._replace_prior("r1", p)
+    assert carried == dict(band_lo=1.0, band_hi=9.0, band_med=5.0, band_n=5, band_dd_hi=12.0)
+    with _db() as db:
+        assert db.query(models.Run).count() == 0
+        db.add(models.Run(regime_id="r1", regime_name="n", category="c", rank=1, dte_min=p.dte_min, dte_max=p.dte_max,
+                          delta_min=p.delta_min, delta_max=p.delta_max, params_json=json.dumps(asdict(p)),
+                          start_capital=1, final_nlv=1, final_return_pct=5.0, target_return_pct=1, max_drawdown_pct=1,
+                          n_trades=0, n_assignments=0, status="done"))
+    service._carry_band("r1", carried)
+    with _db() as db:
+        r = db.query(models.Run).one(); assert (r.band_lo, r.band_hi, r.band_n, r.band_dd_hi) == (1.0, 9.0, 5, 12.0)
+    # changed params → no carry
+    assert service._replace_prior("r1", Params(selection_mode="random", selection_seed=7)) is None
