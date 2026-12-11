@@ -101,8 +101,7 @@ def run_one_regime(reg, universe, params: Params, fetch: bool = True, band_draws
     market = mw_data.load_market(reg, eff_universe)
     if not market:
         log.warning("marswalk_no_data", regime=reg.id)
-        _state["done"] += 1
-        continue
+        return None
     # Point-in-time universe (2026-11-24 fidelity audit): replace the static list
     # with the as-of screen when the PIT store exists; index bars come from the regime.
     universe_schedule = None
