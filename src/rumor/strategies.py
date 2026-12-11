@@ -57,6 +57,7 @@ SEED: dict[str, Strategy] = {
     "short_pressure":   Strategy("short_pressure", "fade", "open", 5, 0.05, 209, "seed", "FINRA short-volume spike fades: +209 bp/5 d, t 3.1, 65% (n 75)"),
     "trial_terminated": Strategy("trial_terminated", "fade", "open", 5, 0.05, 244, "seed", "terminated-trial listings fade: +244 bp/5 d, t 3.6, 70% (n 47)"),
     "earnings_beat":    Strategy("earnings_beat", "with", "open", 5, 0.03, 96, "seed", "post-earnings drift, filler: +96 bp/5 d with a 3% stop, t 3.4 (n 385)", max_open=2),
+    "stacked":          Strategy("stacked", "with", "open", 5, 0.05, 150, "seed", "≥ 2 independent classes agree on one name within a week (evidence.py); paper-traded to measure it", max_open=2),
 }
 
 

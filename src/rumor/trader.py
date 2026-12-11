@@ -18,6 +18,7 @@ from src.core.logger import get_logger
 from src.rumor import db as rdb
 from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules
 from src.rumor.config import RumorConfig
+from src.rumor.evidence import stack, to_item, votes_from_signals
 from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
 from src.rumor.quotes import Q, Quotes
 from src.rumor.riskdata import vol_beta
@@ -34,7 +35,7 @@ MAX_AGE_MIN = {"gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_cleara
                "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30, "court_ruling": 24 * 60,
                "takeover_rumor": 6 * 60, "accounting_flag": 26 * 60, "listing_deficiency": 26 * 60, "cyber_incident": 26 * 60, "debt_default": 26 * 60,
                "late_filing": 26 * 60, "borrow_squeeze": 26 * 60, "threshold_list": 26 * 60, "insider_cluster": 26 * 60, "insider_sell_unusual": 26 * 60,
-               "insider_buy": 26 * 60}
+               "insider_buy": 26 * 60, "stacked": 26 * 60}
 
 
 def now_et() -> datetime:
@@ -201,7 +202,28 @@ class RumorEngine:
                         rdb.journal(s, "signal", f"{sig.symbol} {v.klass} {'+' if v.direction > 0 else '−'} conf {v.confidence:.2f} [{it.source}] {it.title[:120]}", sig.id)
         if new:
             log.info("rumor_poll", items=len(items), new=new, stored=len(pending), llm=llm_used)
-        return {"items": len(items), "new": new, "stored": len(pending), "llm": llm_used}
+        stacked = self.stack_evidence([sig.symbol for sig, hot, v, it in pending if hot and it.source != "evidence"])
+        return {"items": len(items), "new": new, "stored": len(pending) + stacked, "llm": llm_used, "stacked": stacked}
+
+    def stack_evidence(self, symbols: list[str]) -> int:
+        """For names that just received a tradable signal: combine the week's independent classes; a new combination is fed back
+        through poll() as a `stacked` signal (its dedupe key is the set of classes, so the same stack never re-fires)."""
+        syms = sorted(set(symbols))
+        if not syms:
+            return 0
+        items = []
+        with rdb.rum_session() as s:
+            live = {row.klass: {"n": row.live_n, "t": row.live_t} for row in s.scalars(select(rdb.StrategyRow)).all()}
+            lo = datetime.utcnow() - timedelta(days=7)
+            for sym in syms:
+                rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.symbol == sym, rdb.Signal.seen_at >= lo)).all())
+                st = stack(sym, votes_from_signals(rows), live)
+                if st is not None:
+                    items.append(to_item(st))
+        if not items:
+            return 0
+        r = self.poll(items)
+        return int(r.get("stored", 0))
 
     # ── 2. select ─────────────────────────────────────────────────────────
     def candidates(self, s, t: Optional[datetime] = None) -> list[tuple[rdb.Signal, Strategy]]:

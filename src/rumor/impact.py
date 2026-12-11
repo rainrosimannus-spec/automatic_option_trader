@@ -61,6 +61,7 @@ PRIORS: dict[str, dict] = {
     "threshold_list":     {"hit_rate_30m": 0.50, "mean_abs_30m": 250, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
     "insider_cluster":    {"hit_rate_30m": 0.56, "mean_abs_30m": 200, "mean_signed_30m": 40,  "p_target": 0.35, "half_life_min": 240},
     "insider_sell_unusual": {"hit_rate_30m": 0.54, "mean_abs_30m": 200, "mean_signed_30m": 30, "p_target": 0.30, "half_life_min": 240},
+    "stacked":            {"hit_rate_30m": 0.60, "mean_abs_30m": 300, "mean_signed_30m": 80,  "p_target": 0.45, "half_life_min": 240},
 }
 MIN_N_LIVE = 20
 
@@ -221,27 +222,73 @@ def score_multiday_signals(s, fetch=None, today=None, max_n: int = 300) -> int:
     return n
 
 
+FDR_Q = 0.10            # Benjamini–Hochberg false-discovery rate across the classes tested each night
+HOLDOUT_SHARE = 0.30    # the most recent share of a class's scored signals must agree in sign with the whole (walk-forward check)
+HOLDOUT_MIN_N = 10
+
+
+def p_two_sided(t: float) -> float:
+    import math
+    return max(1e-12, math.erfc(abs(t) / math.sqrt(2.0)))
+
+
+def bh_pass(pvals: dict[str, float], q: float) -> set[str]:
+    """Benjamini–Hochberg: sort p ascending; the largest k with p_(k) ≤ k/m·q passes along with everything below it."""
+    if not pvals:
+        return set()
+    items = sorted(pvals.items(), key=lambda kv: kv[1])
+    m = len(items)
+    k_max = 0
+    for k, (_klass, p) in enumerate(items, start=1):
+        if p <= k / m * q:
+            k_max = k
+    return {klass for klass, _p in items[:k_max]}
+
+
+def holdout_agrees(xs_in_time_order: list[float], full_mean: float) -> tuple[bool, float, int]:
+    """The most recent HOLDOUT_SHARE of observations (≥ HOLDOUT_MIN_N) must have the same sign as the full-sample mean."""
+    n = len(xs_in_time_order)
+    h = max(HOLDOUT_MIN_N, int(round(n * HOLDOUT_SHARE)))
+    if n < h + 5:
+        return False, 0.0, 0
+    tail = xs_in_time_order[-h:]
+    hm = sum(tail) / len(tail)
+    return (hm > 0) == (full_mean > 0) and hm != 0.0, hm, len(tail)
+
+
 def refit_strategies(s, overrides: dict | None = None) -> dict:
     """Live evidence per class (mean xs_d5, t) → promote an OFF class when n ≥ 30 and |t| ≥ 2.5 (sign picks with/fade), demote a
     seeded one when live n ≥ 30 and the sign disagrees or |t| < 1. Writes rum_strategies; returns the resolved table."""
     import math
     from sqlalchemy import select
     from src.rumor.strategies import LIVE_DEMOTE_N, LIVE_PROMOTE_N, LIVE_PROMOTE_T, SEED, Strategy, resolve
-    rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.xs_d5.isnot(None), rdb.Signal.direction != 0)).all())
+    rows = list(s.scalars(select(rdb.Signal).where(rdb.Signal.xs_d5.isnot(None), rdb.Signal.direction != 0).order_by(rdb.Signal.seen_at.asc())).all())
     by: dict[str, list[float]] = {}
     for r in rows:
         by.setdefault(r.klass or "other", []).append(float(r.xs_d5))
     live: dict[str, Strategy] = {}
     evidence: dict[str, tuple[int, float, float]] = {}
+    tested: dict[str, float] = {}                                   # class → p-value of every class with enough live n (for the FDR step)
     for klass, xs in by.items():
         n = len(xs); m = sum(xs) / n
         sd = math.sqrt(sum((x - m) ** 2 for x in xs) / n) or 1.0
         t = m / (sd / math.sqrt(n))
         evidence[klass] = (n, m, t)
+        if n >= LIVE_PROMOTE_N:
+            tested[klass] = p_two_sided(t)
+    passed = bh_pass(tested, FDR_Q)
+    for klass, xs in by.items():
+        n, m, t = evidence[klass]
         seed = SEED.get(klass)
         if seed is None or not seed.active:
             if n >= LIVE_PROMOTE_N and abs(t) >= LIVE_PROMOTE_T:
-                live[klass] = Strategy(klass, "with" if m > 0 else "fade", "open", 5, 0.05, abs(m), "live", f"live promote: xs_d5 {m:+.0f} bp, t {t:.1f}, n {n}")
+                ok_h, hm, hn = holdout_agrees(xs, m)
+                if klass in passed and ok_h:
+                    live[klass] = Strategy(klass, "with" if m > 0 else "fade", "open", 5, 0.05, abs(m), "live",
+                                           f"live promote: xs_d5 {m:+.0f} bp, t {t:.1f}, n {n}; BH q={FDR_Q:.2f} passed, holdout {hm:+.0f} bp (n {hn})")
+                else:
+                    evidence[klass] = (n, m, t)
+                    log.info("rumor_refit_promotion_withheld", klass=klass, n=n, t=round(t, 2), bh=klass in passed, holdout_ok=ok_h, holdout_bp=round(hm))
         else:
             seed_sign = 1 if seed.mode == "with" else -1
             if n >= LIVE_DEMOTE_N and (m * seed_sign <= 0 or abs(t) < 1.0):
