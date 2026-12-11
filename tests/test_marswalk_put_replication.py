@@ -132,3 +132,31 @@ def test_index_skew_lifts_far_otm_short_dated_only():
     flat = index_put_price(replace(p, index_put_skew_enabled=False), 700.0, 680.0, exp1, d, 0.18)
     assert far > 3 * flat                                                           # the far-OTM leg is no longer ~free
     assert index_put_price(p, 700.0, 720.0, exp1, d, 0.18) >= 20.0                 # intrinsic kept whole
+
+
+def test_index_entry_at_open_uses_the_days_open_and_falls_back_to_the_close():
+    """Rain 2026-12-11: the live sleeve sells at 10:10 ET; the sim enters on the day's open (4th bar element) when present."""
+    from src.marswalk.engine import run_regime
+    days = _weekdays(date(2024, 1, 2), 40)
+    # closes wiggle ±0.5 % (so σ20 > 0 and the 2σ rule sells); the open sits 1.5 % below each close, so every
+    # open-entry strike must land below every close-entry strike
+    import math
+    closes = [680.0 * (1 + 0.005 * math.sin(i)) for i in range(len(days))]
+    m4 = {"^IDX": [(d, c, 0.0, c * 0.985) for d, c in zip(days, closes)], "^VIX": [(d, 18.0, 0.0) for d in days],
+          "^IRX": [(d, 5.0, 0.0) for d in days]}
+    m3 = {"^IDX": [(d, c, 0.0) for d, c in zip(days, closes)], "^VIX": m4["^VIX"], "^IRX": m4["^IRX"]}
+    kw = dict(index_put_spread_enabled=True, index_put_spread_width_pct=0.03, index_put_max_loss_pct=0.10,
+              index_put_dte=1, index_put_sigma_k=2.0, index_put_otm_floor=0.01, index_put_min_credit_ratio=0.0)
+    assert Params().index_put_entry == "open"
+    led_open, led_close, led_fallback = [], [], []
+    run_regime("t", "t", "c", 0, [], m4, _base(**kw), ledger=led_open)
+    run_regime("t", "t", "c", 0, [], m4, _base(index_put_entry="close", **kw), ledger=led_close)
+    run_regime("t", "t", "c", 0, [], m3, _base(**kw), ledger=led_fallback)
+    def strikes(led):
+        return [e["strike"] for e in led if "index" in str(e.get("kind", "")) and "strike" in e]
+    s_open, s_close, s_fb = strikes(led_open), strikes(led_close), strikes(led_fallback)
+    assert s_open and s_close and s_fb
+    assert max(s_open) < min(s_close)            # every open-entry strike is below every close-entry strike
+    assert s_fb == s_close                       # no open in the bars → identical to close entry
+    assert {e["entry"] for e in led_open if e.get("kind") == "index_put_sell"} == {"open"}
+    assert {e["entry"] for e in led_fallback if e.get("kind") == "index_put_sell"} == {"close"}

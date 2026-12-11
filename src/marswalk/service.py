@@ -122,7 +122,7 @@ def run_all_regimes(params: Params, fetch: bool = True):
                 if reg.price_multiplier and reg.price_multiplier != 1.0:
                     mult = float(reg.price_multiplier)
                     market = {
-                        sym: [(d, c * mult, iv) for (d, c, iv) in bars]
+                        sym: [(b[0], b[1] * mult, b[2], *([b[3] * mult] if len(b) > 3 and b[3] else [])) for b in bars]
                         for sym, bars in market.items()
                     }
                 earnings = mw_data.load_earnings(eff_universe)

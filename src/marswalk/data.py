@@ -74,7 +74,8 @@ def load_market(regime, universe):
         irows = (db.query(MarketBar)
                  .filter_by(regime_id=regime.id, symbol="^IDX")
                  .order_by(MarketBar.date).all())
-        ibars = [(_pdate(r.date), r.close, 0.0) for r in irows if r.close]
+        # 4th element = the day's open (None on old caches): the sleeve's 10:10 ET entry proxy (2026-12-11)
+        ibars = [(_pdate(r.date), r.close, 0.0, r.open) for r in irows if r.close]
         if ibars:
             out["^IDX"] = ibars
     return out
@@ -85,7 +86,7 @@ def fetch_index_yahoo(regime, force: bool = False, ticker: str = "SPY"):
     regime (300 calendar days of warm-up for the trailing-vol strike rule). Idempotent."""
     import urllib.request, json
     from datetime import timedelta
-    if not force and has_data(regime.id, "^IDX"):
+    if not force and has_data(regime.id, "^IDX") and _idx_has_open(regime.id):
         return
     eff_start, eff_end, _ = regime.effective_window()
     start = _pdate(eff_start) - timedelta(days=300)
@@ -99,10 +100,12 @@ def fetch_index_yahoo(regime, force: bool = False, ticker: str = "SPY"):
         body = urllib.request.urlopen(req, timeout=20).read()
         result = json.loads(body)["chart"]["result"][0]
         rows = []
-        for t, c in zip(result["timestamp"], result["indicators"]["quote"][0]["close"]):
+        q = result["indicators"]["quote"][0]
+        for t, c, o in zip(result["timestamp"], q["close"], q.get("open") or [None] * len(q["close"])):
             if c is None:
                 continue
-            rows.append((datetime.utcfromtimestamp(t).date().strftime("%Y-%m-%d"), float(c), 0.0))
+            rows.append((datetime.utcfromtimestamp(t).date().strftime("%Y-%m-%d"), float(c), 0.0,
+                         float(o) if o is not None else None))
         if rows:
             _store(regime.id, "^IDX", rows)
             log.info("marswalk_index_yahoo_cached", regime=regime.id, bars=len(rows))
@@ -243,18 +246,30 @@ def fetch_symbols_yahoo(regime, symbols: list[str], force: bool = False):
             log.warning("marswalk_yahoo_failed", regime=regime.id, symbol=sym, fetch=fetch_sym, error=str(e))
 
 
+def _idx_has_open(regime_id) -> bool:
+    """True when the regime's ^IDX bars carry an open (2026-12-11 column; older caches are re-fetched once)."""
+    with get_mw_db() as db:
+        return db.query(MarketBar).filter_by(regime_id=regime_id, symbol="^IDX").filter(
+            MarketBar.open.isnot(None)).first() is not None
+
+
 def _store(regime_id, symbol, rows):
+    """rows = (date, close, iv) or (date, close, iv, open)."""
     if not rows:
         return
     with get_mw_db() as db:
-        for ds, close, iv in rows:
+        for row in rows:
+            ds, close, iv = row[0], row[1], row[2]
+            opn = row[3] if len(row) > 3 else None
             existing = db.query(MarketBar).filter_by(
                 regime_id=regime_id, symbol=symbol, date=ds).first()
             if existing:
                 existing.close, existing.iv = close, iv
+                if opn is not None:
+                    existing.open = opn
             else:
                 db.add(MarketBar(regime_id=regime_id, symbol=symbol,
-                                 date=ds, close=close, iv=iv))
+                                 date=ds, close=close, iv=iv, open=opn))
 
 
 def fetch_and_cache(regime, universe, force: bool = False):
@@ -474,5 +489,11 @@ def ensure_market_data(regime, universe):
                                        # volmageddon_2018, ai_crash).
         else:
             fetch_and_cache(regime, missing)  # IBKR path — also fetches ^VIX
+    # 2026-12-11: the XSP sleeve runs on the page, so every regime needs ^IDX bars WITH the day's open
+    # (entry-at-open); idempotent — re-fetched once for caches that predate the open column. Soft-fails.
+    try:
+        fetch_index_yahoo(regime)
+    except Exception as e:  # pragma: no cover
+        log.warning("marswalk_index_fetch_failed", regime=regime.id, error=str(e))
     if any(not has_data("_earnings", s) for s in universe):
         fetch_earnings(universe)  # FMP, regime-agnostic

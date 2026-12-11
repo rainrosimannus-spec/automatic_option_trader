@@ -341,6 +341,11 @@ class Params:
     index_put_skew_enabled: bool = True     # Rain 2026-12-11: the sleeve is live, so the sim carries it — priced on the live quotes
     index_put_skew_slope: float = 0.30      # calibrated: model net credit = 0.98 × real on the 10 live sleeve quotes (Nov 11 – Dec 9,
     index_put_skew_zcap: float = 3.0        # VIX 17-29); slope 0.20 paid half. Calm-regime level unverified → recalibrate Jan 2027
+    # Rain 2026-12-11 ("fix the entry timing for sim as well"): the live sleeve sells at 10:10 ET, the sim sold at the
+    # close. "open" = enter on the day's OPEN (nearest daily proxy for 10:10; ^IDX bars carry it since today), strike and
+    # credit off that spot, IV = mean of the prior and current VIX closes, still settled at the close of day + dte; the
+    # first mark is that day's close, so the open→close move is part of the trade (it was not before). "close" = old.
+    index_put_entry: str = "open"
     index_put_budget_pct: float = 0.20    # share of NLV committed as margin to the sleeve
     index_put_max_contracts: int = 500
     index_put_margin_pct: float = 0.15    # SPAN-like proxy: 15% of spot minus OTM amount, floor 10% of strike
@@ -941,6 +946,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
     hedge_cost_sum = 0.0; hedge_proceeds_sum = 0.0; n_hedge_buys = 0
     idx_series = market.get("^IDX") or market.get("^SPY") or []
     idx_closes = {b[0]: b[1] for b in idx_series}
+    idx_opens = {b[0]: b[3] for b in idx_series if len(b) > 3 and b[3]}      # 2026-12-11 entry-at-open proxy
     idx_dates = sorted(idx_closes)
     _idx_sigma_cache: dict = {}
 
@@ -1098,7 +1104,8 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
             continue
         rmin = rmax = None
         per_date = {}
-        for (bd, _c, biv) in bars:
+        for bar in bars:
+            bd, _c, biv = bar[0], bar[1], bar[2]
             if biv and biv > 0:
                 rmin = biv if rmin is None else min(rmin, biv)
                 rmax = biv if rmax is None else max(rmax, biv)
@@ -1123,7 +1130,8 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         if sym == "^VIX" or sym.startswith("_pre:"):
             continue
         series, order, prev_c = {}, [], None
-        for (bd, c, _iv) in bars:
+        for bar in bars:
+            bd, c = bar[0], bar[1]
             if prev_c and prev_c > 0 and c:
                 series[bd] = c / prev_c - 1
                 order.append(bd)
@@ -2521,6 +2529,9 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
         # ── 4b. Index-put sleeve: new cash-settled puts (Phase 2) ─────────────────
         if params.index_put_enabled and not halted and prev_nlv > 0:
             idx_spot = idx_closes.get(d)
+            entry_at_open = getattr(params, "index_put_entry", "close") == "open" and idx_opens.get(d) is not None
+            if entry_at_open:
+                idx_spot = idx_opens[d]                                      # 10:10 ET proxy: the day's open
             sig = _idx_sigma(d)
             if sig and params.index_put_sigma_source == "min_implied":
                 _v = vix_prev if vix_prev is not None else vix_now         # prior close = known at decision time
@@ -2543,7 +2554,9 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         otm = max(params.index_put_otm_floor,
                                   params.index_put_sigma_k * sig * (params.index_put_dte ** 0.5))
                         strike = float(int(idx_spot * (1.0 - otm)))          # 1-point grid (XSP)
-                    iv_idx = ((vix_now or 20.0) / 100.0) * params.index_put_iv_mult
+                    _vn = vix_now or vix_prev or 20.0
+                    _vp = vix_prev or _vn
+                    iv_idx = (((_vn + _vp) / 2.0 if entry_at_open else _vn) / 100.0) * params.index_put_iv_mult
                     prem = index_put_price(params, idx_spot, strike, exp_d, d, iv_idx)
                     bid = prem * 0.975                                     # half the 5% synthetic spread
                     wing_k = None; wing_ask = 0.0
@@ -2602,6 +2615,8 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         index_wing_cost_sum += wing_ask * 100 * qty
                         index_puts.append({"strike": strike, "expiry": exp_d, "premium": net_credit,
                                            "qty": qty, "iv": iv_idx, "wing": wing_k})
+                        _led("index_put_sell", date=d, spot=idx_spot, strike=strike, wing=wing_k, qty=qty,
+                             credit=net_credit, expiry=exp_d, entry=("open" if entry_at_open else "close"))
                         n_index_puts += 1
                         n_trades += 1
 

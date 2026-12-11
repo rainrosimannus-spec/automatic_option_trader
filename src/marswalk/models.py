@@ -33,6 +33,11 @@ def get_engine():
             connect_args={"check_same_thread": False},
         )
         Base.metadata.create_all(_engine)
+        # 2026-12-11: MarketBar.open added for ^IDX (entry-at-open); older files lack the column
+        from sqlalchemy import inspect as _inspect, text as _text
+        if "open" not in {c["name"] for c in _inspect(_engine).get_columns("mw_market_bars")}:
+            with _engine.begin() as con:
+                con.execute(_text("ALTER TABLE mw_market_bars ADD COLUMN open FLOAT"))
     return _engine
 
 
@@ -69,6 +74,7 @@ class MarketBar(Base):
     date = Column(String(10))  # YYYY-MM-DD
     close = Column(Float)
     iv = Column(Float)
+    open = Column(Float, nullable=True)   # 2026-12-11: ^IDX only — the sleeve's 10:10 ET entry proxy
     __table_args__ = (
         Index("ix_mw_bar_unique", "regime_id", "symbol", "date", unique=True),
     )

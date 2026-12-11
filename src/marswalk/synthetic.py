@@ -67,7 +67,8 @@ def apply_halts(market: dict, halts: list[dict],
                     continue
                 if first_after_idx is None:
                     first_after_idx = i
-                bd, close, iv = b
+                bd, close, iv = b[0], b[1], b[2]
+                opn = b[3] if len(b) > 3 else None            # ^IDX open (2026-12-11), shifted like the close
                 if sym == "^VIX":
                     # VIX one-time spike on the first post-halt bar; mean-reverts after.
                     if i == first_after_idx:
@@ -78,7 +79,7 @@ def apply_halts(market: dict, halts: list[dict],
                     new_iv = iv
                     if i == first_after_idx and iv is not None and iv > 0:
                         new_iv = iv * iv_bump  # one-day vol spike
-                    kept[i] = (bd, new_close, new_iv)
+                    kept[i] = (bd, new_close, new_iv) if opn is None else (bd, new_close, new_iv, opn * (1.0 + gap_open_pct))
         new_market[sym] = kept
     return new_market
 
@@ -110,7 +111,8 @@ def apply_shocks(market: dict, shocks: list[dict], iv_bump: float = 2.0) -> dict
         bars_sorted = sorted(bars, key=lambda b: b[0])
         for shock_date, pct in shock_list:
             for i, b in enumerate(bars_sorted):
-                bd, close, iv = b
+                bd, close, iv = b[0], b[1], b[2]
+                opn = b[3] if len(b) > 3 else None            # ^IDX open (2026-12-11), shifted like the close
                 if bd < shock_date:
                     continue
                 if sym == "^VIX":
@@ -121,6 +123,6 @@ def apply_shocks(market: dict, shocks: list[dict], iv_bump: float = 2.0) -> dict
                     new_iv = iv
                     if bd == shock_date and iv is not None and iv > 0:
                         new_iv = iv * iv_bump
-                    bars_sorted[i] = (bd, new_close, new_iv)
+                    bars_sorted[i] = (bd, new_close, new_iv) if opn is None else (bd, new_close, new_iv, opn * (1.0 + pct))
         new_market[sym] = bars_sorted
     return new_market
