@@ -279,13 +279,14 @@ def test_orphan_wing_sweep_books_an_in_the_money_payoff():
     assert t.trade_type == TradeType.SELL_PUT and t.strike == 696.0 and "orphan sweep" in t.notes
 
 
-def test_marswalk_page_run_excludes_the_uncalibrated_spread_sleeve():
-    """2026-12-11: the page's canonical run is wheel-only while the live sleeve runs the 1-3 DTE spread shape (its far-OTM
-    pricing is not calibrated to live quotes yet); the monthly_atm shape is mirrored because it IS calibrated (real PUT)."""
+def test_marswalk_page_run_carries_the_live_spread_sleeve():
+    """Rain 2026-12-11: the page's canonical run mirrors the live XSP spread sleeve (priced with haircut × live-quote skew)."""
     from src.core.config import get_settings
     from src.web.routes.marswalk import _build_params, _form_defaults
     ip = get_settings().index_puts
     p = _build_params(_form_defaults())
-    if ip.mode == "spread" or not ip.enabled:
-        assert not p.index_put_enabled
-    assert p.index_put_haircut_enabled and p.index_put_haircut_short == 0.84
+    if ip.enabled and ip.mode == "spread":
+        assert p.index_put_enabled and p.index_put_spread_enabled and p.index_put_spread_width_pct == ip.spread_width_pct
+        assert p.index_put_dte == ip.dte and p.index_put_max_open == ip.max_open and p.index_put_sigma_source == ip.sigma_source
+        assert p.index_put_selloff_cut_pct == ip.selloff_cut_5d_pct and p.index_put_stop_mult == ip.stop_mult
+    assert p.index_put_haircut_enabled and p.index_put_haircut_short == 0.84 and p.index_put_skew_enabled

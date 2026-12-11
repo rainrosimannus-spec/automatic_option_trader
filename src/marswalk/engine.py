@@ -338,10 +338,9 @@ class Params:
     # implied IV / VIX rose 1.09 (ATM) → 1.53 (2σ) → 1.63 (3σ) at 1 DTE; the sleeve's 2σ short + 3%-wing spread quoted
     # 10× the flat-VIX model (real net credit 0.05–1.24 vs 0.00–0.13). Skew = IV × (1 + slope·min(z, zcap)), z = ln(S/K)/(VIX√T),
     # weighted by the same short-tenor ramp as the haircut (monthly ATM untouched). Haircut (ATM level, WPUT) × skew (shape).
-    index_put_skew_enabled: bool = False    # OFF: with slope 0.20 the model still pays 1/2–1/3 of the live sleeve's fills (16 points,
-                                            # all VIX 17-29); calibrate on the live chain log once it covers a calm regime (Jan 2027)
-    index_put_skew_slope: float = 0.20
-    index_put_skew_zcap: float = 2.5
+    index_put_skew_enabled: bool = True     # Rain 2026-12-11: the sleeve is live, so the sim carries it — priced on the live quotes
+    index_put_skew_slope: float = 0.30      # calibrated: model net credit = 0.98 × real on the 10 live sleeve quotes (Nov 11 – Dec 9,
+    index_put_skew_zcap: float = 3.0        # VIX 17-29); slope 0.20 paid half. Calm-regime level unverified → recalibrate Jan 2027
     index_put_budget_pct: float = 0.20    # share of NLV committed as margin to the sleeve
     index_put_max_contracts: int = 500
     index_put_margin_pct: float = 0.15    # SPAN-like proxy: 15% of spot minus OTM amount, floor 10% of strike

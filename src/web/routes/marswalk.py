@@ -129,13 +129,20 @@ def _index_sleeve_params() -> dict:
     if not ip or not ip.enabled:
         return {}
     if str(getattr(ip, "mode", "spread")) == "spread":
-        # 2026-12-11: the live XSP spread sleeve stays OUT of the page's canonical run. It was added for one run today and the
-        # cards jumped (+915 → +1785% on the replay): the engine's flat-VIX index leg gives the sleeve's 2σ strike 1/10 of its
-        # real credit (live chain log), so the sim trades different strikes on different days than the live sleeve, and the
-        # skew fit from the Nov-26 stress fortnight still undershoots the live fills 2-3× (engine.py index_put_skew_*). Until
-        # the live chain log covers a calm regime (log re-enabled live today) the sleeve's sim is not calibrated in either
-        # direction and does not belong under the headline cards. The monthly_atm branch below IS calibrated (real PUT index).
-        return {}
+        # Rain 2026-12-11 ("why is XSP out when it is in in real life?"): the live spread sleeve is part of the book, so the
+        # page's canonical run carries it, mirroring the live settings (one scan a day at the close ≈ the 10:10 ET 1-DTE scan).
+        # The index leg is priced with the WPUT haircut (ATM level) × the OTM skew calibrated on the sleeve's own live quotes
+        # (engine.py index_put_skew_*, Nov-Dec 2026 only; recalibrate on the live chain log in January).
+        return dict(index_put_enabled=True, index_put_spread_enabled=bool(getattr(ip, "spread_enabled", True)),
+                    index_put_spread_width_pct=float(getattr(ip, "spread_width_pct", 0.03) or 0.03),
+                    index_put_max_loss_pct=float(getattr(ip, "max_loss_pct", 0.05) or 0.05),
+                    index_put_dte=int(getattr(ip, "dte", 1) or 1), index_put_max_open=int(getattr(ip, "max_open", 1) or 1),
+                    index_put_sigma_k=float(getattr(ip, "sigma_k", 2.0) or 2.0), index_put_sigma_source=str(getattr(ip, "sigma_source", "realized")),
+                    index_put_otm_floor=float(getattr(ip, "otm_floor", 0.01) or 0.01), index_put_vix_max=float(getattr(ip, "vix_max", 35.0) or 35.0),
+                    index_put_stop_mult=float(getattr(ip, "stop_mult", 0.0) or 0.0),
+                    index_put_selloff_cut_pct=float(getattr(ip, "selloff_cut_5d_pct", 0.0) or 0.0),
+                    index_put_selloff_cut_factor=float(getattr(ip, "selloff_cut_factor", 0.5) or 0.5),
+                    index_put_selloff_pause_pct=float(getattr(ip, "selloff_pause_5d_pct", 0.0) or 0.0))
     if str(getattr(ip, "mode", "spread")) != "monthly_atm":
         return {}
     return dict(index_put_enabled=True, index_put_expiry_mode="monthly", index_put_strike_mode="atm",

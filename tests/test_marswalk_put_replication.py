@@ -117,16 +117,15 @@ def test_index_haircut_scales_time_value_only(monkeypatch):
 def test_index_skew_lifts_far_otm_short_dated_only():
     """Live chain log 2026-11: IV/VIX 1.09 ATM → 1.5–1.6 at ≥ 2.5σ for 1-DTE XSP puts; monthly and ATM untouched."""
     from src.marswalk.engine import index_skew_mult, index_put_price
-    assert not Params().index_put_skew_enabled                                        # ships OFF until calibrated on live quotes
-    p = replace(Params(), index_put_skew_enabled=True)
-    assert p.index_put_skew_slope == 0.20 and p.index_put_skew_zcap == 2.5
+    p = Params()
+    assert p.index_put_skew_enabled and p.index_put_skew_slope == 0.30 and p.index_put_skew_zcap == 3.0
     d = date(2026, 12, 11)
     exp1 = date(2026, 12, 12)
     assert index_skew_mult(p, 700.0, 700.0, exp1, d, 0.18) == 1.0                      # ATM
     assert index_skew_mult(p, 700.0, 710.0, exp1, d, 0.18) == 1.0                      # ITM
     m2 = index_skew_mult(p, 700.0, 700.0 * (1 - 2 * 0.18 / 365 ** 0.5), exp1, d, 0.18)  # exactly 2σ
-    assert abs(m2 - 1.40) < 0.02
-    assert abs(index_skew_mult(p, 700.0, 600.0, exp1, d, 0.18) - 1.50) < 1e-9        # capped at zcap 2.5
+    assert abs(m2 - 1.60) < 0.02
+    assert abs(index_skew_mult(p, 700.0, 600.0, exp1, d, 0.18) - 1.90) < 1e-9        # capped at zcap 3.0
     assert index_skew_mult(p, 700.0, 600.0, date(2027, 1, 20), d, 0.18) == 1.0        # 40 d: ramp weight 0
     assert index_skew_mult(replace(p, index_put_skew_enabled=False), 700.0, 600.0, exp1, d, 0.18) == 1.0
     far = index_put_price(p, 700.0, 680.0, exp1, d, 0.18)
