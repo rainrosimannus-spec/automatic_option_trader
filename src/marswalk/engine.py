@@ -19,6 +19,7 @@ Pure/offline: no IBKR, no trades.db. `market` is injected by the caller.
 from __future__ import annotations
 
 import json
+import math
 import random
 from dataclasses import dataclass, asdict, replace
 from datetime import date, datetime, timedelta
@@ -333,6 +334,14 @@ class Params:
     index_put_haircut_short: float = 0.84     # calibrated 2026-12-11: weekly ATM → 4.6 %/yr = real WPUT (0.83), 2-DTE → 4.6 (0.85); 0.33 gave −9 %/yr
     index_put_haircut_short_dte: int = 7
     index_put_haircut_full_dte: int = 25
+    # 2026-12-11 (live XSP chain log, 24 snapshots 11-11→11-27): flat VIX misprices the FAR-OTM leg the other way —
+    # implied IV / VIX rose 1.09 (ATM) → 1.53 (2σ) → 1.63 (3σ) at 1 DTE; the sleeve's 2σ short + 3%-wing spread quoted
+    # 10× the flat-VIX model (real net credit 0.05–1.24 vs 0.00–0.13). Skew = IV × (1 + slope·min(z, zcap)), z = ln(S/K)/(VIX√T),
+    # weighted by the same short-tenor ramp as the haircut (monthly ATM untouched). Haircut (ATM level, WPUT) × skew (shape).
+    index_put_skew_enabled: bool = False    # OFF: with slope 0.20 the model still pays 1/2–1/3 of the live sleeve's fills (16 points,
+                                            # all VIX 17-29); calibrate on the live chain log once it covers a calm regime (Jan 2027)
+    index_put_skew_slope: float = 0.20
+    index_put_skew_zcap: float = 2.5
     index_put_budget_pct: float = 0.20    # share of NLV committed as margin to the sleeve
     index_put_max_contracts: int = 500
     index_put_margin_pct: float = 0.15    # SPAN-like proxy: 15% of spot minus OTM amount, floor 10% of strike
@@ -610,28 +619,46 @@ def _third_friday(y: int, m: int) -> date:
     return d + timedelta(days=(4 - d.weekday()) % 7 + 14)
 
 
+def _short_tenor_weight(params: "Params", expiry: date, today: date) -> float:
+    """1.0 at ≤ index_put_haircut_short_dte calendar days to expiry, ramping linearly to 0.0 at index_put_haircut_full_dte."""
+    dte = (expiry - today).days
+    lo, hi = params.index_put_haircut_short_dte, params.index_put_haircut_full_dte
+    if dte <= 0:
+        return 0.0
+    if dte <= lo:
+        return 1.0
+    if dte >= hi or hi <= lo:
+        return 0.0
+    return 1.0 - (dte - lo) / (hi - lo)
+
+
 def index_haircut_factor(params: "Params", expiry: date, today: date) -> float:
     """Time-value factor for an index-leg price at `today` (1.0 when disabled or at/after expiry)."""
     if not params.index_put_haircut_enabled:
         return 1.0
+    return 1.0 - _short_tenor_weight(params, expiry, today) * (1.0 - params.index_put_haircut_short)
+
+
+def index_skew_mult(params: "Params", spot: float, strike: float, expiry: date, today: date, iv: float) -> float:
+    """IV multiplier for an OTM index put: 1 + slope × min(z, zcap), z = ln(spot/strike) / (iv √T), weighted by the
+    short-tenor ramp. 1.0 at/above the money, when disabled, or at/after expiry."""
+    if not params.index_put_skew_enabled or spot <= 0 or strike <= 0 or iv <= 0 or strike >= spot:
+        return 1.0
     dte = (expiry - today).days
     if dte <= 0:
         return 1.0
-    lo, hi = params.index_put_haircut_short_dte, params.index_put_haircut_full_dte
-    if dte <= lo:
-        return params.index_put_haircut_short
-    if dte >= hi or hi <= lo:
-        return 1.0
-    return params.index_put_haircut_short + (1.0 - params.index_put_haircut_short) * (dte - lo) / (hi - lo)
+    z = math.log(spot / strike) / (iv * math.sqrt(max(dte, 0.25) / 365.0))
+    w = _short_tenor_weight(params, expiry, today)
+    return 1.0 + w * params.index_put_skew_slope * min(z, params.index_put_skew_zcap)
 
 
 def index_put_price(params: "Params", spot: float, strike: float, expiry: date, today: date, iv: float, ask: bool = False) -> float:
-    """Index-leg put price = intrinsic + haircut × BSM time value (mid, or synthetic ask when `ask`)."""
+    """Index-leg put price = intrinsic + haircut × BSM time value at the skew-adjusted IV (mid, or synthetic ask when `ask`)."""
     fn = pricing.value_put_ask if ask else pricing.value_put
-    raw = fn(spot, strike, expiry.strftime("%Y%m%d"), today, iv, 0.0)
-    intrinsic = max(0.0, strike - spot)
     if (expiry - today).days < 0:
-        return raw
+        return fn(spot, strike, expiry.strftime("%Y%m%d"), today, iv, 0.0)
+    raw = fn(spot, strike, expiry.strftime("%Y%m%d"), today, iv * index_skew_mult(params, spot, strike, expiry, today, iv), 0.0)
+    intrinsic = max(0.0, strike - spot)
     return intrinsic + index_haircut_factor(params, expiry, today) * max(0.0, raw - intrinsic)
 
 

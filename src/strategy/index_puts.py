@@ -906,9 +906,11 @@ class IndexPutSeller:
         return acted
 
     def _log_chain(self, expiry: str, spot: float, sigma: float, strikes: list[float]) -> int:
-        """Dry-run chain log: quote every strike from the money down to chain_log_max_otm in one
-        burst and append one JSONL row. Never raises into the scan. Returns strikes quoted."""
-        if not getattr(self.cfg, "chain_log_enabled", False) or not self.cfg.dry_run:
+        """Chain log: quote every strike from the money down to chain_log_max_otm in one burst and
+        append one JSONL row. Never raises into the scan. Returns strikes quoted. Ran in dry-run only
+        until 2026-12-11; now live too — it is the only source for calibrating the sim's far-OTM index
+        pricing (MarsWalk index_put_skew_*) against what the market actually pays the sleeve."""
+        if not getattr(self.cfg, "chain_log_enabled", False):
             return 0
         try:
             from src.broker.market_data import get_index_option_chain_quotes

@@ -107,8 +107,29 @@ def test_index_haircut_scales_time_value_only(monkeypatch):
     from src.marswalk import pricing
     exp = date(2026, 12, 14)
     raw = pricing.value_put(680.0, 670.0, "20261214", d, 0.18, 0.0)                   # OTM: all time value
-    assert abs(index_put_price(p, 680.0, 670.0, exp, d, 0.18) - 0.84 * raw) < 1e-9
+    assert abs(index_put_price(replace(p, index_put_skew_enabled=False), 680.0, 670.0, exp, d, 0.18) - 0.84 * raw) < 1e-9
     raw_itm = pricing.value_put(650.0, 670.0, "20261214", d, 0.18, 0.0)               # ITM: intrinsic 20 kept whole
     cut = index_put_price(p, 650.0, 670.0, exp, d, 0.18)
     assert cut >= 20.0 and abs(cut - (20.0 + 0.84 * max(0.0, raw_itm - 20.0))) < 1e-9   # the synthetic mid can sit under parity: never below intrinsic
     assert index_put_price(p, 650.0, 670.0, exp, date(2026, 12, 15), 0.18) == 20.0    # after expiry: intrinsic
+
+
+def test_index_skew_lifts_far_otm_short_dated_only():
+    """Live chain log 2026-11: IV/VIX 1.09 ATM → 1.5–1.6 at ≥ 2.5σ for 1-DTE XSP puts; monthly and ATM untouched."""
+    from src.marswalk.engine import index_skew_mult, index_put_price
+    assert not Params().index_put_skew_enabled                                        # ships OFF until calibrated on live quotes
+    p = replace(Params(), index_put_skew_enabled=True)
+    assert p.index_put_skew_slope == 0.20 and p.index_put_skew_zcap == 2.5
+    d = date(2026, 12, 11)
+    exp1 = date(2026, 12, 12)
+    assert index_skew_mult(p, 700.0, 700.0, exp1, d, 0.18) == 1.0                      # ATM
+    assert index_skew_mult(p, 700.0, 710.0, exp1, d, 0.18) == 1.0                      # ITM
+    m2 = index_skew_mult(p, 700.0, 700.0 * (1 - 2 * 0.18 / 365 ** 0.5), exp1, d, 0.18)  # exactly 2σ
+    assert abs(m2 - 1.40) < 0.02
+    assert abs(index_skew_mult(p, 700.0, 600.0, exp1, d, 0.18) - 1.50) < 1e-9        # capped at zcap 2.5
+    assert index_skew_mult(p, 700.0, 600.0, date(2027, 1, 20), d, 0.18) == 1.0        # 40 d: ramp weight 0
+    assert index_skew_mult(replace(p, index_put_skew_enabled=False), 700.0, 600.0, exp1, d, 0.18) == 1.0
+    far = index_put_price(p, 700.0, 680.0, exp1, d, 0.18)
+    flat = index_put_price(replace(p, index_put_skew_enabled=False), 700.0, 680.0, exp1, d, 0.18)
+    assert far > 3 * flat                                                           # the far-OTM leg is no longer ~free
+    assert index_put_price(p, 700.0, 720.0, exp1, d, 0.18) >= 20.0                 # intrinsic kept whole

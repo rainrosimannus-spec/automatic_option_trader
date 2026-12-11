@@ -60,9 +60,10 @@ def test_log_chain_writes_one_row_per_scan(tmp_path, monkeypatch):
     assert all(q["bid"] is not None for q in r["quotes"])
 
 
-def test_log_chain_is_off_when_live_or_disabled(tmp_path, monkeypatch):
+def test_log_chain_runs_live_and_is_off_only_when_disabled(tmp_path, monkeypatch):
+    """2026-12-11: the chain log is the sleeve's calibration data, so it runs live as well (was dry-run only)."""
     s = _seller(tmp_path, dry_run=False)
-    assert s._log_chain("20261111", 752.3, 0.012, [750.0]) == 0
+    assert s._log_chain("20261111", 752.3, 0.012, [750.0]) == 1
     s2 = _seller(tmp_path)
     s2.cfg = IndexPutConfig(enabled=True, dry_run=True, chain_log_enabled=False,
                             chain_log_path=str(tmp_path / "c.jsonl"))
