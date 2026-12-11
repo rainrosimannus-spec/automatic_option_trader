@@ -277,3 +277,18 @@ def test_orphan_wing_sweep_books_an_in_the_money_payoff():
     assert abs(wing.realized_pnl - ((696 - 690) * 100 * 2 - 0.10 * 100 * 2)) < 1e-6
     t = db.query(Trade).one()
     assert t.trade_type == TradeType.SELL_PUT and t.strike == 696.0 and "orphan sweep" in t.notes
+
+
+def test_marswalk_page_run_carries_the_live_spread_sleeve():
+    """2026-12-11: the page's canonical run mirrors the live XSP spread sleeve (it was wheel-only before)."""
+    from src.core.config import get_settings
+    from src.web.routes.marswalk import _build_params, _form_defaults
+    ip = get_settings().index_puts
+    p = _build_params(_form_defaults())
+    if ip.enabled and ip.mode == "spread":
+        assert p.index_put_enabled and p.index_put_spread_enabled and p.index_put_spread_width_pct == ip.spread_width_pct
+        assert p.index_put_dte == ip.dte and p.index_put_max_open == ip.max_open and p.index_put_sigma_source == ip.sigma_source
+        assert p.index_put_selloff_cut_pct == ip.selloff_cut_5d_pct and p.index_put_stop_mult == ip.stop_mult
+    else:
+        assert not p.index_put_enabled or ip.mode == "monthly_atm"
+    assert p.index_put_haircut_enabled and p.index_put_haircut_short == 0.84
