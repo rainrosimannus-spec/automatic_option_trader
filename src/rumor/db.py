@@ -77,6 +77,7 @@ class Bet(RumBase):
     dry: Mapped[bool] = mapped_column(Boolean, default=True)
     ibkr_order_ids: Mapped[str] = mapped_column(Text, default="[]")
     note: Mapped[str] = mapped_column(Text, default="")
+    hedge_of: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)   # id of the parent bet this leg hedges (strategy "hedge")
 
 
 class Snapshot(RumBase):

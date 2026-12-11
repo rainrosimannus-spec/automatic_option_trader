@@ -75,3 +75,5 @@ data/arena.db
 data/arena.db-journal
 data/rumor_records_state.json
 data/rumor_footprints_state.json
+data/rumor_risk_cache.json
+data/rumor_insider_cache.json

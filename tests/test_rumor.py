@@ -18,6 +18,13 @@ from src.rumor.trader import RumorEngine
 from src.rumor.universe import passes, symbol_from_text
 
 
+@pytest.fixture(autouse=True)
+def _no_network_risk(monkeypatch):
+    """sizing/hedge read FMP history: tests use the fallback (σ 2.5%/d, β 1.0) unless they patch it themselves."""
+    import src.rumor.trader as tr
+    monkeypatch.setattr(tr, "vol_beta", lambda sym, bench="SPY", **kw: {"sigma": 0.025, "beta": 1.0, "ret20": 0.0, "n": 0, "source": "test"})
+
+
 @pytest.fixture
 def fresh_db(tmp_path, monkeypatch):
     rdb.reset_engine_for_tests(str(tmp_path / "rumor.db"))
@@ -143,6 +150,8 @@ def _engine(cfg=None, intraday_all=True):
     if intraday_all and not cfg.strategies:
         from src.rumor.classify import CLASSES
         cfg.strategies = {k: {"mode": "with", "entry": "now", "hold_days": 0} for k in CLASSES}
+        cfg.rails.sizing_mode = "equal"                  # the legacy tests assume cash / slots and no hedge leg
+        cfg.rails.hedge_multiday = False
     return RumorEngine(cfg, FakeQuotes(), alerts=None, llm_client=None)
 
 

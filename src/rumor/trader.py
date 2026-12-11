@@ -20,6 +20,8 @@ from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules
 from src.rumor.config import RumorConfig
 from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
 from src.rumor.quotes import Q, Quotes
+from src.rumor.riskdata import vol_beta
+from src.rumor.sizing import equal_slot, size_notional
 from src.rumor.sources import Item, poll_all
 from src.rumor.strategies import Strategy, exit_due, hold_until, in_open_entry_window, resolve, trade_day
 from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_text
@@ -31,7 +33,8 @@ NOISY_SOURCES = {"finnhub_general", "seekingalpha", "wire_prn", "wire_bw", "wire
 MAX_AGE_MIN = {"gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_clearance": 26 * 60, "short_pressure": 26 * 60, "odds_jump": 6 * 60,
                "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30, "court_ruling": 24 * 60,
                "takeover_rumor": 6 * 60, "accounting_flag": 26 * 60, "listing_deficiency": 26 * 60, "cyber_incident": 26 * 60, "debt_default": 26 * 60,
-               "late_filing": 26 * 60, "borrow_squeeze": 26 * 60, "threshold_list": 26 * 60}
+               "late_filing": 26 * 60, "borrow_squeeze": 26 * 60, "threshold_list": 26 * 60, "insider_cluster": 26 * 60, "insider_sell_unusual": 26 * 60,
+               "insider_buy": 26 * 60}
 
 
 def now_et() -> datetime:
@@ -275,6 +278,31 @@ class RumorEngine:
     def open_bets(self, s) -> list[rdb.Bet]:
         return list(s.scalars(select(rdb.Bet).where(rdb.Bet.status == "open")).all())
 
+    def open_positions(self, s) -> list[rdb.Bet]:
+        """Open bets that occupy a slot (hedge legs ride on their parent)."""
+        return [b for b in self.open_bets(s) if b.strategy != "hedge"]
+
+    def drawdown(self, s, nlv: float) -> float:
+        """Drawdown from the NLV peak (state 'peak_nlv', ratcheted here)."""
+        peak = float(rdb.get_state(s, "peak_nlv", "0") or 0)
+        if nlv > peak:
+            rdb.set_state(s, "peak_nlv", nlv)
+            peak = nlv
+        return max(0.0, 1.0 - nlv / peak) if peak > 0 else 0.0
+
+    def bet_notional(self, s, sig: rdb.Signal, st: Strategy, nlv: float, slots: int) -> tuple[float, str]:
+        r = self.cfg.rails
+        cash = max(0.0, self.cash(s))
+        if r.sizing_mode != "vol":
+            return equal_slot(cash, slots), f"equal slot: cash ${cash:,.0f} / {slots}"
+        risk = vol_beta(sig.symbol, r.hedge_symbol)
+        edge = st.edge_bp if st.edge_bp > 0 else max(0.0, expected_edge_bp(sig.klass, 1.0, self.stats(s), 0.0))
+        stop = st.stop_pct if st.hold_days > 0 else r.disaster_stop_pct
+        res = size_notional(nlv=nlv, cash=cash, sigma=float(risk.get("sigma", 0.025)), hold_days=st.hold_days, stop_pct=stop, edge_bp=edge, confidence=sig.confidence,
+                            risk_per_bet_pct=r.risk_per_bet_pct, max_notional_pct=r.max_notional_pct, vol_stop_mult=r.vol_stop_mult, edge_ref_bp=r.edge_ref_bp,
+                            dd_pct=self.drawdown(s, nlv), dd_soft=r.dd_throttle_pct, dd_hard=r.dd_throttle_hard_pct)
+        return res.notional, res.why
+
     def nlv(self, s, marks: Optional[dict[str, float]] = None) -> float:
         total = self.cash(s)
         for b in self.open_bets(s):
@@ -283,7 +311,7 @@ class RumorEngine:
         return total
 
     # ── 5. execute (paper) ──────────────────────────────────────────────
-    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float, st: Optional[Strategy] = None) -> Optional[rdb.Bet]:
+    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float, st: Optional[Strategy] = None, size_why: str = "") -> Optional[rdb.Bet]:
         st = st or Strategy(sig.klass, "with", "now", 0, self.cfg.rails.disaster_stop_pct)
         side = st.side_for(sig.direction)
         px = (q.ask if side == "LONG" else q.bid) or q.mid
@@ -305,14 +333,48 @@ class RumorEngine:
                     entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
                     strategy=(st.mode if multi else "intraday"), hold_until=until, stop_price=round(stop, 4), last_mark=round(fill, 4),
                     dry=self.cfg.dry_run, note=f"{sig.source}: {sig.title[:140]}")
+        if size_why:
+            b.note = (b.note + f" | size: {size_why}")[:1000]
         s.add(b)
         rdb.set_state(s, "cash", self.cash(s) - (qty * fill if side == "LONG" else -qty * fill) - fee_in)
         sig.traded = True
         s.flush()
         plan = f"hold to {until} close{', stop ' + format(stop, '.2f') if stop else ''} [{st.mode} {sig.klass}]" if multi else f"target {target:.2f} [{sig.klass}]"
-        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} {plan} (conf {sig.confidence:.2f})", b.id)
+        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} {plan} (conf {sig.confidence:.2f}); {size_why or 'equal slot'}", b.id)
         self.alert(f"{'paper ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} → {plan}")
+        if multi and self.cfg.rails.hedge_multiday:
+            self._open_hedge(s, b, until)
         return b
+
+    def _open_hedge(self, s, b: rdb.Bet, until: Optional[str]) -> Optional[rdb.Bet]:
+        """Beta-matched opposite leg in the hedge ETF so the multi-day bet carries the event, not the market (the 5-day edge
+        was measured as excess over SPY). Paper leg in dry run; live = a short/long in the ETF on the same account."""
+        r = self.cfg.rails
+        hs = r.hedge_symbol
+        if b.symbol == hs:
+            return None
+        beta = float((vol_beta(b.symbol, hs) or {}).get("beta", 1.0) or 1.0)
+        notional = beta * b.quantity * b.entry_price
+        if notional < r.hedge_min_notional:
+            return None
+        q = self.quotes.quote(hs)
+        if not q.ok:
+            return None
+        side = "SHORT" if b.side == "LONG" else "LONG"
+        px = (q.bid if side == "SHORT" else q.ask) or q.mid
+        fill = px * (1 - self.cfg.limit_slip_bp / 1e4) if side == "SHORT" else px * (1 + self.cfg.limit_slip_bp / 1e4)
+        qty = int(notional // fill)
+        if qty < 1:
+            return None
+        fee = self.fees(qty, fill, sell=(side == "SHORT"))
+        h = rdb.Bet(signal_id=b.signal_id, symbol=hs, side=side, klass=b.klass, quantity=qty, entry_time=datetime.utcnow(), entry_price=round(fill, 4),
+                    target_price=0.0, high_water=round(fill, 4), fees=fee, status="open", strategy="hedge", hold_until=until, stop_price=0.0,
+                    last_mark=round(fill, 4), dry=self.cfg.dry_run, hedge_of=b.id, note=f"β {beta:.2f} hedge of bet {b.id} ({b.symbol})")
+        s.add(h)
+        rdb.set_state(s, "cash", self.cash(s) - (qty * fill if side == "LONG" else -qty * fill) - fee)
+        s.flush()
+        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}hedge {side} {qty} {hs} @ {fill:.2f} (β {beta:.2f} of {b.symbol} ${b.quantity * b.entry_price:,.0f})", h.id)
+        return h
 
     def _exit(self, s, b: rdb.Bet, q: Q, reason: str) -> None:
         px = (q.bid if b.side == "LONG" else q.ask) or q.mid or b.entry_price
@@ -327,6 +389,10 @@ class RumorEngine:
         rdb.journal(s, "exit", f"{reason}: {b.side} {b.quantity} {b.symbol} {b.entry_price:.2f} → {fill:.2f} net {b.pnl:+.2f}", b.id)
         self.quotes.release(b.symbol)
         self.alert(f"exit {reason} {b.symbol} {b.pnl:+.2f}", priority="default" if b.pnl >= 0 else "high")
+        if b.strategy != "hedge":
+            for h in s.scalars(select(rdb.Bet).where(rdb.Bet.hedge_of == b.id, rdb.Bet.status == "open")).all():
+                hq = self.quotes.quote(h.symbol)
+                self._exit(s, h, hq if hq.ok else Q(last=h.last_mark or h.entry_price), f"hedge_{reason}")
 
     def manage(self) -> dict:
         """Every few seconds inside the session: exits first, then new entries. Idempotent."""
@@ -344,6 +410,8 @@ class RumorEngine:
                 marks[b.symbol] = last
                 b.last_mark = last
                 favourable = (q.bid if b.side == "LONG" else q.ask) or last
+                if b.strategy == "hedge":
+                    continue                                                       # closed by its parent
                 if b.strategy != "intraday":
                     reason = ""
                     if b.hold_until and exit_due(t, datetime.strptime(b.hold_until, "%Y-%m-%d").date()):
@@ -392,19 +460,21 @@ class RumorEngine:
                     rdb.set_state(s, "halt_day", day["day"])
                     rdb.journal(s, "halt", out["halt"])
                     self.alert(out["halt"], priority="high")
-            open_now = [b for b in self.open_bets(s)]
+            open_now = self.open_positions(s)
             out["open"] = len(open_now)
+            dd = self.drawdown(s, nlv)
             r = self.cfg.rails
             if self.in_entry_window(t) and not halted and rdb.get_state(s, "paused") != "1" and len(open_now) < r.max_concurrent and day["bets_today"] < r.max_bets_per_day:
                 held = {b.symbol for b in open_now}
                 today_syms = [b.symbol for b in s.scalars(select(rdb.Bet).where(rdb.Bet.entry_time >= datetime.utcnow() - timedelta(hours=20))).all()]
                 slots = r.max_concurrent - len(open_now)
                 slot_cash = max(0.0, self.cash(s)) / slots if slots else 0.0
+                size_why = ""
                 open_by_class: dict[str, int] = {}
                 for b in open_now:
                     open_by_class[b.klass] = open_by_class.get(b.klass, 0) + 1
                 for sig, st in self.candidates(s, t):
-                    if slots <= 0 or slot_cash < 200:
+                    if slots <= 0 or max(0.0, self.cash(s)) < 200:
                         break
                     if sig.symbol in held or today_syms.count(sig.symbol) >= r.max_bets_per_symbol_per_day:
                         continue
@@ -433,14 +503,18 @@ class RumorEngine:
                         if edge <= 0:
                             sig.note = (sig.note + f"; skipped: edge {edge:.0f} bp ≤ 0").strip()[:400]
                             continue
-                    b = self._enter(s, sig, q, slot_cash, st)
+                    slot_cash, size_why = self.bet_notional(s, sig, st, nlv, slots)
+                    if slot_cash < 200:
+                        sig.note = (sig.note + f"; skipped: size ${slot_cash:,.0f} too small").strip()[:400]
+                        continue
+                    b = self._enter(s, sig, q, slot_cash, st, size_why)
                     if b is not None:
                         out["entries"] += 1
                         slots -= 1
                         held.add(sig.symbol)
                         open_by_class[sig.klass] = open_by_class.get(sig.klass, 0) + 1
                         rdb.set_state(s, "bets_today", day["bets_today"] + out["entries"])
-            out["open"] = len(self.open_bets(s))
+            out["open"] = len(self.open_positions(s))
             s.add(rdb.Snapshot(nlv=nlv, cash=self.cash(s), open_bets=out["open"], state="halt" if halted else ("paused" if rdb.get_state(s, "paused") == "1" else "ok")))
         return out
 
@@ -448,7 +522,9 @@ class RumorEngine:
         """eod: only intraday bets (multi-day strategies hold overnight by design); manual/halt: everything."""
         n = 0
         with rdb.rum_session() as s:
-            for b in self.open_bets(s):
+            for b in sorted(self.open_bets(s), key=lambda x: x.strategy == "hedge"):
+                if b.status != "open":
+                    continue                                                   # a hedge leg already closed with its parent
                 if reason == "eod" and b.strategy != "intraday":
                     continue
                 q = self.quotes.quote(b.symbol)

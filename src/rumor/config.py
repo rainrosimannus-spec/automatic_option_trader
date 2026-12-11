@@ -19,6 +19,18 @@ class RumorRails(BaseModel):
     allow_short: bool = False                # dry run scores shorts on paper; live shorts need locate/borrow
     allow_overnight: bool = True             # Rain 2026-12-11: multi-day holds where the data earn (per-class strategies); False = intraday only
     max_hold_days: int = 10                  # cap on any strategy's hold
+    # sizing (src/rumor/sizing.py, 2026-12-12): risk budget per bet instead of cash / slots
+    sizing_mode: str = "vol"                 # vol = risk budget to the effective stop | equal = cash / free slots (the old rule)
+    risk_per_bet_pct: float = 0.01           # share of NLV at risk to the effective stop per bet
+    max_notional_pct: float = 0.25           # hard cap per bet, share of NLV
+    vol_stop_mult: float = 2.0               # effective stop ≥ this × daily σ × √hold_days
+    edge_ref_bp: float = 100.0               # edge_bp × confidence at which the budget is 1.0× (clamped 0.5–1.5×)
+    dd_throttle_pct: float = 0.05            # drawdown from NLV peak beyond which new bets are sized ×0.5
+    dd_throttle_hard_pct: float = 0.10       # … ×0.25
+    # beta hedge on multi-day holds (paper leg; live = a short in the hedge ETF)
+    hedge_multiday: bool = True
+    hedge_symbol: str = "SPY"
+    hedge_min_notional: float = 300.0        # below this the hedge leg is skipped (commission floor)
 
 
 class RumorConfig(BaseModel):
