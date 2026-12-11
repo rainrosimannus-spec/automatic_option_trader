@@ -58,4 +58,4 @@ def test_card_headline_is_the_worst_draw_when_a_band_exists():
     src = open("src/web/routes/marswalk.py").read()
     assert "headline_raw = run.band_lo" in src and "headline_dd = max(run.max_drawdown_pct or 0.0, run.band_dd_hi)" in src
     tpl = open("src/web/templates/marswalk.html").read()
-    assert "format(c.headline_raw)" in tpl and "format(c.headline_dd)" in tpl and "worst of {{ c.run.band_n }} scan-order draws" in tpl
+    assert "format(hl_raw)" in tpl and "format(hl_dd)" in tpl and "worst of {{ c.run.band_n }} scan-order draws" in tpl
