@@ -73,3 +73,5 @@ data/scottish.db-journal
 logs/scottish*.log
 data/arena.db
 data/arena.db-journal
+data/rumor_records_state.json
+data/rumor_footprints_state.json

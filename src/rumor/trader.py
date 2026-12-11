@@ -29,7 +29,9 @@ ET = pytz.timezone("US/Eastern")
 NOISY_SOURCES = {"finnhub_general", "seekingalpha", "wire_prn", "wire_bw", "wire_gnw", "fmp_news"}   # LLM only when a symbol is known
 # footprints are actionable longer than a headline: a 17:00 ET contract list trades at the next 04:00 ET open
 MAX_AGE_MIN = {"gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_clearance": 26 * 60, "short_pressure": 26 * 60, "odds_jump": 6 * 60,
-               "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30, "court_ruling": 24 * 60}
+               "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30, "court_ruling": 24 * 60,
+               "takeover_rumor": 6 * 60, "accounting_flag": 26 * 60, "listing_deficiency": 26 * 60, "cyber_incident": 26 * 60, "debt_default": 26 * 60,
+               "late_filing": 26 * 60, "borrow_squeeze": 26 * 60, "threshold_list": 26 * 60}
 
 
 def now_et() -> datetime:

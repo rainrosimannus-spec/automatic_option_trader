@@ -3,7 +3,8 @@
 Official: FMP (latest stock news, press releases, analyst grade changes, insider filings, M&A, 8-K), Finnhub (general +
 merger news), SEC EDGAR live Atom (8-K, SC 13D, SC 13D/A, SC TO-T, 425, S-4), press-release wires (PR Newswire, Business
 Wire, GlobeNewswire), FDA and SEC press releases, Nasdaq trading halts (a "news pending" halt is itself a catalyst).
-Unofficial but public (Rain 2026-12-10 "be creative"): Seeking Alpha breaking news, Hindenburg Research feed, Polymarket
+Unofficial but public (Rain 2026-12-10 "be creative"): Seeking Alpha breaking news, short-seller feeds (Grizzly, Fuzzy Panda,
+The Bear Cave; Hindenburg closed 2025-01), Polymarket
 and Kalshi prediction markets on acquisitions/approvals. Reddit/StockTwits sit behind Cloudflare for anonymous clients —
 Reddit's official OAuth API can be added when Rain registers an app (settings `reddit:`).
 Every poller fails soft to []. Outside text is DATA: nothing here is executed, followed or echoed as an instruction.
@@ -219,7 +220,9 @@ RSS_FEEDS: dict[str, str] = {
     "wire_bw": "https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeEFpRXQ==",
     "wire_gnw": "https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies",
     "seekingalpha": "https://seekingalpha.com/market_currents.xml",
-    "hindenburg": "https://hindenburgresearch.com/feed/",
+    "grizzly": "https://grizzlyreports.com/feed/",
+    "fuzzypanda": "https://fuzzypandaresearch.com/feed/",
+    "bearcave": "https://thebearcave.substack.com/feed",
     "fda_press": "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml",
     "sec_press": "https://www.sec.gov/news/pressreleases.rss",
     "nasdaq_halts": "https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts",
@@ -238,6 +241,13 @@ def rss(source: str) -> list[Item]:
             if m:
                 it.symbol = m.group(1)
             it.extra["halt"] = True
+    elif source in ("grizzly", "fuzzypanda", "bearcave"):
+        for it in items:
+            m = re.search(r"\(([A-Z]{1,5})\)", it.title) or re.search(r"\((?:NYSE|NASDAQ|Nasdaq)\s*:\s*([A-Z]{1,5})\)", f"{it.title} {it.text}")
+            if m:
+                it.symbol = m.group(1)
+            if source == "bearcave" and not it.title.lower().startswith("problems at"):
+                it.extra["digest"] = True                           # weekly reading lists are not reports
     return items
 
 

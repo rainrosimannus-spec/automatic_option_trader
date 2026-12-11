@@ -50,6 +50,15 @@ PRIORS: dict[str, dict] = {
     "short_pressure": {"hit_rate_30m": 0.50, "mean_abs_30m": 200, "mean_signed_30m": 0,  "p_target": 0.30, "half_life_min": 240},
     "halt_reopen":   {"hit_rate_30m": 0.58, "mean_abs_30m": 900, "mean_signed_30m": 80,  "p_target": 0.50, "half_life_min": 60},
     "odds_jump":     {"hit_rate_30m": 0.55, "mean_abs_30m": 200, "mean_signed_30m": 30,  "p_target": 0.35, "half_life_min": 240},
+    # records batch 2 (2026-12-11): all scored only until the refit promotes them
+    "takeover_rumor":     {"hit_rate_30m": 0.62, "mean_abs_30m": 400, "mean_signed_30m": 120, "p_target": 0.45, "half_life_min": 240},
+    "accounting_flag":    {"hit_rate_30m": 0.65, "mean_abs_30m": 500, "mean_signed_30m": 100, "p_target": 0.45, "half_life_min": 240},
+    "listing_deficiency": {"hit_rate_30m": 0.55, "mean_abs_30m": 300, "mean_signed_30m": 40,  "p_target": 0.30, "half_life_min": 240},
+    "cyber_incident":     {"hit_rate_30m": 0.55, "mean_abs_30m": 250, "mean_signed_30m": 30,  "p_target": 0.30, "half_life_min": 240},
+    "debt_default":       {"hit_rate_30m": 0.65, "mean_abs_30m": 600, "mean_signed_30m": 120, "p_target": 0.45, "half_life_min": 240},
+    "late_filing":        {"hit_rate_30m": 0.60, "mean_abs_30m": 400, "mean_signed_30m": 60,  "p_target": 0.40, "half_life_min": 240},
+    "borrow_squeeze":     {"hit_rate_30m": 0.50, "mean_abs_30m": 300, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
+    "threshold_list":     {"hit_rate_30m": 0.50, "mean_abs_30m": 250, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
 }
 MIN_N_LIVE = 20
 

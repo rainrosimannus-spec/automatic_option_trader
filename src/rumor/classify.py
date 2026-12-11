@@ -23,7 +23,12 @@ CLASSES: dict[str, int] = {
     # footprints (src/rumor/footprints.py) — records and prints that precede the press release
     "flow_calls": +1, "flow_puts": -1, "gov_contract": +1, "trial_terminated": -1, "hsr_clearance": +1, "short_pressure": -1,
     "halt_reopen": 0, "odds_jump": 0, "court_ruling": 0,
+    # records batch 2 (src/rumor/records.py, 2026-12-11): filings, scoops, stock loan, threshold lists
+    "takeover_rumor": +1, "accounting_flag": -1, "listing_deficiency": -1, "cyber_incident": -1, "debt_default": -1, "late_filing": -1,
+    "borrow_squeeze": -1, "threshold_list": -1,
 }
+# short-seller publishers whose every post is a report (Hindenburg closed 2025-01; Citron/Kerrisdale/Culper sit behind Cloudflare)
+SHORT_SELLER_SOURCES = {"grizzly", "fuzzypanda", "bearcave"}
 
 _R = [
     ("takeover", 0.85, re.compile(r"\b(to acquire|agrees to acquire|to be acquired|definitive (merger )?agreement|takeover (bid|offer|approach)|"
@@ -78,8 +83,10 @@ def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = 
         return Verdict("takeover", +1, 0.6, True, "rules", "M&A filing")
     if source == "nasdaq_halts" or extra.get("halt"):
         return Verdict("halt_news", 0, 0.9, True, "rules", "trading halt")
-    if source == "hindenburg":
-        return Verdict("short_report", -1, 0.9, True, "rules", "Hindenburg")
+    if source in SHORT_SELLER_SOURCES:
+        if extra.get("digest"):
+            return Verdict("other", 0, 0.1, False, "rules", "short-seller newsletter digest, not a report")
+        return Verdict("short_report", -1, 0.9, True, "rules", f"short report ({source})")
     blob = f"{title}\n{text[:600]}"
     best: Optional[Verdict] = None
     for klass, conf, rx in _R:

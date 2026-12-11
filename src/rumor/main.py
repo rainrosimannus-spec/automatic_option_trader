@@ -104,11 +104,20 @@ def main() -> int:
                 engine.poll(items)
     sched.add_job(safe(fp_fast, "footprints_fast"), "interval", minutes=cfg.footprints_fast_min, id="fp_fast", name="Footprints: option flow + halt reopens", max_instances=1)
 
+    from src.rumor.records import medium_records, slow_records
+
     def fp_slow():
-        items = slow_footprints(quotes.fmp_full_quote)
+        items = slow_footprints(quotes.fmp_full_quote) + slow_records()
         if items:
             engine.poll(items)
-    sched.add_job(safe(fp_slow, "footprints_slow"), "interval", minutes=60, id="fp_slow", name="Footprints: DoD contracts, trials, HSR, short volume, odds", max_instances=1, next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=90))
+    sched.add_job(safe(fp_slow, "footprints_slow"), "interval", minutes=60, id="fp_slow", name="Footprints: DoD contracts, trials, HSR, short volume, odds, FDA letters, stock loan, threshold lists", max_instances=1, next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=90))
+
+    def fp_medium():
+        items = medium_records()
+        if items:
+            engine.poll(items)
+    sched.add_job(safe(fp_medium, "records_medium"), "interval", minutes=5, id="fp_medium", name="Records: EDGAR full-text + scoop headlines", max_instances=1,
+                  next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=45))
 
     from src.rumor.footprints import _court_token, court_rulings
 
