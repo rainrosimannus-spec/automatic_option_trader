@@ -39,7 +39,7 @@ def get_engine():
             with _engine.begin() as con:
                 con.execute(_text("ALTER TABLE mw_market_bars ADD COLUMN open FLOAT"))
         have = {c["name"] for c in _inspect(_engine).get_columns("mw_runs")}
-        for col, typ in (("band_lo", "FLOAT"), ("band_hi", "FLOAT"), ("band_med", "FLOAT"), ("band_n", "INTEGER")):
+        for col, typ in (("band_lo", "FLOAT"), ("band_hi", "FLOAT"), ("band_med", "FLOAT"), ("band_n", "INTEGER"), ("band_dd_hi", "FLOAT")):
             if col not in have:
                 with _engine.begin() as con:
                     con.execute(_text(f"ALTER TABLE mw_runs ADD COLUMN {col} {typ}"))
@@ -115,6 +115,7 @@ class Run(Base):
     band_hi = Column(Float, nullable=True)
     band_med = Column(Float, nullable=True)
     band_n = Column(Integer, nullable=True)     # number of draws behind the band
+    band_dd_hi = Column(Float, nullable=True)   # worst max_drawdown_pct across the draws
     error = Column(String(400), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
