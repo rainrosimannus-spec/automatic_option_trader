@@ -66,9 +66,9 @@ def test_log_chain_runs_live_and_is_off_only_when_disabled(tmp_path, monkeypatch
     assert s._log_chain("20261111", 752.3, 0.012, [750.0]) == 1
     s2 = _seller(tmp_path)
     s2.cfg = IndexPutConfig(enabled=True, dry_run=True, chain_log_enabled=False,
-                            chain_log_path=str(tmp_path / "c.jsonl"))
+                            chain_log_path=str(tmp_path / "c_disabled.jsonl"))
     assert s2._log_chain("20261111", 752.3, 0.012, [750.0]) == 0
-    assert read_jsonl(tmp_path / "c.jsonl") == []
+    assert read_jsonl(tmp_path / "c_disabled.jsonl") == []
 
 
 def test_settle_chain_log_appends_once(tmp_path, monkeypatch):
