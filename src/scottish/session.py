@@ -331,11 +331,23 @@ class ScottishSession:
             if any(not v.ok for v in verdicts):
                 self.alert(f"{sum(not v.ok for v in verdicts)} of {len(verdicts)} orders vetoed by the rails")
             return
+        # 2026-12-11: prove the socket before the first leg — isConnected() lies after a peer reset until the loop
+        # is pumped; today's 09:47 ET plan died at placeOrder with 'Socket disconnect' and left two rows "new".
+        if not self.broker.ensure_trading():
+            for i, v in enumerate(verdicts):
+                if v.ok:
+                    self._mark(ids[i], "failed", "not sent — trading connection down and the gateway could not be reached")
+            with sdb.scot_session() as s:
+                d = s.get(sdb.Decision, did)
+                d.status, d.error = "failed", "gateway unreachable at placement"
+            self.alert("plan NOT sent: the trading connection is down and the gateway could not be reached", priority="high")
+            return
         # place: per group, BUY legs first (long legs), then SELL legs — a short leg only after its long leg filled
         groups: dict[str, list[int]] = {}
         for i, o in enumerate(proposed):
             groups.setdefault(o.group or f"__{i}", []).append(i)
         filled_any = False
+        had_failure = False
         for gname, idx in groups.items():
             idx = sorted(idx, key=lambda i: 0 if proposed[i].action == "BUY" else 1)
             long_ok = True
@@ -346,7 +358,12 @@ class ScottishSession:
                 if o.action == "SELL" and o.sec_type == "OPT" and not v.is_closing and not long_ok:
                     self._mark(ids[i], "cancelled", "long leg of the group did not fill — short leg withheld")
                     continue
-                st, fq, fp, comm = self._work_order(o, ids[i])
+                st, fq, fp, comm = self._work_order_safe(o, ids[i], order_types[i])
+                if st == "failed":
+                    had_failure = True
+                    if o.action == "BUY" and len(idx) > 1:
+                        long_ok = False
+                    continue
                 if st == "filled":
                     filled_any = True
                 elif o.action == "BUY" and len(idx) > 1:
@@ -367,7 +384,97 @@ class ScottishSession:
                         self.alert(f"short leg {o.key} did not fill; no retry (no live bid or credit too thin) — long leg held alone", priority="high")
         with sdb.scot_session() as s:
             d = s.get(sdb.Decision, did)
-            d.status = "executed" if filled_any else "partial"
+            d.status = "executed" if filled_any else ("failed" if had_failure else "partial")
+            # belt and braces: no row of this decision may stay "new" (a crash between the insert and the send)
+            for r in s.query(sdb.Order).filter_by(decision_id=did, status="new").all():
+                r.status, r.message, r.updated_at = "failed", "not sent — placement did not complete", datetime.utcnow()
+
+    def _position_qty(self, o: ProposedOrder) -> int:
+        try:
+            for h in self.broker.holdings():
+                if h.symbol == o.symbol and h.sec_type == o.sec_type and (o.sec_type != "OPT" or (
+                        h.right == o.right and abs(h.strike - o.strike) < 1e-6 and h.expiry == o.expiry)):
+                    return int(h.quantity)
+        except Exception as e:
+            log.warning("scottish_position_read_failed", error=str(e))
+        return 0
+
+    def _work_order_safe(self, o: ProposedOrder, oid: int, order_type: str = "LMT") -> tuple[str, int, float, float]:
+        """_work_order that survives a connection loss: reconnect, look at what the gateway actually did (a fill
+        shows up as a position change, a working order as an open order), then retry the leg ONCE on a fresh
+        quote. The row ends as filled / submitted (adopted) / cancelled / failed — never "new" (2026-12-11)."""
+        before = self._position_qty(o)
+        try:
+            return self._work_order(o, oid)
+        except Exception as e:
+            err = str(e) or repr(e)
+            log.error("scottish_leg_exception", key=o.key, action=o.action, error=err)
+        if not self.broker.ensure_trading():
+            self._mark(oid, "failed", f"connection lost at placement ({err[:120]}); gateway unreachable — leg NOT sent")
+            self.alert(f"{o.action} {o.quantity} {o.key}: connection lost and the gateway is unreachable — leg not sent", priority="high")
+            return "failed", 0, 0.0, 0.0
+        after = self._position_qty(o)
+        want = o.quantity if o.action == "BUY" else -o.quantity
+        if (after - before) * (1 if want > 0 else -1) >= abs(want):
+            fp = 0.0
+            try:
+                for h in self.broker.holdings():
+                    if h.symbol == o.symbol and h.sec_type == o.sec_type and abs(h.strike - o.strike) < 1e-6 and h.expiry == o.expiry:
+                        fp = float(h.avg_cost or 0.0)
+            except Exception:
+                pass
+            self._mark(oid, "filled", f"filled through the connection loss (position check; avg {fp:.2f} from the account)", filled_qty=o.quantity, fill_price=fp)
+            self.alert(f"filled {o.action} {o.quantity} {o.key} (confirmed from positions after a connection loss)")
+            return "filled", o.quantity, fp, 0.0
+        try:
+            working = self.broker.find_open_order(o.symbol, o.sec_type, o.right, o.strike, o.expiry, o.action)
+        except Exception:
+            working = None
+        if working:
+            self._mark(oid, "submitted", f"connection lost after submission — order {working['order_id']} is working at the gateway (DAY, limit {working['limit']:.2f}); not re-sent",
+                       ibkr_order_id=int(working["order_id"]))
+            self.alert(f"{o.action} {o.quantity} {o.key}: connection lost after submission; the order is working at the gateway — check it", priority="high")
+            return "submitted", 0, 0.0, 0.0
+        # nothing happened at the gateway → one retry on a fresh quote
+        self._mark(oid, "failed", f"connection lost before the order went out ({err[:120]}) — retried once")
+        try:
+            _q, px = self._price_for(o, order_type)
+            o2 = replace(o, limit_price=px if px > 0 else o.limit_price)
+            oid2 = self._clone_order_row(oid, o2.limit_price, "retry after the connection was restored")
+            return self._work_order(o2, oid2)
+        except Exception as e2:
+            err2 = str(e2) or repr(e2)
+            log.error("scottish_leg_retry_exception", key=o.key, error=err2)
+            with sdb.scot_session() as s:
+                for r in s.query(sdb.Order).filter_by(decision_id=s.get(sdb.Order, oid).decision_id, status="new").all():
+                    r.status, r.message, r.updated_at = "failed", f"retry also lost the connection ({err2[:120]}) — leg NOT sent", datetime.utcnow()
+            self.alert(f"{o.action} {o.quantity} {o.key}: two connection losses — leg not sent", priority="high")
+            return "failed", 0, 0.0, 0.0
+
+    def reconcile_stale_orders(self, older_than_min: int = 10) -> int:
+        """Startup / reconnect sweep: rows left "new" (crash before the send) become failed; "submitted" rows that are
+        no longer working at the gateway are flagged so nothing sits as a phantom open order on the page."""
+        n = 0
+        cutoff = datetime.utcnow().timestamp() - older_than_min * 60
+        try:
+            working_ids = {r["order_id"] for r in self.broker.open_orders()}
+        except Exception:
+            working_ids = None
+        with sdb.scot_session() as s:
+            for r in s.query(sdb.Order).filter(sdb.Order.status.in_(("new", "submitted"))).all():
+                if r.ts.timestamp() > cutoff:
+                    continue
+                if r.status == "new":
+                    r.status, r.message = "failed", "not sent — the process lost the connection or stopped before the order went out"
+                elif working_ids is not None and int(r.ibkr_order_id or 0) not in working_ids:
+                    r.status, r.message = "unknown", "no longer working at the gateway and no fill was recorded — check positions"
+                else:
+                    continue
+                r.updated_at = datetime.utcnow(); n += 1
+                sdb.journal(s, "order", f"{r.action} {r.quantity} {r.symbol} {r.sec_type} {r.right} {r.strike:g} {r.expiry} → {r.status} ({r.message[:100]})".replace("  ", " "), r.decision_id or 0)
+        if n:
+            log.warning("scottish_stale_orders_reconciled", n=n)
+        return n
 
     def _mark(self, oid: int, status: str, message: str = "", **kw) -> None:
         with sdb.scot_session() as s:

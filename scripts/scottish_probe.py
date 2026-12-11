@@ -24,7 +24,7 @@ def main() -> int:
     print(f"rails: per-position {cfg.rails.per_position_max_loss_pct:.0%}, day {cfg.rails.daily_loss_halt_pct:.0%}, drawdown {cfg.rails.drawdown_halt_pct:.0%}")
     if account_clash(cfg, s.ibkr.account):
         print("FATAL: scottish.account equals the options account"); return 3
-    b = ScottishBroker(cfg)
+    b = ScottishBroker(cfg.model_copy(update={"client_id": cfg.probe_client_id}))  # never client 21: that kicks the live process off the gateway
     if not b.port_open():
         print(f"gateway {cfg.host}:{cfg.port} not reachable"); return 1
     ib = b.connect(max_retries=1)

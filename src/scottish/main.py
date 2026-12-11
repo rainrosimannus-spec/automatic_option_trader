@@ -79,6 +79,11 @@ def main() -> int:
         session.alert(f"account {cfg.account} is NOT under this login (managed: {managed}). Not trading.", priority="urgent")
         # stay up so the page and the health check work; decisions refuse below
     session.alert(f"started — account {cfg.account}, model {cfg.model}, dry_run {cfg.dry_run}, rails 20%/25%/40%")
+    if ib is not None:
+        try:
+            session.reconcile_stale_orders()
+        except Exception as e:
+            log.warning("scottish_reconcile_failed", error=str(e))
 
     sched = BackgroundScheduler(timezone=pytz.UTC)
     et = pytz.timezone("US/Eastern")
@@ -122,15 +127,17 @@ def main() -> int:
 
     def health():
         broker.ensure_quotes()
-        if broker.is_connected():
+        # 2026-12-11: ping, not isConnected() — a peer reset is invisible until the loop is pumped
+        if broker.ping():
             return
         log.warning("scottish_reconnecting")
-        try:
-            broker.connect(max_retries=1)
+        if broker.reconnect(max_retries=1):
             with sdb.scot_session() as s:
                 sdb.journal(s, "start", "reconnected to the gateway")
-        except Exception as e:
-            log.warning("scottish_reconnect_failed", error=str(e))
+            try:
+                session.reconcile_stale_orders()
+            except Exception as e:
+                log.warning("scottish_reconcile_failed", error=str(e))
     sched.add_job(health, "interval", seconds=60, id="health", name="Health check", max_instances=1)
     sched.start()
     log.info("scottish_scheduler_started", jobs=[j.name for j in sched.get_jobs()])

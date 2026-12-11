@@ -37,6 +37,12 @@ class FakeBroker:
     def wait_fill(self, trade, secs): return "Filled", trade.orderStatus.filled, trade.orderStatus.avgFillPrice, 1.0
     def modify_limit(self, t, p): pass
     def cancel(self, t): pass
+    # 2026-12-11 connection-loss handling
+    alive = True
+    def ping(self): return self.alive
+    def reconnect(self, max_retries=2): return self.alive
+    def ensure_trading(self): return self.alive
+    def find_open_order(self, *a, **k): return None
 
 
 @pytest.fixture
@@ -185,3 +191,101 @@ def test_unfilled_short_leg_walks_to_the_live_bid_and_retries_once(scot_db, monk
         assert db.get(sdb.Decision, did).status == "executed"                           # the wing filled
     with sdb.scot_session() as db:
         assert db.query(sdb.Order).first().message.startswith("not filled within the 45 s working window")   # the trader reads this "why" in its briefing
+
+
+def _arm(b):
+    """Live-looking option quotes for the 670/660 vertical so the rails pass (the default fake quote is 1.0/1.2)."""
+    b.option_quote = lambda symbol, expiry, right, strike: Quote(bid=6.10, ask=6.30) if strike == 670 else Quote(bid=5.00, ask=5.30)
+    return b
+
+
+def _vertical():
+    return plan(orders=[{"symbol": "XSP", "action": "SELL", "quantity": 1, "sec_type": "OPT", "right": "P", "strike": 670, "expiry": "20270105", "limit_price": 6.19, "group": "g"},
+                        {"symbol": "XSP", "action": "BUY", "quantity": 1, "sec_type": "OPT", "right": "P", "strike": 660, "expiry": "20270105", "limit_price": 5.15, "group": "g"}])
+
+
+def test_connection_loss_at_placement_reconnects_and_retries_the_leg_once(scot_db, monkeypatch):
+    """2026-12-11 09:47 ET: 'Socket disconnect' at the first placeOrder killed the job; both rows stayed "new", nothing
+    was sent, no alert. Now: reconnect, confirm nothing happened at the gateway, retry once on a fresh quote."""
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    b = _arm(FakeBroker())
+    orig = b.place_limit
+    calls = {"n": 0}
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("Socket disconnect")
+        return orig(*a, **k)
+    b.place_limit = flaky
+    s = sess_mod.ScottishSession(cfg, b)
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=_vertical()))
+    did = s.decide("scheduled")
+    with sdb.scot_session() as db:
+        rows = db.query(sdb.Order).order_by(sdb.Order.id).all()
+        assert [r.status for r in rows] == ["filled", "failed", "filled"]           # short leg row, long leg (lost) row, long leg retry row
+        assert "connection lost before the order went out" in rows[1].message and "retried once" in rows[1].message
+        assert "retry after the connection was restored" in rows[2].rationale
+        assert db.get(sdb.Decision, did).status == "executed"
+        assert not db.query(sdb.Order).filter_by(status="new").count()
+    assert [x[1] for x in b.placed] == ["BUY", "SELL"]                                   # long leg (retry) first, then the short
+
+
+def test_connection_loss_with_gateway_unreachable_fails_the_plan_loudly(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    b = _arm(FakeBroker())
+    def dead(*a, **k):
+        b.alive = False
+        raise ConnectionError("Socket disconnect")
+    b.place_limit = dead
+    s = sess_mod.ScottishSession(cfg, b)
+    alerts = []
+    s.alert = lambda text, priority="default": alerts.append((priority, text))
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=_vertical()))
+    did = s.decide("scheduled")
+    with sdb.scot_session() as db:
+        rows = db.query(sdb.Order).order_by(sdb.Order.id).all()
+        assert [r.status for r in rows] == ["cancelled", "failed"]                      # short withheld (long leg failed), long leg failed
+        assert "gateway unreachable" in rows[1].message and not db.query(sdb.Order).filter_by(status="new").count()
+        assert db.get(sdb.Decision, did).status == "failed"
+    assert any(p == "high" and "not sent" in t for p, t in alerts)
+
+
+def test_dead_socket_before_the_first_leg_sends_nothing(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    b = _arm(FakeBroker()); b.alive = False
+    s = sess_mod.ScottishSession(cfg, b)
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=_vertical()))
+    did = s.decide("scheduled")
+    assert b.placed == []
+    with sdb.scot_session() as db:
+        assert {r.status for r in db.query(sdb.Order).all()} == {"failed"}
+        d = db.get(sdb.Decision, did); assert d.status == "failed" and "unreachable" in d.error
+
+
+def test_fill_that_happened_during_the_loss_is_recovered_from_positions(scot_db, monkeypatch):
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    b = _arm(FakeBroker())
+    def lost_after_fill(symbol, action, quantity, limit_price, **kw):
+        b._holdings = [Holding("XSP", 1, sec_type="OPT", right="P", strike=660.0, expiry="20270105", mark=5.2, avg_cost=5.15)]
+        raise ConnectionError("Socket disconnect")
+    b.place_limit = lost_after_fill
+    s = sess_mod.ScottishSession(cfg, b)
+    monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=_vertical()))
+    s.decide("scheduled")
+    with sdb.scot_session() as db:
+        long_leg = db.query(sdb.Order).filter_by(action="BUY").one()
+        assert long_leg.status == "filled" and long_leg.fill_price == 5.15 and "position check" in long_leg.message
+
+
+def test_reconcile_stale_orders_marks_old_new_rows_failed(scot_db):
+    from datetime import datetime, timedelta
+    cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=False)
+    s = sess_mod.ScottishSession(cfg, FakeBroker())
+    with sdb.scot_session() as db:
+        for age_min, st in ((30, "new"), (1, "new"), (30, "submitted")):
+            db.add(sdb.Order(group="g", symbol="XSP", sec_type="OPT", right="P", strike=660, expiry="20270105", action="BUY", quantity=1,
+                             intent="open", limit_price=5.0, rationale="", source="brain", rail_verdict="", worst_case=0, status=st,
+                             ts=datetime.utcnow() - timedelta(minutes=age_min), ibkr_order_id=77 if st == "submitted" else 0))
+    assert s.reconcile_stale_orders(older_than_min=10) == 2
+    with sdb.scot_session() as db:
+        assert sorted(r.status for r in db.query(sdb.Order).all()) == ["failed", "new", "unknown"]

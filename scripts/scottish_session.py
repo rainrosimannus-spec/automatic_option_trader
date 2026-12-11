@@ -34,7 +34,7 @@ def main() -> int:
     if not cfg.account:
         print("scottish.account is empty — the brain can still be exercised, but nothing can be sent"); 
     sdb.get_scot_engine(cfg.db_path)
-    b = ScottishBroker(cfg)
+    b = ScottishBroker(cfg.model_copy(update={"client_id": cfg.probe_client_id}))  # never client 21: that kicks the live process off the gateway
     b.connect(max_retries=1)
     sess = ScottishSession(cfg, b, alerts=None)
     if a.brief_only:

@@ -38,6 +38,7 @@ class ScottishConfig(BaseModel):
     quotes_host: str = "127.0.0.1"
     quotes_port: int = 0
     quotes_client_id: int = 22                   # 12 = options trader, 21 = Scottish trading, 33/34 = read-only probes
+    probe_client_id: int = 31                    # scripts (probe / one-off session) connect with THIS id — a second client 21 makes the gateway reset the live one (2026-12-11)
     db_path: str = "data/scottish.db"
     log_file: str = "scottish.log"
     dry_run: bool = False                        # Rain 2026-12-05: live from day one

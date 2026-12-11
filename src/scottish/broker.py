@@ -252,6 +252,55 @@ class ScottishBroker:
             raise ConnectionError("scottish IBKR not connected")
         return self.ib  # type: ignore[return-value]
 
+    def ping(self, timeout: float = 5.0) -> bool:
+        """Round trip to the gateway. isConnected() stays True after a 'connection reset by peer' until the event
+        loop is pumped, so a decision could reach placeOrder on a dead socket (2026-12-11 14:47 ET: 'Socket
+        disconnect' at the first leg, two orders left unsent). This pumps the loop and proves the socket."""
+        if not self.is_connected():
+            return False
+        ib = self.ib
+        try:
+            with self.lock:
+                old = ib.RequestTimeout
+                ib.RequestTimeout = timeout
+                try:
+                    ib.reqCurrentTime()
+                finally:
+                    ib.RequestTimeout = old
+            return ib.isConnected()
+        except Exception as e:
+            log.warning("scottish_ping_failed", error=str(e) or repr(e))
+            return False
+
+    def reconnect(self, max_retries: int = 2) -> bool:
+        try:
+            if self.ib is not None:
+                self.ib.disconnect()
+        except Exception:
+            pass
+        self.ib = None
+        try:
+            self.connect(max_retries=max_retries)
+            return True
+        except Exception as e:
+            log.error("scottish_reconnect_failed", error=str(e) or repr(e))
+            return False
+
+    def ensure_trading(self) -> bool:
+        """Live trading connection or a fresh one; False when the gateway cannot be reached."""
+        if self.ping():
+            return True
+        log.warning("scottish_trading_connection_dead_reconnecting")
+        return self.reconnect()
+
+    def find_open_order(self, symbol: str, sec_type: str, right: str, strike: float, expiry: str, action: str) -> Optional[dict]:
+        """Our working order for this contract/side at the gateway (after a connection loss mid-placement)."""
+        for r in self.open_orders():
+            if (r["symbol"] == symbol and r["sec_type"] == sec_type and r["action"] == action
+                    and (sec_type != "OPT" or (r["right"] == right and abs(r["strike"] - strike) < 1e-6 and r["expiry"] == expiry))):
+                return r
+        return None
+
     def managed_accounts(self) -> list[str]:
         return list(self.require().managedAccounts() or [])
 
