@@ -1660,7 +1660,10 @@ class PortfolioBuyer:
             _rs_prior += _rs_today_saved                      # yesterday's reserve spend is final
             self._store_state("compounder_reserve_spent", str(round(_rs_prior)))
             _rs_today_saved = 0.0
-        _rs_today = cmp.reserve_spend_today(deployed_today, _base_pace_today) if crash_active else 0.0
+        # Not gated on crash_active: an intraday bounce after a tranche fires must not erase the spend
+        # (2026-12-11 — see reserve_spend_today_carry). Monotonic within the day as well.
+        _rs_today = cmp.reserve_spend_today_carry(_rs_today_saved, deployed_today, _base_pace_today,
+                                                  rstate.tranches_fired)
         self._store_state("compounder_reserve_spend_today", str(round(_rs_today)))
         self._store_state("compounder_reserve_spend_date", _today)
         reserve_room = cmp.reserve_room(investable, cc.base_pct, unlocked_dd,

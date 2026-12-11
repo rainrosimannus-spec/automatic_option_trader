@@ -463,6 +463,19 @@ def reserve_spend_today(deployed_today: float, base_pace: float) -> float:
     return max(0.0, max(0.0, deployed_today) - max(0.0, base_pace))
 
 
+def reserve_spend_today_carry(saved_today: float, deployed_today: float, base_pace: float,
+                              tranches_fired: int) -> float:
+    """Today's reserve spend to persist: monotonic within the day and independent of whether the
+    crash flag is still on. 2026-12-11: tier 1 fired at 15:23 UTC and bought ~EUR 251k above pace; SPY
+    bounced to −9.7% by the 15:43 scan, crash_active went False and the old `... if crash_active else 0`
+    wrote spend_today = 0 — the next day's roll would have added 0 and the whole tranche would have
+    read as unspent again (room 353k instead of ~102k, i.e. tier-2 cash spent as tier 1). Zero only
+    while no tranche is fired (nothing above pace can be reserve money then; a re-arm resets anyway)."""
+    if int(tranches_fired or 0) <= 0:
+        return 0.0
+    return max(max(0.0, saved_today), reserve_spend_today(deployed_today, base_pace))
+
+
 def fundable_cash(deployable_cash: float, parked: float, park_open: bool,
                   unreleased: float, crash_margin: float = 0.0, soft_scale: float = 1.0,
                   protected_liquid: float = 0.0) -> float:

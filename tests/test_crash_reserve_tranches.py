@@ -155,3 +155,17 @@ def test_fx_funding_records_a_liquidity_deferral(monkeypatch):
         fx_idealpro_min_base=22_000.0, fx_fill_wait_secs=1.0))
     assert ok is False
     assert b._FX_DEFER_REASON.get("USD") == "liquidity"
+
+
+def test_reserve_spend_today_carry_survives_intraday_bounce():
+    """2026-12-11: tier 1 fired, ~251k bought above pace, SPY bounced, crash flag off on the next scan.
+    The persisted spend must keep the 251k, not reset to 0 (which would re-open the whole tranche)."""
+    from src.portfolio.compounder import reserve_spend_today_carry as carry
+    # firing scan: nothing deployed yet
+    assert carry(0.0, 0.0, 50_000.0, 1) == 0.0
+    # next scan, crash flag off, fills show 301k deployed against a 50k base pace → 251k reserve
+    assert carry(0.0, 301_000.0, 50_000.0, 1) == 251_000.0
+    # a later scan whose deployed_today is lower (an order cancelled) never lowers the day's figure
+    assert carry(251_000.0, 240_000.0, 50_000.0, 1) == 251_000.0
+    # no tranche fired → nothing can be reserve money (and a re-arm starts clean)
+    assert carry(251_000.0, 301_000.0, 50_000.0, 0) == 0.0
