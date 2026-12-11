@@ -2661,6 +2661,26 @@ def create_scheduler() -> BackgroundScheduler:
     )
     log.info("marswalk_scheduled", time="Sun 03:00 ET weekly")
 
+    # ── Arena NLV snapshots (2026-12-11): trader (own USD NLV) + the other contestants' snapshot tables, read-only ──
+    def _job_arena_snapshot():
+        _ensure_event_loop()
+        try:
+            from src.arena.config import get_arena_config
+            from src.arena.service import take_snapshots
+            cfg = get_arena_config()
+            if cfg.enabled:
+                take_snapshots(cfg)
+        except Exception as e:
+            log.warning("arena_snapshot_failed", error=str(e))
+
+    scheduler.add_job(
+        _job_arena_snapshot,
+        IntervalTrigger(minutes=30),
+        id="arena_snapshot",
+        name="Arena NLV Snapshot",
+        max_instances=1,
+    )
+
     # ── Daily Account Snapshot ────────────────────────────────
     def _job_account_snapshot():
         """Save daily NLV snapshot for performance charts."""

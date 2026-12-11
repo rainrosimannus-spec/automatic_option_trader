@@ -71,3 +71,5 @@ docs/options_rules_*.html
 data/scottish.db
 data/scottish.db-journal
 logs/scottish*.log
+data/arena.db
+data/arena.db-journal

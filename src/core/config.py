@@ -12,6 +12,7 @@ import yaml
 from pydantic import BaseModel, Field
 from src.scottish.config import ScottishConfig  # own IBKR account; imports nothing from here at module level
 from src.rumor.config import RumorConfig  # Rumor (2026-12-10): own process/db; imports nothing from here at module level
+from src.arena.config import ArenaConfig  # Arena (2026-12-11): the contest scoreboard; imports nothing from here at module level
 
 
 _CONFIG_DIR = Path(__file__).resolve().parent.parent.parent / "config"
@@ -794,6 +795,7 @@ class Settings(BaseModel):
     index_puts: IndexPutConfig = IndexPutConfig()
     scottish: ScottishConfig = ScottishConfig()   # Scottish Looser (2026-12-05): own module, no import cycle
     rumor: RumorConfig = RumorConfig()            # Rumor (2026-12-10): public-catalyst day trader, ships disarmed + dry run
+    arena: ArenaConfig = ArenaConfig()            # Arena (2026-12-11): trader vs Scottish vs Rumor scoreboard, own db, read-only sources
     options_universe_filter: OptionsUniverseFilterConfig = OptionsUniverseFilterConfig()
     worst_case_cap: WorstCaseCapConfig = WorstCaseCapConfig()
     shadow_selector: ShadowSelectorConfig = ShadowSelectorConfig()

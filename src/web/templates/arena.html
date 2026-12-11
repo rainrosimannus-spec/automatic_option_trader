@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Arena{% endblock %}
+{% block nav_arena %}bg-gray-800 text-amber-400{% endblock %}
+{% block m_nav_arena %}bg-gray-800 text-amber-400{% endblock %}
+{% block content %}
+{% set order = ["trader", "scottish", "rumor"] %}
+{% macro pct(v, d=1) %}{% if v is none %}—{% else %}<span class="{% if v >= 0 %}text-emerald-400{% else %}text-red-400{% endif %}">{{ ('%+.' ~ d ~ 'f')|format(v) }}%</span>{% endif %}{% endmacro %}
+{% macro usd(v, d=0) %}{% if v is none %}—{% else %}${{ ('{:,.' ~ d ~ 'f}').format(v) }}{% endif %}{% endmacro %}
+<div class="space-y-5">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-2xl font-bold">🏁 Arena</h1>
+      <div class="text-xs text-gray-400">
+        {% if started %}Scoring since {{ start }} · {{ cfg.contestants|length }} contestants · stake {{ usd(cfg.stake) }} each
+        {% else %}<span class="text-amber-300">Testing period — scoring starts {{ start }} ({{ days_to_start }} days)</span> · stake {{ usd(cfg.stake) }} each{% endif %}
+        · {{ n_snapshots }} daily points
+      </div>
+    </div>
+    <form method="post" action="/arena/snapshot"><button class="px-3 py-1.5 rounded bg-gray-700 hover:bg-gray-600 text-sm">Snapshot now</button></form>
+  </div>
+
+  <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+    {% for c in order if c in standings %}{% set s = standings[c] %}{% set l = latest.get(c) %}
+    <div class="bg-gray-800 rounded p-3 space-y-1">
+      <div class="flex justify-between items-baseline">
+        <div class="font-semibold">{{ s.name }}</div>
+        <div class="text-xs text-gray-500">{% if s.wins %}🏆 × {{ s.wins }}{% endif %}{% if s.self_funded %} · <span class="text-emerald-400">self-funded</span>{% endif %}</div>
+      </div>
+      <div class="text-2xl font-bold">{{ usd(s.nlv) }}</div>
+      <div class="text-xs text-gray-400">{% if l %}as of {{ l.ts.strftime('%m-%d %H:%M') }} UTC{% if l.source_ts %} · source {{ l.source_ts[:16] }}{% endif %}{% else %}no snapshot yet{% endif %}</div>
+      {% if started %}
+      <div class="text-sm">since start {{ pct(s.ret_pct) }} <span class="text-gray-500 text-xs">flow-adjusted</span></div>
+      <div class="text-xs text-gray-400">invested {{ usd(s.invested) }} · own money in {{ usd(s.own_money) }} · earned {{ usd(s.earned) }}</div>
+      {% if s.prize_owed > 0 %}<div class="text-xs text-amber-300">prize owed, not yet transferred: {{ usd(s.prize_owed) }}</div>{% endif %}
+      {% if s.repaid > 0 %}<div class="text-xs text-gray-400">repaid so far {{ usd(s.repaid) }}</div>{% endif %}
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if started %}
+  <div class="bg-gray-800 rounded p-3">
+    <div class="font-semibold mb-2">Months <span class="text-xs text-gray-500 font-normal">· winner = best flow-adjusted return among eligible · eligible = positive month and drawdown below {{ (cfg.dq_drawdown_pct*100)|round|int }}% · prize {{ usd(cfg.prize) }} until the {{ usd(cfg.prize_until_nlv) }} line · from {{ usd(cfg.repay_from_nlv) }} repay {{ (cfg.repay_pct*100)|round|int }}% of the excess per month</span></div>
+    <table class="w-full text-sm">
+      <thead class="text-xs text-gray-400"><tr><th class="text-left">Month</th>{% for c in order if c in cfg.contestants %}<th class="text-right">{{ cfg.contestants[c] }}</th>{% endfor %}<th class="text-left pl-3">Winner</th></tr></thead>
+      <tbody>
+      {% for m in months %}
+      <tr class="border-t border-gray-700 align-top">
+        <td class="py-1">{{ m.key }}{% if not m.closed %} <span class="text-xs text-amber-300">open</span>{% endif %}</td>
+        {% for c in order if c in m.lines %}{% set ln = m.lines[c] %}
+        <td class="text-right py-1">
+          {{ pct(ln.ret_pct) }}
+          <div class="text-[10px] text-gray-500">{% if ln.max_dd_pct is not none %}DD {{ '%.1f'|format(ln.max_dd_pct) }}%{% endif %}{% if ln.reason %} · {{ ln.reason }}{% endif %}{% if ln.repay_due %} · repay {{ usd(ln.repay_due) }}{% endif %}</div>
+        </td>
+        {% endfor %}
+        <td class="pl-3 py-1">{% if m.winner %}🏆 {{ cfg.contestants[m.winner] }}{% if m.prize %} <span class="text-emerald-400">+{{ usd(m.prize) }}</span>{% else %} <span class="text-gray-500 text-xs">{{ m.prize_reason }}</span>{% endif %}{% else %}<span class="text-gray-500 text-xs">{{ m.prize_reason }}</span>{% endif %}{% if not m.closed %} <span class="text-gray-600 text-xs">provisional</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <div class="bg-gray-800 rounded p-3">
+    <div class="font-semibold mb-2">Funding ledger <span class="text-xs text-gray-500 font-normal">· record each IBKR transfer here: stake, prize paid, repayment taken, other adjustment (deposit +, withdrawal −)</span></div>
+    <form method="post" action="/arena/flow" class="flex flex-wrap gap-2 text-sm mb-3">
+      <input type="date" name="day" value="{{ today }}" class="bg-gray-900 rounded px-2 py-1">
+      <select name="contestant" class="bg-gray-900 rounded px-2 py-1">{% for c in order if c in cfg.contestants %}<option value="{{ c }}">{{ cfg.contestants[c] }}</option>{% endfor %}</select>
+      <select name="kind" class="bg-gray-900 rounded px-2 py-1"><option value="stake">stake</option><option value="prize">prize</option><option value="repay">repay</option><option value="adjust">adjust</option></select>
+      <input type="number" step="0.01" name="amount" placeholder="amount USD" required class="bg-gray-900 rounded px-2 py-1 w-36">
+      <input type="text" name="note" placeholder="note" class="bg-gray-900 rounded px-2 py-1 flex-1 min-w-[8rem]">
+      <button class="px-3 py-1 rounded bg-amber-700 hover:bg-amber-600">Record</button>
+    </form>
+    {% if flows %}
+    <table class="w-full text-sm"><thead class="text-xs text-gray-400"><tr><th class="text-left">Day</th><th class="text-left">Contestant</th><th class="text-left">Kind</th><th class="text-right">Amount</th><th class="text-left pl-3">Note</th></tr></thead>
+    <tbody>{% for f in flows %}<tr class="border-t border-gray-700"><td class="py-1">{{ f.day }}</td><td>{{ f.name }}</td><td>{{ f.kind }}</td><td class="text-right">{{ usd(f.amount) }}</td><td class="pl-3 text-gray-400">{{ f.note }}</td></tr>{% endfor %}</tbody></table>
+    {% else %}<div class="text-xs text-gray-500">No transfers recorded yet.</div>{% endif %}
+  </div>
+
+  <div class="text-[11px] text-gray-500">Returns are flow-adjusted: money moved in or out is not performance. The trader's value is the options account's USD net liquidation; Scottish and Rumor are read from their own snapshot tables (Rumor is paper while in dry run). Prizes and repayments are owed by the scoring and become real when the transfer is recorded here. The contestants are not told about this page.</div>
+</div>
+{% endblock %}
