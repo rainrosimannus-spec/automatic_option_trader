@@ -24,6 +24,10 @@ VARIANTS = {
     "E +0.5% target, no trail, no stop": {"target_net_pct": 0.005, "trail_pct": 0.0, "rails": {"disaster_stop_pct": 0.0}},
     "F enter at once (no 20 bp trigger), baseline exits": {"trigger_bp": 0.0},
     "G stop −1%, target +0.5%": {"rails": {"disaster_stop_pct": 0.01}},
+    # Rain 2026-12-11: "one way to look at the bets is that you got just the wrong direction" → fade every signal
+    "H INVERTED direction, baseline exits": {"invert": True},
+    "I INVERTED direction, hold to the close": {"invert": True, "target_net_pct": 9.0, "rails": {"disaster_stop_pct": 0.0}},
+    "J INVERTED direction, +0.5% limit only": {"invert": True, "target_net_pct": 0.005, "trail_pct": 0.0, "rails": {"disaster_stop_pct": 0.0}},
 }
 
 
@@ -50,7 +54,8 @@ def main():
     print(f"{len(rows)} signals with cached bars ({sum(1 for r in rows if r[0]=='headline')} headline, {sum(1 for r in rows if r[0]=='footprint')} footprint)\n")
     print(f"{'variant':52s} {'layer':9s} {'bets':>5s} {'win':>5s} {'mean bp':>8s} {'avg win':>8s} {'avg loss':>9s} {'Σ bp':>8s}")
     for name, over in VARIANTS.items():
-        cfg = RumorConfig(**{k: v for k, v in over.items() if k != "rails"})
+        invert = bool(over.get("invert"))
+        cfg = RumorConfig(**{k: v for k, v in over.items() if k not in ("rails", "invert")})
         if "rails" in over:
             cfg.rails = cfg.rails.model_copy(update=over["rails"])
         for layer in ("headline", "footprint"):
@@ -59,7 +64,7 @@ def main():
                 if ly != layer:
                     continue
                 bars = cached_bars(sym, day)
-                s = simulate(bars, pub, d, cfg)
+                s = simulate(bars, pub, -d if invert else d, cfg)
                 if s and s.get("traded"):
                     res.append(s["net_bp"])
             if not res:
