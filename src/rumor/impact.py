@@ -62,6 +62,11 @@ PRIORS: dict[str, dict] = {
     "insider_cluster":    {"hit_rate_30m": 0.56, "mean_abs_30m": 200, "mean_signed_30m": 40,  "p_target": 0.35, "half_life_min": 240},
     "insider_sell_unusual": {"hit_rate_30m": 0.54, "mean_abs_30m": 200, "mean_signed_30m": 30, "p_target": 0.30, "half_life_min": 240},
     "stacked":            {"hit_rate_30m": 0.60, "mean_abs_30m": 300, "mean_signed_30m": 80,  "p_target": 0.45, "half_life_min": 240},
+    "earnings_sue_pos":   {"hit_rate_30m": 0.58, "mean_abs_30m": 300, "mean_signed_30m": 60,  "p_target": 0.40, "half_life_min": 240},
+    "earnings_sue_neg":   {"hit_rate_30m": 0.58, "mean_abs_30m": 300, "mean_signed_30m": 60,  "p_target": 0.40, "half_life_min": 240},
+    "iv_kink":            {"hit_rate_30m": 0.50, "mean_abs_30m": 300, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
+    "skew_shift":         {"hit_rate_30m": 0.52, "mean_abs_30m": 200, "mean_signed_30m": 20,  "p_target": 0.30, "half_life_min": 240},
+    "attention_spike":    {"hit_rate_30m": 0.50, "mean_abs_30m": 250, "mean_signed_30m": 0,   "p_target": 0.30, "half_life_min": 240},
 }
 MIN_N_LIVE = 20
 

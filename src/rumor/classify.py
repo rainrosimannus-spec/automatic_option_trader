@@ -29,6 +29,8 @@ CLASSES: dict[str, int] = {
     # insiders in context (src/rumor/insiders.py, 2026-12-12)
     "insider_cluster": +1, "insider_sell_unusual": -1,
     "stacked": 0,                 # evidence stacking (src/rumor/evidence.py): direction comes from the votes
+    # numeric earnings (earnings.py), options-implied (ivfoot.py), attention (attention.py) — 2026-12-12
+    "earnings_sue_pos": +1, "earnings_sue_neg": -1, "iv_kink": 0, "skew_shift": 0, "attention_spike": 0,
 }
 # short-seller publishers whose every post is a report (Hindenburg closed 2025-01; Citron/Kerrisdale/Culper sit behind Cloudflare)
 SHORT_SELLER_SOURCES = {"grizzly", "fuzzypanda", "bearcave"}

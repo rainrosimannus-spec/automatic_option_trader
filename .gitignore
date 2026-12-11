@@ -77,3 +77,6 @@ data/rumor_records_state.json
 data/rumor_footprints_state.json
 data/rumor_risk_cache.json
 data/rumor_insider_cache.json
+data/rumor_earnings_state.json
+data/rumor_iv_state.json
+data/rumor_attention_state.json

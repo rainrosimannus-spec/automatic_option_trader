@@ -69,7 +69,9 @@ class Quotes:
         try:
             from src.broker.conn_guard import BoundIB, ConnLock
             loop = asyncio.new_event_loop()
-            self.lock = ConnLock("rumor-md", loop) if self.lock is None else self.lock
+            self._loop = loop
+            if self.lock is None:
+                self.lock = ConnLock("rumor-md", lambda: self._loop)       # a GETTER (the loop object itself raised ibkr_lock_pin_failed on every take)
             ib = BoundIB(self.lock, loop)
             with self.lock:
                 ib.connect(host=self.cfg.quotes_host, port=self.cfg.quotes_port, clientId=self.cfg.quotes_client_id, timeout=30, readonly=True)
@@ -208,6 +210,79 @@ class Quotes:
         except Exception as e:
             log.debug("rumor_option_split_failed", symbol=symbol, error=str(e)[:160])
             return None, None
+
+    def iv_surface(self, symbol: str, wait: float = 3.0) -> Optional[dict]:
+        """ATM implied vol on the front expiry (≥ 2 days out) and the next expiry ≥ 21 days after it, plus the 5%-OTM put−call IV skew
+        on the back expiry — from IBKR's model greeks (available after hours too). None when the link or the chain is missing."""
+        if not self.connected():
+            return None
+        try:
+            from ib_insync import Option, Stock
+            fq = self.fmp_full_quote(symbol)
+            spot = float((fq or {}).get("price") or 0)
+            if spot <= 0:
+                return None
+            with self.lock:
+                c = Stock(symbol, "SMART", "USD")
+                if not self.ib.qualifyContracts(c):
+                    return None
+                params = [p for p in self.ib.reqSecDefOptParams(c.symbol, "", c.secType, c.conId) if p.exchange == "SMART"]
+                if not params:
+                    return None
+                p = params[0]
+                today = datetime.utcnow().date()
+                exps = sorted(e for e in p.expirations if (datetime.strptime(e, "%Y%m%d").date() - today).days >= 2)
+                if not exps:
+                    return None
+                front = exps[0]
+                fd = datetime.strptime(front, "%Y%m%d").date()
+                backs = [e for e in exps if (datetime.strptime(e, "%Y%m%d").date() - fd).days >= 21]
+                if not backs:
+                    return None
+                back = backs[0]
+                # the per-expiry strike sets (the chain's union holds strikes a weekly does not list)
+                listed: dict[str, dict[tuple[float, str], object]] = {}
+                cache = self.__dict__.setdefault("_chain_cache", {})
+                for e in (front, back):
+                    ck = (symbol, e, today.isoformat())
+                    if ck not in cache:                                   # the strike set of an expiry does not change intraday: one read per day
+                        cds = self.ib.reqContractDetails(Option(symbol, e, exchange="SMART", tradingClass=p.tradingClass))
+                        cache[ck] = {(cd.contract.strike, cd.contract.right): cd.contract for cd in cds}
+                        for k in [k for k in cache if k[2] != today.isoformat()]:
+                            del cache[k]
+                    listed[e] = cache[ck]
+                def pick(e, target, right):
+                    ks = sorted({k for k, r in listed[e] if r == right}, key=lambda k: abs(k - target))
+                    return listed[e][(ks[0], right)] if ks else None
+                atm_f = min({k for k, _ in listed[front]}, key=lambda k: abs(k - spot), default=None)
+                atm_b = min({k for k, _ in listed[back]}, key=lambda k: abs(k - spot), default=None)
+                if atm_f is None or atm_b is None:
+                    return None
+                opts = [pick(front, atm_f, "C"), pick(front, atm_f, "P"), pick(back, atm_b, "C"), pick(back, atm_b, "P"), pick(back, spot * 0.95, "P"), pick(back, spot * 1.05, "C")]
+                if any(o is None for o in opts):
+                    return None
+                tks = [self.ib.reqMktData(o, "106", False, False) for o in opts]
+                self.ib.sleep(wait)
+                ivs = []
+                for t in tks:
+                    mg = t.modelGreeks
+                    iv = getattr(mg, "impliedVol", None) if mg else None
+                    if iv is None or iv != iv or iv <= 0:
+                        iv = t.impliedVolatility if t.impliedVolatility == t.impliedVolatility and (t.impliedVolatility or 0) > 0 else None
+                    ivs.append(iv)
+                for o in opts:
+                    self.ib.cancelMktData(o)
+            def avg(a, b):
+                v = [x for x in (a, b) if x]
+                return sum(v) / len(v) if v else None
+            iv_front, iv_back = avg(ivs[0], ivs[1]), avg(ivs[2], ivs[3])
+            skew = (ivs[4] - ivs[5]) if ivs[4] and ivs[5] else None
+            if not iv_front or not iv_back:
+                return None
+            return {"front_exp": front, "back_exp": back, "iv_front": iv_front, "iv_back": iv_back, "skew": skew, "spot": spot}
+        except Exception as e:
+            log.debug("rumor_iv_surface_failed", symbol=symbol, error=str(e)[:160])
+            return None
 
     # ── IBKR scanners as a public signal source ──────────────────────────
     def scanner(self, code: str, location: str = "STK.US.MAJOR", n: int = 25) -> list[dict]:

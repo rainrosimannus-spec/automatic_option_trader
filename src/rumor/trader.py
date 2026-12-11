@@ -35,7 +35,8 @@ MAX_AGE_MIN = {"gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_cleara
                "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30, "court_ruling": 24 * 60,
                "takeover_rumor": 6 * 60, "accounting_flag": 26 * 60, "listing_deficiency": 26 * 60, "cyber_incident": 26 * 60, "debt_default": 26 * 60,
                "late_filing": 26 * 60, "borrow_squeeze": 26 * 60, "threshold_list": 26 * 60, "insider_cluster": 26 * 60, "insider_sell_unusual": 26 * 60,
-               "insider_buy": 26 * 60, "stacked": 26 * 60}
+               "insider_buy": 26 * 60, "stacked": 26 * 60, "earnings_sue_pos": 26 * 60, "earnings_sue_neg": 26 * 60, "iv_kink": 26 * 60,
+               "skew_shift": 26 * 60, "attention_spike": 26 * 60}
 
 
 def now_et() -> datetime:
@@ -296,6 +297,26 @@ class RumorEngine:
             rdb.set_state(s, "cash", self.cfg.paper_capital)
             return self.cfg.paper_capital
         return float(v)
+
+    def recent_symbols(self, hours: int = 48, limit: int = 40) -> list[tuple[str, str]]:
+        """Distinct in-universe names with a live signal in the last `hours` (newest first) with the company name — the watch set for
+        the options-implied and attention footprints (a chain read per name is too slow for the whole universe)."""
+        lo = datetime.utcnow() - timedelta(hours=hours)
+        with rdb.rum_session() as s:
+            rows = s.scalars(select(rdb.Signal).where(rdb.Signal.seen_at >= lo, rdb.Signal.in_universe == True, rdb.Signal.is_new == True)  # noqa: E712
+                             .order_by(rdb.Signal.seen_at.desc())).all()
+        seen: dict[str, str] = {}
+        for r in rows:
+            if r.symbol and r.symbol not in seen and r.klass not in ("other", "stacked") and r.source not in ("iv", "wiki", "appstore"):
+                seen[r.symbol] = ""
+            if len(seen) >= limit:
+                break
+        for sym in seen:
+            try:
+                seen[sym] = str((quote_facts(sym) or {}).get("name") or "")
+            except Exception:
+                pass
+        return list(seen.items())
 
     def open_bets(self, s) -> list[rdb.Bet]:
         return list(s.scalars(select(rdb.Bet).where(rdb.Bet.status == "open")).all())

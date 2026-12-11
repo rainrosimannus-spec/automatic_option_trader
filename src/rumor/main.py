@@ -104,20 +104,53 @@ def main() -> int:
                 engine.poll(items)
     sched.add_job(safe(fp_fast, "footprints_fast"), "interval", minutes=cfg.footprints_fast_min, id="fp_fast", name="Footprints: option flow + halt reopens", max_instances=1)
 
+    from src.rumor.attention import app_ranks, wiki_spikes
+    from src.rumor.earnings import earnings_surprises
+    from src.rumor.ivfoot import iv_kinks
     from src.rumor.records import medium_records, slow_records
+    from src.rumor.universe import passes, quote_facts
 
     def fp_slow():
-        items = slow_footprints(quotes.fmp_full_quote) + slow_records()
+        items = slow_footprints(quotes.fmp_full_quote) + slow_records() + app_ranks()
         if items:
             engine.poll(items)
     sched.add_job(safe(fp_slow, "footprints_slow"), "interval", minutes=60, id="fp_slow", name="Footprints: DoD contracts, trials, HSR, short volume, odds, FDA letters, stock loan, threshold lists", max_instances=1, next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=90))
 
+    def _in_universe(sym: str) -> bool:
+        r = cfg.rails
+        return passes(quote_facts(sym), min_price=r.min_price, min_market_cap=r.min_market_cap, min_avg_volume=r.min_avg_volume, min_avg_dollar_volume=r.min_avg_dollar_volume)[0]
+
     def fp_medium():
         items = medium_records()
+        try:
+            items += earnings_surprises(llm=engine.llm if cfg.classify_with_llm else None, model=cfg.classifier_model, in_universe=_in_universe)
+        except Exception as e:
+            log.warning("rumor_earnings_failed", error=str(e)[:160])
         if items:
             engine.poll(items)
-    sched.add_job(safe(fp_medium, "records_medium"), "interval", minutes=5, id="fp_medium", name="Records: EDGAR full-text + scoop headlines", max_instances=1,
+    sched.add_job(safe(fp_medium, "records_medium"), "interval", minutes=5, id="fp_medium", name="Records: EDGAR full-text + scoop headlines + earnings surprises", max_instances=1,
                   next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=45))
+
+    def fp_iv():
+        """Options-implied footprints on the watch set (names with a live signal in the last 48 h): in session every 30 min on the 12 most
+        recent names (each read holds the quote link ~3–10 s), the full set of 40 once after the close."""
+        if not quotes.connected():
+            return
+        in_session = engine.market_session(now_et()) in ("pre", "rth")
+        names = [sym for sym, _ in engine.recent_symbols(hours=48, limit=12 if in_session else 40)]
+        if names:
+            items = iv_kinks(quotes, names)
+            if items:
+                engine.poll(items)
+    sched.add_job(safe(fp_iv, "footprints_iv"), CronTrigger(minute="15,45", hour="9-16", day_of_week="mon-fri", timezone=et), id="fp_iv", name="Footprints: IV kink + skew shift (watch set)", max_instances=1)
+    sched.add_job(safe(fp_iv, "footprints_iv_close"), CronTrigger(hour=16, minute=40, day_of_week="mon-fri", timezone=et), id="fp_iv_close", name="Footprints: IV surface after the close", max_instances=1)
+
+    def fp_attention():
+        pairs = engine.recent_symbols(hours=72, limit=60)
+        items = wiki_spikes(pairs) if pairs else []
+        if items:
+            engine.poll(items)
+    sched.add_job(safe(fp_attention, "footprints_attention"), CronTrigger(hour=7, minute=20, timezone=pytz.UTC), id="fp_attention", name="Attention: Wikipedia pageviews (watch set)", max_instances=1)
 
     from src.rumor.footprints import _court_token, court_rulings
 
