@@ -232,9 +232,10 @@ def main():
             label, res, nlv = run(m3, base_params(index_put_iv_mult=mult, **kw), name)
             c3, dd3, w3, n3, N3, _ = stats(nlv)
             print(f"{name:52} {c3*100:5.1f}% {dd3*100:6.1f}% {w3[0]:>6} {w3[1]*100:6.1f}% {n3:>3}/{N3:<3} {res['n_index_puts']:5}")
-        print("   The monthly row matches the real index; the weekly row does not: flat 30-day VIX pricing overstates\n"
-              "   short-dated puts, and the gap widens as the tenor shortens. Every XSP sleeve table built on this\n"
-              "   engine (1-3 DTE) carries that overstatement.")
+        print("   2026-12-11: the engine now haircuts short-dated index TIME VALUE (Params.index_put_haircut_short 0.84 at\n"
+              "   ≤ 7 days, ramping to 1.0 at 25 days; Rain: permanent). Calibrated so the weekly row lands on real WPUT\n"
+              "   (4.6 %/yr): before the haircut the engine printed weekly 13.1 %, 2-DTE 15.5 %. Crash years stay harsher\n"
+              "   than WPUT's (2008 −25 vs −15 weekly), so the sim is now fair on average and pessimistic in crashes.")
 
     print("\nCaveats: flat-VIX BSM (no skew) — the wing and OTM rows are priced too cheap, so their net credit is\n"
           "overstated; settlement at the Friday close, not the SET opening print; one roll a month means the\n"

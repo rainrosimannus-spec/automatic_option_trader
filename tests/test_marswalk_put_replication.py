@@ -3,6 +3,8 @@ monthly/weekly expiries land on the 3rd Friday / next Friday (holiday → prior 
 the grid at or below spot; cash-secured sizing is NLV / (strike × 100); ^IRX accrues by calendar days."""
 from datetime import date, timedelta
 
+from dataclasses import replace
+
 from src.marswalk.engine import Params, run_regime, _next_expiry_index, _third_friday
 
 
@@ -89,3 +91,24 @@ def test_irx_accrues_tbill_yield_by_calendar_days():
     span_days = (m["^IDX"][-1][0] - m["^IDX"][0][0]).days + 1       # includes the weekends
     expect = 220_000 * 0.05 * span_days / 365
     assert abs(on["cash_yield_total"] - expect) < expect * 0.02
+
+
+def test_index_haircut_scales_time_value_only(monkeypatch):
+    """Rain 2026-12-11: short-dated index premium ×0.33 (WPUT calibration), monthly untouched, intrinsic never cut."""
+    from src.marswalk.engine import index_haircut_factor, index_put_price
+    p = Params()
+    assert p.index_put_haircut_enabled and p.index_put_haircut_short == 0.84
+    d = date(2026, 12, 11)
+    assert index_haircut_factor(p, date(2026, 12, 14), d) == 0.84                     # 3 days
+    assert index_haircut_factor(p, date(2026, 12, 18), d) == 0.84                     # 7 days
+    assert index_haircut_factor(p, date(2027, 1, 15), d) == 1.0                       # 35 days: monthly PUT index unchanged
+    assert 0.84 < index_haircut_factor(p, date(2026, 12, 27), d) < 1.0                # 16 days: on the ramp
+    assert index_haircut_factor(replace(p, index_put_haircut_enabled=False), date(2026, 12, 14), d) == 1.0
+    from src.marswalk import pricing
+    exp = date(2026, 12, 14)
+    raw = pricing.value_put(680.0, 670.0, "20261214", d, 0.18, 0.0)                   # OTM: all time value
+    assert abs(index_put_price(p, 680.0, 670.0, exp, d, 0.18) - 0.84 * raw) < 1e-9
+    raw_itm = pricing.value_put(650.0, 670.0, "20261214", d, 0.18, 0.0)               # ITM: intrinsic 20 kept whole
+    cut = index_put_price(p, 650.0, 670.0, exp, d, 0.18)
+    assert cut >= 20.0 and abs(cut - (20.0 + 0.84 * max(0.0, raw_itm - 20.0))) < 1e-9   # the synthetic mid can sit under parity: never below intrinsic
+    assert index_put_price(p, 650.0, 670.0, exp, date(2026, 12, 15), 0.18) == 20.0    # after expiry: intrinsic

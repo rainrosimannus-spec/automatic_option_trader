@@ -322,6 +322,17 @@ class Params:
     index_put_sigma_lookback: int = 20
     index_put_sigma_source: str = "realized"   # 2026-12-02 (Rain): "min_implied" = min(σ20, prior-day VIX/100/√252); live yaml min_implied
     index_put_iv_mult: float = 1.0        # VIX × this = pricing IV (1.0 flat; real 0-2 DTE skew is richer)
+    # 2026-12-11 (Rain: "use the x/3 coefficient for real PUT indices in sim from now on, permanent"): flat 30-day VIX
+    # pricing reproduces the monthly CBOE PUT index (8.7 vs 8.4 %/yr) but overstates SHORT-dated index premium ~3×
+    # (engine weekly 13.3 %/yr vs real WPUT 4.6; 2-DTE 15.6) — in RETURN terms; the premium itself is ~16% rich, because net
+    # return is premium minus full-size losses (scratchpad sweep: factor 0.55 → −6%, 0.80 → +3%, 0.84 → WPUT, 1.0 → 13%). The haircut scales the TIME VALUE of every index-leg price
+    # (credit received, wing paid, marks) by `short` at ≤ `short_dte` calendar days, rising linearly to 1.0 at `full_dte`.
+    # Intrinsic value and expiry settlement are never touched, so losses stay full size. Single-name puts keep their own
+    # fill-calibrated uplift (short_dte_uplift_k) and are not affected.
+    index_put_haircut_enabled: bool = True
+    index_put_haircut_short: float = 0.84     # calibrated 2026-12-11: weekly ATM → 4.6 %/yr = real WPUT (0.83), 2-DTE → 4.6 (0.85); 0.33 gave −9 %/yr
+    index_put_haircut_short_dte: int = 7
+    index_put_haircut_full_dte: int = 25
     index_put_budget_pct: float = 0.20    # share of NLV committed as margin to the sleeve
     index_put_max_contracts: int = 500
     index_put_margin_pct: float = 0.15    # SPAN-like proxy: 15% of spot minus OTM amount, floor 10% of strike
@@ -597,6 +608,31 @@ class _CfgShim:
 def _third_friday(y: int, m: int) -> date:
     d = date(y, m, 1)
     return d + timedelta(days=(4 - d.weekday()) % 7 + 14)
+
+
+def index_haircut_factor(params: "Params", expiry: date, today: date) -> float:
+    """Time-value factor for an index-leg price at `today` (1.0 when disabled or at/after expiry)."""
+    if not params.index_put_haircut_enabled:
+        return 1.0
+    dte = (expiry - today).days
+    if dte <= 0:
+        return 1.0
+    lo, hi = params.index_put_haircut_short_dte, params.index_put_haircut_full_dte
+    if dte <= lo:
+        return params.index_put_haircut_short
+    if dte >= hi or hi <= lo:
+        return 1.0
+    return params.index_put_haircut_short + (1.0 - params.index_put_haircut_short) * (dte - lo) / (hi - lo)
+
+
+def index_put_price(params: "Params", spot: float, strike: float, expiry: date, today: date, iv: float, ask: bool = False) -> float:
+    """Index-leg put price = intrinsic + haircut × BSM time value (mid, or synthetic ask when `ask`)."""
+    fn = pricing.value_put_ask if ask else pricing.value_put
+    raw = fn(spot, strike, expiry.strftime("%Y%m%d"), today, iv, 0.0)
+    intrinsic = max(0.0, strike - spot)
+    if (expiry - today).days < 0:
+        return raw
+    return intrinsic + index_haircut_factor(params, expiry, today) * max(0.0, raw - intrinsic)
 
 
 def _next_expiry_index(dates: list, i_d: int, mode: str) -> int:
@@ -1392,10 +1428,8 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     continue
                 if params.index_put_stop_mult > 0 and idx_close is not None:
                     iv_now = ((vix_now or 20.0) / 100.0) * params.index_put_iv_mult
-                    mark = pricing.value_put_ask(idx_close, ip["strike"], ip["expiry"].strftime("%Y%m%d"),
-                                                 d, iv_now, 0.0)
-                    wing_bid = (pricing.value_put(idx_close, wing_k, ip["expiry"].strftime("%Y%m%d"),
-                                                  d, iv_now, 0.0) * 0.975) if wing_k else 0.0
+                    mark = index_put_price(params, idx_close, ip["strike"], ip["expiry"], d, iv_now, ask=True)
+                    wing_bid = (index_put_price(params, idx_close, wing_k, ip["expiry"], d, iv_now) * 0.975) if wing_k else 0.0
                     if (mark - wing_bid) >= params.index_put_stop_mult * ip["premium"]:
                         cash -= (mark - wing_bid) * 100 * ip["qty"]
                         legs = 2 if wing_k else 1
@@ -2484,13 +2518,12 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                                   params.index_put_sigma_k * sig * (params.index_put_dte ** 0.5))
                         strike = float(int(idx_spot * (1.0 - otm)))          # 1-point grid (XSP)
                     iv_idx = ((vix_now or 20.0) / 100.0) * params.index_put_iv_mult
-                    prem = pricing.value_put(idx_spot, strike, exp_d.strftime("%Y%m%d"), d, iv_idx, 0.0)
+                    prem = index_put_price(params, idx_spot, strike, exp_d, d, iv_idx)
                     bid = prem * 0.975                                     # half the 5% synthetic spread
                     wing_k = None; wing_ask = 0.0
                     if params.index_put_spread_enabled:
                         wing_k = float(int(strike * (1.0 - params.index_put_spread_width_pct)))
-                        wing_ask = pricing.value_put_ask(idx_spot, wing_k, exp_d.strftime("%Y%m%d"),
-                                                         d, iv_idx, 0.0)
+                        wing_ask = index_put_price(params, idx_spot, wing_k, exp_d, d, iv_idx, ask=True)
                     net_credit = bid - wing_ask
                     if params.index_put_sizing == "cash_secured":
                         # PUT-index sizing: notional = notional_mult × NLV, no budget arithmetic
@@ -2556,8 +2589,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         pay = max(0.0, hedge["strike"] - idx_spot) * 100 * hedge["qty"]
                         cash += pay; hedge_proceeds_sum += pay; hedge = None
                     elif (hedge["expiry"] - d).days <= params.hedge_roll_dte:
-                        bid_h = pricing.value_put(idx_spot, hedge["strike"], hedge["expiry"].strftime("%Y%m%d"),
-                                                  d, iv_h, 0.0) * 0.975
+                        bid_h = index_put_price(params, idx_spot, hedge["strike"], hedge["expiry"], d, iv_h) * 0.975
                         cash += bid_h * 100 * hedge["qty"]; hedge_proceeds_sum += bid_h * 100 * hedge["qty"]
                         hedge = None
                         n_trades += 1
@@ -2570,7 +2602,7 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         if exp_i < len(dates) and exp_i > dates.index(d):
                             exp_h = dates[exp_i]
                             k_h = float(int(idx_spot * (1.0 - params.hedge_otm_pct)))
-                            ask_h = pricing.value_put_ask(idx_spot, k_h, exp_h.strftime("%Y%m%d"), d, iv_h, 0.0)
+                            ask_h = index_put_price(params, idx_spot, k_h, exp_h, d, iv_h, ask=True)
                             qty_h = int(remaining / max(ask_h * 100, 1.0)) if ask_h > 0 else 0
                             qty_h = min(qty_h, params.hedge_max_contracts)
                             if qty_h >= 1:
@@ -2625,17 +2657,14 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
             if idx_px is not None:
                 iv_idx = ((vix_now or 20.0) / 100.0) * params.index_put_iv_mult
                 for ip in index_puts:
-                    nlv -= pricing.value_put(idx_px, ip["strike"], ip["expiry"].strftime("%Y%m%d"),
-                                             d, iv_idx, 0.0) * 100 * ip["qty"]
+                    nlv -= index_put_price(params, idx_px, ip["strike"], ip["expiry"], d, iv_idx) * 100 * ip["qty"]
                     if ip.get("wing"):
-                        nlv += pricing.value_put(idx_px, ip["wing"], ip["expiry"].strftime("%Y%m%d"),
-                                                 d, iv_idx, 0.0) * 100 * ip["qty"]
+                        nlv += index_put_price(params, idx_px, ip["wing"], ip["expiry"], d, iv_idx) * 100 * ip["qty"]
 
         if hedge is not None:
             idx_px_h = idx_closes.get(d)
             if idx_px_h:
-                nlv += pricing.value_put(idx_px_h, hedge["strike"], hedge["expiry"].strftime("%Y%m%d"),
-                                         d, (vix_now or 20.0) / 100.0, 0.0) * 100 * hedge["qty"]
+                nlv += index_put_price(params, idx_px_h, hedge["strike"], hedge["expiry"], d, (vix_now or 20.0) / 100.0) * 100 * hedge["qty"]
 
         ret = (nlv / start_cap - 1) * 100
         days = (d - start_date).days
