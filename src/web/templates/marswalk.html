@@ -217,9 +217,9 @@
       <div class="text-right">
         {% if c.short_window %}
         {# Window too short to annualize honestly — show raw + days. #}
-        <div class="text-base font-semibold {% if c.run.final_return_pct >= 0 %}text-amber-300{% else %}text-red-400{% endif %}"
-             title="Short window — annualizing would extrapolate the daily rate over an entire year">
-          {{ '%+.1f'|format(c.run.final_return_pct) }}%
+        <div class="text-base font-semibold {% if c.headline_raw >= 0 %}text-amber-300{% else %}text-red-400{% endif %}"
+             title="Short window — annualizing would extrapolate the daily rate over an entire year{% if c.run.band_n %}. Worst of {{ c.run.band_n }} random scan-order draws{% endif %}">
+          {{ '%+.1f'|format(c.headline_raw) }}%
         </div>
         <div class="text-[10px] text-gray-500">
           over <span class="font-mono">{{ c.days }}d</span>
@@ -227,18 +227,18 @@
         </div>
         {% else %}
         <div class="text-base font-semibold {% if c.final_annual_pct is not none and c.final_annual_pct >= c.target_annual_pct %}text-emerald-400{% elif c.final_annual_pct is not none and c.final_annual_pct >= 0 %}text-amber-300{% else %}text-red-400{% endif %}"
-             title="Raw return over window: {{ '%+.1f'|format(c.run.final_return_pct) }}% in {{ c.days }}d">
+             title="Raw return over window: {{ '%+.1f'|format(c.headline_raw) }}% in {{ c.days }}d{% if c.run.band_n %} — worst of {{ c.run.band_n }} random scan-order draws{% endif %}">
           {{ '%+.1f'|format(c.final_annual_pct) }}%/yr
         </div>
         <div class="text-[10px] text-gray-500">
           vs {{ '%+.0f'|format(c.target_annual_pct) }}%/yr target
-          <span class="text-gray-600">· raw {{ '%+.1f'|format(c.run.final_return_pct) }}% / {{ c.days }}d</span>
+          <span class="text-gray-600">· raw {{ '%+.1f'|format(c.headline_raw) }}% / {{ c.days }}d</span>
         </div>
         {% endif %}
         {% if c.run.band_n %}
         <div class="text-[10px] text-sky-400/80"
              title="Selection luck: the same run under {{ c.run.band_n }} random scan orders (live sells the first qualifying names of a shuffled universe). The spread of this band is the part of the card that is luck, not strategy.">
-          luck band {{ '%+.1f'|format(c.run.band_lo) }} … {{ '%+.1f'|format(c.run.band_hi) }}% raw · median {{ '%+.1f'|format(c.run.band_med) }}% · {{ c.run.band_n }} draws
+          worst of {{ c.run.band_n }} scan-order draws shown · median {{ '%+.1f'|format(c.run.band_med) }}% · best {{ '%+.1f'|format(c.run.band_hi) }}% · this draw {{ '%+.1f'|format(c.run.final_return_pct) }}%
         </div>
         {% endif %}
       </div>
@@ -248,7 +248,7 @@
     {% if c.chart %}
     <div style="height: 180px;"><canvas id="chart-{{ c.regime.id }}"></canvas></div>
     <div class="flex items-center gap-4 mt-2 text-[11px] text-gray-500">
-      <span>max DD <span class="text-gray-300">{{ '%.1f'|format(c.run.max_drawdown_pct) }}%</span></span>
+      <span>max DD <span class="text-gray-300" title="{% if c.run.band_dd_hi is not none %}worst across the scan-order draws (this draw {{ '%.1f'|format(c.run.max_drawdown_pct) }}%){% else %}this draw{% endif %}">{{ '%.1f'|format(c.headline_dd) }}%</span></span>
       <span>trades <span class="text-gray-300">{{ c.run.n_trades }}</span></span>
       <span>assignments <span class="text-gray-300">{{ c.run.n_assignments }}</span></span>
       <span class="ml-auto flex items-center gap-3">

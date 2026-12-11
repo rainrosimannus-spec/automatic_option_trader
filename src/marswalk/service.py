@@ -75,12 +75,14 @@ def band_stats(values: list[float]) -> tuple[float, float, float, int]:
     return v[0], v[-1], med, n
 
 
-def _attach_band(regime_id: str, values: list[float]) -> None:
+def _attach_band(regime_id: str, values: list[float], dds: list[float] | None = None) -> None:
     lo, hi, med, n = band_stats(values)
     with get_mw_db() as db:
         run = db.query(Run).filter_by(regime_id=regime_id).order_by(Run.id.desc()).first()
         if run:
             run.band_lo, run.band_hi, run.band_med, run.band_n = lo, hi, med, n
+            if dds:
+                run.band_dd_hi = max(float(x) for x in dds)
 
 
 def run_one_regime(reg, universe, params: Params, fetch: bool = True, band_draws: int = 0, state: dict | None = None):
@@ -145,6 +147,7 @@ def run_one_regime(reg, universe, params: Params, fetch: bool = True, band_draws
                  final=res["final_return_pct"], target=res["target_return_pct"])
         if band_draws > 0 and getattr(params, "selection_mode", "") == "random":
             finals = [res["final_return_pct"]]
+            dds = [res["max_drawdown_pct"]]
             for k in range(1, band_draws + 1):
                 if state is not None:
                     state["msg"] = f"running {reg.id} — luck draw {k}/{band_draws}"
@@ -153,7 +156,8 @@ def run_one_regime(reg, universe, params: Params, fetch: bool = True, band_draws
                                 cash_yield_annual=reg.cash_yield_annual, universe_schedule=universe_schedule)
                 if r2:
                     finals.append(r2["final_return_pct"])
-            _attach_band(reg.id, finals)
+                    dds.append(r2["max_drawdown_pct"])
+            _attach_band(reg.id, finals, dds)
             lo, hi, med, n = band_stats(finals)
             log.info("marswalk_luck_band", regime=reg.id, lo=round(lo, 1), hi=round(hi, 1), med=round(med, 1), n=n)
     return res

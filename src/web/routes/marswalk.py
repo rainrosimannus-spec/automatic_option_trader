@@ -282,16 +282,26 @@ def marswalk_page(request: Request):
                 days = max(1, (_date.fromisoformat(eff_end) - _date.fromisoformat(eff_start)).days)
             except Exception:
                 days = 365
+            # Rain 2026-12-11 ("I will see the Lows, right? I think this would be wise"): when a luck band exists
+            # the card's headline is the WORST of the random scan-order draws (return and drawdown); the shown
+            # draw (seed 0), the median and the best stay in the small print.
+            headline_raw = run.final_return_pct if run else None
+            headline_dd = run.max_drawdown_pct if run else None
+            if run and run.band_n and run.band_lo is not None:
+                headline_raw = run.band_lo
+                if run.band_dd_hi is not None:
+                    headline_dd = max(run.max_drawdown_pct or 0.0, run.band_dd_hi)
             final_annual_pct = None
-            if (run and run.final_return_pct is not None
+            if (run and headline_raw is not None
                     and days >= ANNUAL_MIN_DAYS):
-                base = 1 + run.final_return_pct / 100.0
+                base = 1 + headline_raw / 100.0
                 # 2026-12-02: a wiped account (ai_crash −107%) gave a negative base → complex → 500 page
                 final_annual_pct = -100.0 if base <= 0 else (base ** (365.0 / days) - 1) * 100.0
             cards.append({
                 "regime": reg, "run": run, "chart": chart,
                 "is_forward": is_forward, "has_analog": has_analog,
                 "days": days,
+                "headline_raw": headline_raw, "headline_dd": headline_dd,
                 "final_annual_pct": final_annual_pct,
                 "target_annual_pct": 24.0,   # TARGET_ANNUAL in engine.py
                 "short_window": days < ANNUAL_MIN_DAYS,

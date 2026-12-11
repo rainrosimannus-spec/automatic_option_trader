@@ -50,4 +50,12 @@ def test_band_stats():
 def test_run_row_carries_band_columns():
     from src.marswalk.models import Run
     cols = {c.name for c in Run.__table__.columns}
-    assert {"band_lo", "band_hi", "band_med", "band_n"} <= cols
+    assert {"band_lo", "band_hi", "band_med", "band_n", "band_dd_hi"} <= cols
+
+
+def test_card_headline_is_the_worst_draw_when_a_band_exists():
+    """Rain 2026-12-11: the card shows the Low of the luck band, not the lucky draw."""
+    src = open("src/web/routes/marswalk.py").read()
+    assert "headline_raw = run.band_lo" in src and "headline_dd = max(run.max_drawdown_pct or 0.0, run.band_dd_hi)" in src
+    tpl = open("src/web/templates/marswalk.html").read()
+    assert "format(c.headline_raw)" in tpl and "format(c.headline_dd)" in tpl and "worst of {{ c.run.band_n }} scan-order draws" in tpl
