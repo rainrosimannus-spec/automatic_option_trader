@@ -106,6 +106,18 @@ def main() -> int:
             engine.poll(items)
     sched.add_job(safe(fp_slow, "footprints_slow"), "interval", minutes=60, id="fp_slow", name="Footprints: DoD contracts, trials, HSR, short volume, odds", max_instances=1, next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=90))
 
+    from src.rumor.footprints import _court_token, court_rulings
+
+    def fp_court():
+        items = court_rulings(client=engine.llm, model=cfg.classifier_model)
+        if items:
+            engine.poll(items)
+    if _court_token():
+        sched.add_job(safe(fp_court, "footprints_court"), "interval", minutes=10, id="fp_court", name="Footprints: court dockets (CourtListener)", max_instances=1,
+                      next_run_time=__import__("datetime").datetime.now(pytz.UTC) + __import__("datetime").timedelta(seconds=150))
+    else:
+        log.info("rumor_court_dockets_off", reason="no courtlistener.api_token in settings")
+
     def flatten():
         n = engine.flatten_all("eod")
         with rdb.rum_session() as s:

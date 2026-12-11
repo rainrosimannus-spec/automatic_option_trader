@@ -22,7 +22,7 @@ CLASSES: dict[str, int] = {
     "halt_news": 0, "other": 0,
     # footprints (src/rumor/footprints.py) — records and prints that precede the press release
     "flow_calls": +1, "flow_puts": -1, "gov_contract": +1, "trial_terminated": -1, "hsr_clearance": +1, "short_pressure": -1,
-    "halt_reopen": 0, "odds_jump": 0,
+    "halt_reopen": 0, "odds_jump": 0, "court_ruling": 0,
 }
 
 _R = [

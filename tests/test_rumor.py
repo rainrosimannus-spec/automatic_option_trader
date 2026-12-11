@@ -390,3 +390,60 @@ def test_names_match_rejects_generic_first_word():
     assert not m("Central Maine Power", "CBC Holdings")
     assert m("The Boeing Co.", "The Boeing Company")
     assert m("Novo Nordisk A/S", "Novo Nordisk A/S")
+
+
+def test_court_rulings_parser_judge_and_dedupe(monkeypatch, tmp_path):
+    """CourtListener docket search → material entries only, one pre-judged Item per listed party; low confidence = scored
+    only (direction 0, judged direction kept); RECAP's impossible dates and procedural entries are dropped; deduped by entry id."""
+    import datetime as dt
+    import src.rumor.footprints as fp
+    monkeypatch.setattr(fp, "_STATE", tmp_path / "fp.json")
+    monkeypatch.setattr(fp, "_name_to_symbol", lambda name, cache: {"Sandisk Corporation": "SNDK", "Ramp Business Corp.": "", "Acme Widgets Inc.": "ACME", "Monolithic 3DTM Inc.": ""}.get(name, ""))
+    today = dt.date(2026, 12, 11)
+    results = [
+        {"caseName": "Monolithic 3DTM Inc. v. Sandisk Corporation", "court_id": "ded", "docketNumber": "1:26-cv-01500", "suitNature": "830 Patent",
+         "party": ["Monolithic 3DTM Inc.", "Sandisk Corporation"], "docket_absolute_url": "/docket/1/",
+         "recap_documents": [
+             {"docket_entry_id": 11, "entry_date_filed": "2026-12-10", "short_description": "Memorandum Opinion", "description": "MEMORANDUM OPINION granting defendant's motion for summary judgment of non-infringement. Signed by Judge X.", "absolute_url": "/docket/1/11/"},
+             {"docket_entry_id": 12, "entry_date_filed": "2026-12-10", "short_description": "Exhibit", "description": "Exhibit A to the order", "absolute_url": "/docket/1/12/"},
+             {"docket_entry_id": 13, "entry_date_filed": "3926-10-30", "short_description": "Order", "description": "ORDER granting motion", "absolute_url": "/docket/1/13/"}]},
+        {"caseName": "United States v. Acme Widgets Inc.", "court_id": "nysd", "docketNumber": "1:26-cv-09000", "suitNature": "410 Antitrust",
+         "party": ["United States of America", "Acme Widgets Inc."], "docket_absolute_url": "/docket/2/",
+         "recap_documents": [{"docket_entry_id": 21, "entry_date_filed": "2026-12-11", "short_description": "Complaint", "description": "COMPLAINT against Acme Widgets Inc. filed by United States of America.", "absolute_url": "/docket/2/21/"}]},
+        {"caseName": "Doge LLC v. Ramp Business Corp.", "court_id": "nysd", "docketNumber": "1:26-cv-09001", "suitNature": "820 Copyright",
+         "party": ["Doge LLC", "Ramp Business Corp."], "recap_documents": [{"docket_entry_id": 31, "entry_date_filed": "2026-12-10", "short_description": "Complaint", "description": "COMPLAINT against Ramp", "absolute_url": "/d/3/"}]},
+    ]
+    results += [
+        {"caseName": "Phillips v. Phillips", "court_id": "txwd", "party": ["Phillips", "Phillips"],               # people, not Phillips 66
+         "recap_documents": [{"docket_entry_id": 41, "entry_date_filed": "2026-12-10", "short_description": "Permanent Injunction", "description": ""}]},
+        {"caseName": "United States v. Beta Corp.", "court_id": "txwd", "party": ["United States of America", "Beta Corp."],
+         "recap_documents": [{"docket_entry_id": 51, "entry_date_filed": "2026-12-10", "short_description": "Order on Motion to Dismiss Complaint", "description": "ORDER denying motion"}]},
+    ]
+    cands = fp.parse_court_results(results, today)
+    assert [(c["entry_id"], c["kind"]) for c in cands] == [(11, "ruling"), (21, "government_complaint"), (51, "ruling")]   # exhibit, typo date, private complaint, person dropped
+    results = results[:3]
+
+    class FakeMsg:
+        def __init__(self, text): self.content = [type("B", (), {"text": text})()]
+    class FakeClient:
+        calls = 0
+        class messages:
+            @staticmethod
+            def create(**kw):
+                FakeClient.calls += 1
+                if "Sandisk" in kw["messages"][0]["content"]:
+                    return FakeMsg('{"parties": [{"symbol": "SNDK", "direction": 1, "confidence": 0.8, "reason": "won summary judgment of non-infringement"}]}')
+                return FakeMsg('{"parties": [{"symbol": "ACME", "direction": -1, "confidence": 0.5, "reason": "antitrust complaint, outcome unknown"}]}')
+    out = fp.court_rulings(client=FakeClient(), fetch=lambda since: results, today=today)
+    assert FakeClient.calls == 2 and [i.symbol for i in out] == ["SNDK", "ACME"]
+    v = out[0].extra["verdict"]
+    assert v.klass == "court_ruling" and v.direction == 1 and v.confidence == 0.8 and "ded Memorandum Opinion" in v.reason
+    v2 = out[1].extra["verdict"]
+    assert v2.direction == 0 and out[1].extra["judged_direction"] == -1 and v2.confidence == 0.5          # below COURT_TRADE_CONF → scored only
+    assert out[0].source == "courtlistener" and out[0].url.endswith("/docket/1/11/") and out[0].title.startswith("Court: Monolithic")
+    assert fp.court_rulings(client=FakeClient(), fetch=lambda since: results, today=today) == []        # deduped by entry id
+    # no model: government complaint still gets the rule direction, a ruling stays unjudged
+    monkeypatch.setattr(fp, "_STATE", tmp_path / "fp2.json")
+    out = fp.court_rulings(client=None, fetch=lambda since: results, today=today)
+    assert out[0].extra["verdict"].direction == 0 and out[0].extra["judged_direction"] == 0
+    assert out[1].extra["judged_direction"] == -1 and out[1].extra["verdict"].direction == 0 and out[1].extra["verdict"].confidence == 0.5

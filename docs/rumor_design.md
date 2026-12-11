@@ -33,6 +33,22 @@ followed; the classifier reads it as data and emits a fixed JSON.
    commissions and fees charged, every bet and every untraded signal recorded; page /rumor shows NLV, today's pool, bets,
    class stats, journal. Live mode = same code with `dry_run: false` + the new account id + its gateway.
 
+### Court dockets (added 2026-12-11, Rain's CourtListener token)
+Every 10 min the poller searches CourtListener's RECAP index (v4 `search`, `type=r`, newest docket entry first, two pages) in the
+venues that move stocks — D. Del., E.D./W.D. Tex., Fed. Cir., S.D.N.Y., N.D. Cal., D.N.J., N.D. Ill. and the Delaware / S.D.N.Y. /
+S.D. Tex. bankruptcy courts — for entries carrying ruling vocabulary (summary judgment, injunction, verdict, dismissal, Chapter 11,
+settlement, FTC/DOJ/SEC). Polling only, token in the request header, no search alerts or webhooks (one-direction rule). Parser:
+drops procedural entries (exhibits, transcripts, audio, scheduling), RECAP's impossible dates ("3926-10-30"), and parties that are not
+companies (a person called Phillips is not Phillips 66); a government "Complaint" as the first entry is its own kind. Parties resolve
+to tickers through the same FMP name lookup as contractors and sponsors. Direction per listed party comes from claude-haiku-5-5
+reading the entry text (data, never instructions); below 0.6 confidence the judged direction is kept in `extra` and the signal is
+stored with direction 0 — scored by the nightly reality check, never traded. Class `court_ruling`, 24 h actionable window (rulings
+land after the close and trade at the 04:00 ET open), deduped by docket-entry id. Expect a handful of liquid-name signals a month —
+enough for the scorer to say within 2–3 months whether docket timing beats the wire, not enough to carry the account. Known soft
+spot: the name lookup can land on a same-first-word company (Kestra Advisory → Kestra Medical); the scorer exposes it, the model's
+0-direction on unclear entries limits it. Volume seen at launch: ~10 material company entries per two days, 3–4 mapping to tickers,
+mostly consumer-suit settlements that the model should rate 0.
+
 ## Why it may fail (stated up front, to be judged by the dry run)
 News-driven moves are mostly complete within seconds for machine-read sources; a 60-second poller buys after the move. The
 evidence sweep ranks catalyst classes by how much is left minutes later; the dry run measures it. A 0.5% target with no stop
