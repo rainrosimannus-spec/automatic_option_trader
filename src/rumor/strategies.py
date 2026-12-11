@@ -41,6 +41,7 @@ class Strategy:
     edge_bp: float = 0.0         # expected market-adjusted bp over the hold (ranking)
     source: str = "seed"         # seed | live | settings
     note: str = ""
+    max_open: int = 0            # bets of this class open at once (0 = only the slot count limits it); fillers get a cap
 
     @property
     def active(self) -> bool:
@@ -55,7 +56,7 @@ SEED: dict[str, Strategy] = {
     "gov_contract":     Strategy("gov_contract", "with", "open", 5, 0.05, 273, "seed", "DoD award list; +273 bp/5 d vs SPY, t 4.4, 76% (n 54)"),
     "short_pressure":   Strategy("short_pressure", "fade", "open", 5, 0.05, 209, "seed", "FINRA short-volume spike fades: +209 bp/5 d, t 3.1, 65% (n 75)"),
     "trial_terminated": Strategy("trial_terminated", "fade", "open", 5, 0.05, 244, "seed", "terminated-trial listings fade: +244 bp/5 d, t 3.6, 70% (n 47)"),
-    "earnings_beat":    Strategy("earnings_beat", "with", "open", 5, 0.03, 96, "seed", "post-earnings drift, filler: +96 bp/5 d with a 3% stop, t 3.4 (n 385)"),
+    "earnings_beat":    Strategy("earnings_beat", "with", "open", 5, 0.03, 96, "seed", "post-earnings drift, filler: +96 bp/5 d with a 3% stop, t 3.4 (n 385)", max_open=2),
 }
 
 
@@ -66,7 +67,7 @@ def resolve(overrides: dict | None = None, live: dict[str, Strategy] | None = No
         table[k] = st
     for k, o in (overrides or {}).items():
         base = table.get(k) or Strategy(k)
-        fields = {f: o[f] for f in ("mode", "entry", "hold_days", "stop_pct", "edge_bp") if f in o}
+        fields = {f: o[f] for f in ("mode", "entry", "hold_days", "stop_pct", "edge_bp", "max_open") if f in o}
         table[k] = replace(base, source="settings", note=(o.get("note") or base.note), **fields)
     return table
 

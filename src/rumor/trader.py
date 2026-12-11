@@ -398,11 +398,16 @@ class RumorEngine:
                 today_syms = [b.symbol for b in s.scalars(select(rdb.Bet).where(rdb.Bet.entry_time >= datetime.utcnow() - timedelta(hours=20))).all()]
                 slots = r.max_concurrent - len(open_now)
                 slot_cash = max(0.0, self.cash(s)) / slots if slots else 0.0
+                open_by_class: dict[str, int] = {}
+                for b in open_now:
+                    open_by_class[b.klass] = open_by_class.get(b.klass, 0) + 1
                 for sig, st in self.candidates(s, t):
                     if slots <= 0 or slot_cash < 200:
                         break
                     if sig.symbol in held or today_syms.count(sig.symbol) >= r.max_bets_per_symbol_per_day:
                         continue
+                    if st.max_open and open_by_class.get(sig.klass, 0) >= st.max_open:
+                        continue                                                   # a filler class never takes the whole book
                     q = self.quotes.quote(sig.symbol)
                     if not q.ok:
                         continue
@@ -431,6 +436,7 @@ class RumorEngine:
                         out["entries"] += 1
                         slots -= 1
                         held.add(sig.symbol)
+                        open_by_class[sig.klass] = open_by_class.get(sig.klass, 0) + 1
                         rdb.set_state(s, "bets_today", day["bets_today"] + out["entries"])
             out["open"] = len(self.open_bets(s))
             s.add(rdb.Snapshot(nlv=nlv, cash=self.cash(s), open_bets=out["open"], state="halt" if halted else ("paused" if rdb.get_state(s, "paused") == "1" else "ok")))

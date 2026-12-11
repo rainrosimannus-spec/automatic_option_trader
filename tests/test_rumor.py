@@ -511,6 +511,15 @@ def test_multiday_bet_lifecycle_and_eod_keeps_it(fresh_db, monkeypatch):
         assert closed["XYZ"].exit_reason == "stop" and closed["XYZ"].pnl < 0
         assert closed["LMT"].exit_reason == "hold_end" and closed["LMT"].pnl > 0
         assert eng.open_bets(s) == []
+    # a filler class is capped: five earnings_beat signals at the open fill only max_open=2 slots
+    with rdb.rum_session() as s:
+        for i, sym in enumerate(["E1", "E2", "E3", "E4", "E5"]):
+            s.add(rdb.Signal(seen_at=datetime(2026, 12, 17, 22, 0), source="fmp", symbol=sym, klass="earnings_beat", direction=1, confidence=0.65, in_universe=True, dedupe_key=f"e{i}"))
+            eng.quotes.set(sym, 30.0, 30.02, 30.01)
+    clock["t"] = tr.ET.localize(datetime(2026, 12, 18, 9, 35))
+    eng.manage()
+    with rdb.rum_session() as s:
+        assert sorted(b.klass for b in eng.open_bets(s)) == ["earnings_beat", "earnings_beat"]
     # a settings override can switch a class to the intraday engine
     eng.cfg.strategies = {"takeover": {"mode": "with", "entry": "now", "hold_days": 0}}
     eng._strategies_at = 0.0
