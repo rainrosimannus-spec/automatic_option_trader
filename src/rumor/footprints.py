@@ -492,7 +492,11 @@ def court_rulings(client=None, model: str = "claude-haiku-5-5", fetch=None, toda
     if not token and fetch is None:
         return []
     today = today or datetime.utcnow().date()
-    results = (fetch or (lambda since: court_search(token, since)))((today - timedelta(days=2)).isoformat())
+    try:
+        results = (fetch or (lambda since: court_search(token, since)))((today - timedelta(days=2)).isoformat())
+    except Exception as e:                                           # CourtListener answers 502 / times out now and then: next poll retries
+        log.warning("rumor_court_fetch_failed", error=str(e)[:160])
+        return []
     st = _load(); cache = st.setdefault("names", {}); done = st.setdefault("court_done", [])
     out = []
     for cand in parse_court_results(results, today):
