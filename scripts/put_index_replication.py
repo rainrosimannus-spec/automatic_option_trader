@@ -232,10 +232,10 @@ def main():
             label, res, nlv = run(m3, base_params(index_put_iv_mult=mult, **kw), name)
             c3, dd3, w3, n3, N3, _ = stats(nlv)
             print(f"{name:52} {c3*100:5.1f}% {dd3*100:6.1f}% {w3[0]:>6} {w3[1]*100:6.1f}% {n3:>3}/{N3:<3} {res['n_index_puts']:5}")
-        print("   2026-12-11: the engine now haircuts short-dated index TIME VALUE (Params.index_put_haircut_short 0.84 at\n"
-              "   ≤ 7 days, ramping to 1.0 at 25 days; Rain: permanent). Calibrated so the weekly row lands on real WPUT\n"
-              "   (4.6 %/yr): before the haircut the engine printed weekly 13.1 %, 2-DTE 15.5 %. Crash years stay harsher\n"
-              "   than WPUT's (2008 −25 vs −15 weekly), so the sim is now fair on average and pessimistic in crashes.")
+        print("   2026-12-11: the engine haircuts short-dated index TIME VALUE by a regime level — 0.75 at VIX 20, +0.01 per\n"
+              "   VIX point (0.68 at 13, 0.85 at 30), ramping to 1.0 at 25 days — fitted to WPUT's YEARLY returns (calm-year\n"
+              "   bias −0.2 pp, stress −0.6, rmse 4.1 pp/yr). Before the haircut the engine printed weekly 13.1 %, 2-DTE 15.5 %.\n"
+              "   OTM strikes carry a skew fitted to the live sleeve's quotes (engine index_put_skew_*).")
 
     print("\nCaveats: flat-VIX BSM (no skew) — the wing and OTM rows are priced too cheap, so their net credit is\n"
           "overstated; settlement at the Friday close, not the SET opening print; one roll a month means the\n"

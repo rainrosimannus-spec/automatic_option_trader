@@ -331,16 +331,25 @@ class Params:
     # Intrinsic value and expiry settlement are never touched, so losses stay full size. Single-name puts keep their own
     # fill-calibrated uplift (short_dte_uplift_k) and are not affected.
     index_put_haircut_enabled: bool = True
-    index_put_haircut_short: float = 0.84     # calibrated 2026-12-11: weekly ATM → 4.6 %/yr = real WPUT (0.83), 2-DTE → 4.6 (0.85); 0.33 gave −9 %/yr
+    index_put_haircut_short: float = 0.75     # at VIX 20 (see vix_slope): calibrated 2026-12-11 on WPUT's YEARLY returns — calm-year bias −0.2 pp, stress −0.6, rmse 4.1
     index_put_haircut_short_dte: int = 7
     index_put_haircut_full_dte: int = 25
+    # Rain 2026-12-11 ("bring the calm-market credits to the real level too"): the ATM level depends on the regime —
+    # 1-DTE ATM IV sits well under the VIX in calm tapes and at/above it in stress (live chain log: IV/VIX 1.07 at VIX<20,
+    # 0.94–1.38 at VIX>20 during a crash fortnight). short-factor = haircut_short + vix_slope × (VIX − vix_ref), clamped to
+    # [vix_lo, vix_hi]; VIX taken from the IV handed in (the engine's index IV is VIX-based). Calibrated on WPUT's YEARLY
+    # returns (calm years vs stressed years), not just its 20-year average. 0 = flat factor (the 12-11 morning behaviour).
+    index_put_haircut_vix_ref: float = 20.0
+    index_put_haircut_vix_slope: float = 0.01   # per VIX point: 0.68 at VIX 13, 0.75 at 20, 0.85 at 30 (calm bias −0.2 / stress −0.6 pp vs WPUT yearly)
+    index_put_haircut_vix_lo: float = 0.4
+    index_put_haircut_vix_hi: float = 1.3
     # 2026-12-11 (live XSP chain log, 24 snapshots 11-11→11-27): flat VIX misprices the FAR-OTM leg the other way —
     # implied IV / VIX rose 1.09 (ATM) → 1.53 (2σ) → 1.63 (3σ) at 1 DTE; the sleeve's 2σ short + 3%-wing spread quoted
     # 10× the flat-VIX model (real net credit 0.05–1.24 vs 0.00–0.13). Skew = IV × (1 + slope·min(z, zcap)), z = ln(S/K)/(VIX√T),
     # weighted by the same short-tenor ramp as the haircut (monthly ATM untouched). Haircut (ATM level, WPUT) × skew (shape).
     index_put_skew_enabled: bool = True     # Rain 2026-12-11: the sleeve is live, so the sim carries it — priced on the live quotes
-    index_put_skew_slope: float = 0.30      # calibrated: model net credit = 0.98 × real on the 10 live sleeve quotes (Nov 11 – Dec 9,
-    index_put_skew_zcap: float = 3.0        # VIX 17-29); slope 0.20 paid half. Calm-regime level unverified → recalibrate Jan 2027
+    index_put_skew_slope: float = 0.32      # refit 2026-12-11 at the regime level: model net credit = 1.01 × real on the 10 live sleeve
+    index_put_skew_zcap: float = 3.0        # quotes (Nov 11 – Dec 9, VIX 17-29). Chain log runs live → refit in Jan 2027
     # Rain 2026-12-11 ("fix the entry timing for sim as well"): the live sleeve sells at 10:10 ET, the sim sold at the
     # close. "open" = enter on the day's OPEN (nearest daily proxy for 10:10; ^IDX bars carry it since today), strike and
     # credit off that spot, IV = mean of the prior and current VIX closes, still settled at the close of day + dte; the
@@ -636,11 +645,18 @@ def _short_tenor_weight(params: "Params", expiry: date, today: date) -> float:
     return 1.0 - (dte - lo) / (hi - lo)
 
 
-def index_haircut_factor(params: "Params", expiry: date, today: date) -> float:
-    """Time-value factor for an index-leg price at `today` (1.0 when disabled or at/after expiry)."""
+def index_haircut_factor(params: "Params", expiry: date, today: date, iv: float | None = None) -> float:
+    """Time-value factor for an index-leg price at `today` (1.0 when disabled or at/after expiry). With `iv` (the
+    VIX-based index IV) and a non-zero vix_slope the short-tenor level moves with the regime."""
     if not params.index_put_haircut_enabled:
         return 1.0
-    return 1.0 - _short_tenor_weight(params, expiry, today) * (1.0 - params.index_put_haircut_short)
+    short = params.index_put_haircut_short
+    slope = getattr(params, "index_put_haircut_vix_slope", 0.0)
+    if iv is not None and slope:
+        vix = iv * 100.0 / (getattr(params, "index_put_iv_mult", 1.0) or 1.0)
+        short = min(params.index_put_haircut_vix_hi, max(params.index_put_haircut_vix_lo,
+                    short + slope * (vix - params.index_put_haircut_vix_ref)))
+    return 1.0 - _short_tenor_weight(params, expiry, today) * (1.0 - short)
 
 
 def index_skew_mult(params: "Params", spot: float, strike: float, expiry: date, today: date, iv: float) -> float:
@@ -663,7 +679,7 @@ def index_put_price(params: "Params", spot: float, strike: float, expiry: date, 
         return fn(spot, strike, expiry.strftime("%Y%m%d"), today, iv, 0.0)
     raw = fn(spot, strike, expiry.strftime("%Y%m%d"), today, iv * index_skew_mult(params, spot, strike, expiry, today, iv), 0.0)
     intrinsic = max(0.0, strike - spot)
-    return intrinsic + index_haircut_factor(params, expiry, today) * max(0.0, raw - intrinsic)
+    return intrinsic + index_haircut_factor(params, expiry, today, iv) * max(0.0, raw - intrinsic)
 
 
 def _next_expiry_index(dates: list, i_d: int, mode: str) -> int:

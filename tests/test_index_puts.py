@@ -289,4 +289,4 @@ def test_marswalk_page_run_carries_the_live_spread_sleeve():
         assert p.index_put_enabled and p.index_put_spread_enabled and p.index_put_spread_width_pct == ip.spread_width_pct
         assert p.index_put_dte == ip.dte and p.index_put_max_open == ip.max_open and p.index_put_sigma_source == ip.sigma_source
         assert p.index_put_selloff_cut_pct == ip.selloff_cut_5d_pct and p.index_put_stop_mult == ip.stop_mult
-    assert p.index_put_haircut_enabled and p.index_put_haircut_short == 0.84 and p.index_put_skew_enabled
+    assert p.index_put_haircut_enabled and p.index_put_haircut_short == 0.75 and p.index_put_skew_enabled
