@@ -83,6 +83,83 @@ def _attach_band(regime_id: str, values: list[float]) -> None:
             run.band_lo, run.band_hi, run.band_med, run.band_n = lo, hi, med, n
 
 
+def run_one_regime(reg, universe, params: Params, fetch: bool = True, band_draws: int = 0, state: dict | None = None):
+    """One regime: data → PIT universe → synthetic transforms → run → save (+ luck band). Returns the result dict
+    or None. Shared by run_all_regimes and by out-of-process runners (scripts) that parallelise regimes."""
+    # Per-regime universe extension (e.g. broad-market names added
+    # to gfc_2008/debt_2011/flash_2010 to test sector-diversified
+    # wheel survival in pre-2015 windows). None for most regimes.
+    ext = reg.universe_extension or []
+    eff_universe = list(universe) + [s for s in ext if s not in universe]
+    # Forward-scenario regimes use Yahoo for their historical analog
+    # window — RTH-safe and free of IBKR contention. Always fetch
+    # them regardless of the global `fetch` flag (which controls
+    # the IBKR path).
+    _, _, is_analog = reg.effective_window()
+    if fetch or is_analog:
+        mw_data.ensure_market_data(reg, eff_universe)
+    market = mw_data.load_market(reg, eff_universe)
+    if not market:
+        log.warning("marswalk_no_data", regime=reg.id)
+        _state["done"] += 1
+        continue
+    # Point-in-time universe (2026-11-24 fidelity audit): replace the static list
+    # with the as-of screen when the PIT store exists; index bars come from the regime.
+    universe_schedule = None
+    if getattr(params, "universe_mode", "static") == "pit" and pit.pit_available():
+        try:
+            pit_names, pit_market, universe_schedule = pit.regime_inputs(reg)
+            if pit_names and universe_schedule:
+                pit_market.update({k: v for k, v in market.items() if k.startswith("^")})
+                market, eff_universe = pit_market, pit_names
+                log.info("marswalk_pit_universe", regime=reg.id, names=len(pit_names),
+                         rebalances=len(universe_schedule))
+        except Exception as e:
+            log.warning("marswalk_pit_universe_failed", regime=reg.id, error=str(e))
+            universe_schedule = None
+    # Synthetic exchange-blackout transform (blackout_3day etc.).
+    # Drops halt-window bars + gaps the first post-halt bar.
+    if reg.halts:
+        market = apply_halts(market, reg.halts,
+                             gap_open_pct=reg.gap_open_pct or 0.0)
+    # Synthetic shock transform (stacked_2x etc.) — single-day
+    # permanent equity gap with no halt period.
+    if reg.shocks:
+        market = apply_shocks(market, reg.shocks)
+    # Price scaler for old regimes (stagflation_70s) so nominal $
+    # levels match the $4M NLV scale. Returns unchanged.
+    if reg.price_multiplier and reg.price_multiplier != 1.0:
+        mult = float(reg.price_multiplier)
+        market = {
+            sym: [(b[0], b[1] * mult, b[2], *([b[3] * mult] if len(b) > 3 and b[3] else [])) for b in bars]
+            for sym, bars in market.items()
+        }
+    earnings = mw_data.load_earnings(eff_universe)
+    res = run_regime(reg.id, reg.name, reg.category, reg.rank,
+                     eff_universe, market, params, earnings=earnings,
+                     cash_yield_annual=reg.cash_yield_annual,
+                     universe_schedule=universe_schedule)
+    if res:
+        _replace_prior(reg.id, params)
+        save_run(res)
+        log.info("marswalk_run_done", regime=reg.id,
+                 final=res["final_return_pct"], target=res["target_return_pct"])
+        if band_draws > 0 and getattr(params, "selection_mode", "") == "random":
+            finals = [res["final_return_pct"]]
+            for k in range(1, band_draws + 1):
+                if state is not None:
+                    state["msg"] = f"running {reg.id} — luck draw {k}/{band_draws}"
+                r2 = run_regime(reg.id, reg.name, reg.category, reg.rank, eff_universe, market,
+                                _replace(params, selection_seed=k), earnings=earnings,
+                                cash_yield_annual=reg.cash_yield_annual, universe_schedule=universe_schedule)
+                if r2:
+                    finals.append(r2["final_return_pct"])
+            _attach_band(reg.id, finals)
+            lo, hi, med, n = band_stats(finals)
+            log.info("marswalk_luck_band", regime=reg.id, lo=round(lo, 1), hi=round(hi, 1), med=round(med, 1), n=n)
+    return res
+
+
 def run_all_regimes(params: Params, fetch: bool = True, band_draws: int = 0):
     """Synchronous sweep over all regimes under one param set. `band_draws` > 0 (random selection mode only)
     re-runs each regime under seeds 1..n and stores the luck band (lo/hi/median of the final return) on the
@@ -96,76 +173,7 @@ def run_all_regimes(params: Params, fetch: bool = True, band_draws: int = 0):
         for reg in regimes:
             _state["msg"] = f"running {reg.id}"
             try:
-                # Per-regime universe extension (e.g. broad-market names added
-                # to gfc_2008/debt_2011/flash_2010 to test sector-diversified
-                # wheel survival in pre-2015 windows). None for most regimes.
-                ext = reg.universe_extension or []
-                eff_universe = list(universe) + [s for s in ext if s not in universe]
-                # Forward-scenario regimes use Yahoo for their historical analog
-                # window — RTH-safe and free of IBKR contention. Always fetch
-                # them regardless of the global `fetch` flag (which controls
-                # the IBKR path).
-                _, _, is_analog = reg.effective_window()
-                if fetch or is_analog:
-                    mw_data.ensure_market_data(reg, eff_universe)
-                market = mw_data.load_market(reg, eff_universe)
-                if not market:
-                    log.warning("marswalk_no_data", regime=reg.id)
-                    _state["done"] += 1
-                    continue
-                # Point-in-time universe (2026-11-24 fidelity audit): replace the static list
-                # with the as-of screen when the PIT store exists; index bars come from the regime.
-                universe_schedule = None
-                if getattr(params, "universe_mode", "static") == "pit" and pit.pit_available():
-                    try:
-                        pit_names, pit_market, universe_schedule = pit.regime_inputs(reg)
-                        if pit_names and universe_schedule:
-                            pit_market.update({k: v for k, v in market.items() if k.startswith("^")})
-                            market, eff_universe = pit_market, pit_names
-                            log.info("marswalk_pit_universe", regime=reg.id, names=len(pit_names),
-                                     rebalances=len(universe_schedule))
-                    except Exception as e:
-                        log.warning("marswalk_pit_universe_failed", regime=reg.id, error=str(e))
-                        universe_schedule = None
-                # Synthetic exchange-blackout transform (blackout_3day etc.).
-                # Drops halt-window bars + gaps the first post-halt bar.
-                if reg.halts:
-                    market = apply_halts(market, reg.halts,
-                                         gap_open_pct=reg.gap_open_pct or 0.0)
-                # Synthetic shock transform (stacked_2x etc.) — single-day
-                # permanent equity gap with no halt period.
-                if reg.shocks:
-                    market = apply_shocks(market, reg.shocks)
-                # Price scaler for old regimes (stagflation_70s) so nominal $
-                # levels match the $4M NLV scale. Returns unchanged.
-                if reg.price_multiplier and reg.price_multiplier != 1.0:
-                    mult = float(reg.price_multiplier)
-                    market = {
-                        sym: [(b[0], b[1] * mult, b[2], *([b[3] * mult] if len(b) > 3 and b[3] else [])) for b in bars]
-                        for sym, bars in market.items()
-                    }
-                earnings = mw_data.load_earnings(eff_universe)
-                res = run_regime(reg.id, reg.name, reg.category, reg.rank,
-                                 eff_universe, market, params, earnings=earnings,
-                                 cash_yield_annual=reg.cash_yield_annual,
-                                 universe_schedule=universe_schedule)
-                if res:
-                    _replace_prior(reg.id, params)
-                    save_run(res)
-                    log.info("marswalk_run_done", regime=reg.id,
-                             final=res["final_return_pct"], target=res["target_return_pct"])
-                    if band_draws > 0 and getattr(params, "selection_mode", "") == "random":
-                        finals = [res["final_return_pct"]]
-                        for k in range(1, band_draws + 1):
-                            _state["msg"] = f"running {reg.id} — luck draw {k}/{band_draws}"
-                            r2 = run_regime(reg.id, reg.name, reg.category, reg.rank, eff_universe, market,
-                                            _replace(params, selection_seed=k), earnings=earnings,
-                                            cash_yield_annual=reg.cash_yield_annual, universe_schedule=universe_schedule)
-                            if r2:
-                                finals.append(r2["final_return_pct"])
-                        _attach_band(reg.id, finals)
-                        lo, hi, med, n = band_stats(finals)
-                        log.info("marswalk_luck_band", regime=reg.id, lo=round(lo, 1), hi=round(hi, 1), med=round(med, 1), n=n)
+                run_one_regime(reg, universe, params, fetch, band_draws, _state)
             except Exception as e:
                 log.warning("marswalk_regime_failed", regime=reg.id, error=str(e))
             _state["done"] += 1
