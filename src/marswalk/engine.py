@@ -348,13 +348,20 @@ class Params:
     # 10× the flat-VIX model (real net credit 0.05–1.24 vs 0.00–0.13). Skew = IV × (1 + slope·min(z, zcap)), z = ln(S/K)/(VIX√T),
     # weighted by the same short-tenor ramp as the haircut (monthly ATM untouched). Haircut (ATM level, WPUT) × skew (shape).
     index_put_skew_enabled: bool = True     # Rain 2026-12-11: the sleeve is live, so the sim carries it — priced on the live quotes
-    index_put_skew_slope: float = 0.32      # refit 2026-12-11 at the regime level: model net credit = 1.01 × real on the 10 live sleeve
+    index_put_skew_slope: float = 0.28      # at VIX 20; fit 2026-12-11 on the 10 live sleeve quotes with real spots (rms log error 0.35 vs 0.68 flat)
     index_put_skew_zcap: float = 3.0        # quotes (Nov 11 – Dec 9, VIX 17-29). Chain log runs live → refit in Jan 2027
+    # 2026-12-11: the smile is steeper in stress — live points at VIX 17-19 were priced 2.4-4× rich by a flat slope while
+    # VIX 20-28 priced 1×. slope = skew_slope + skew_vix_slope × (VIX − 20), floored at 0. Lowest measured VIX 17.4 →
+    # below that the smile flattens by extrapolation (unmeasured; the live chain log fills it in).
+    index_put_skew_vix_slope: float = 0.03  # per VIX point, VIX clamped to 10–30: slope 0.07 @13, 0.19 @17, 0.28 @20, 0.43 @25, 0.58 @30
     # Rain 2026-12-11 ("fix the entry timing for sim as well"): the live sleeve sells at 10:10 ET, the sim sold at the
     # close. "open" = enter on the day's OPEN (nearest daily proxy for 10:10; ^IDX bars carry it since today), strike and
     # credit off that spot, IV = mean of the prior and current VIX closes, still settled at the close of day + dte; the
     # first mark is that day's close, so the open→close move is part of the trade (it was not before). "close" = old.
     index_put_entry: str = "open"
+    # 2026-12-11 parity: live caps EACH spread at max_loss_pct / max_open of NLV (index_puts.per_position_max_loss_pct);
+    # the sim let one spread take the whole sleeve budget when it was alone (≈ 1.5–3× live size per spread).
+    index_put_per_position_cap: bool = True
     index_put_budget_pct: float = 0.20    # share of NLV committed as margin to the sleeve
     index_put_max_contracts: int = 500
     index_put_margin_pct: float = 0.15    # SPAN-like proxy: 15% of spot minus OTM amount, floor 10% of strike
@@ -669,7 +676,12 @@ def index_skew_mult(params: "Params", spot: float, strike: float, expiry: date, 
         return 1.0
     z = math.log(spot / strike) / (iv * math.sqrt(max(dte, 0.25) / 365.0))
     w = _short_tenor_weight(params, expiry, today)
-    return 1.0 + w * params.index_put_skew_slope * min(z, params.index_put_skew_zcap)
+    slope = params.index_put_skew_slope
+    vs = getattr(params, "index_put_skew_vix_slope", 0.0)
+    if vs:
+        vix = min(30.0, max(10.0, iv * 100.0 / (getattr(params, "index_put_iv_mult", 1.0) or 1.0)))   # no extrapolation past the data
+        slope = max(0.0, slope + vs * (vix - params.index_put_haircut_vix_ref))
+    return 1.0 + w * slope * min(z, params.index_put_skew_zcap)
 
 
 def index_put_price(params: "Params", spot: float, strike: float, expiry: date, today: date, iv: float, ask: bool = False) -> float:
@@ -2591,7 +2603,10 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                         budget = params.index_put_max_loss_pct * prev_nlv
                         used = sum(max((ip["strike"] - ip["wing"]) - ip["premium"], 0.01) * 100 * ip["qty"]
                                    for ip in index_puts if ip.get("wing"))
-                        qty = int(max(0.0, budget - used) / max_loss_pc)
+                        free = max(0.0, budget - used)
+                        if getattr(params, "index_put_per_position_cap", False):
+                            free = min(free, budget / max(1, params.index_put_max_open))   # live: equal share per spread
+                        qty = int(free / max_loss_pc)
                         ok = net_credit >= params.index_put_min_net_credit and (
                             params.index_put_min_credit_ratio <= 0
                             or net_credit / max((strike - wing_k) - net_credit, 0.01) >= params.index_put_min_credit_ratio)

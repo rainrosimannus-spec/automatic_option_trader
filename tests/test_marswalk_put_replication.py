@@ -118,8 +118,8 @@ def test_index_haircut_scales_time_value_only(monkeypatch):
 def test_index_skew_lifts_far_otm_short_dated_only():
     """Live chain log 2026-11: IV/VIX 1.09 ATM → 1.5–1.6 at ≥ 2.5σ for 1-DTE XSP puts; monthly and ATM untouched."""
     from src.marswalk.engine import index_skew_mult, index_put_price
-    p = Params()
-    assert p.index_put_skew_enabled and p.index_put_skew_slope == 0.32 and p.index_put_skew_zcap == 3.0
+    assert Params().index_put_skew_enabled and Params().index_put_skew_slope == 0.28 and Params().index_put_skew_vix_slope == 0.03
+    p = replace(Params(), index_put_skew_slope=0.32, index_put_skew_vix_slope=0.0)       # flat slope for the shape checks
     d = date(2026, 12, 11)
     exp1 = date(2026, 12, 12)
     assert index_skew_mult(p, 700.0, 700.0, exp1, d, 0.18) == 1.0                      # ATM
@@ -161,3 +161,13 @@ def test_index_entry_at_open_uses_the_days_open_and_falls_back_to_the_close():
     assert s_fb == s_close                       # no open in the bars → identical to close entry
     assert {e["entry"] for e in led_open if e.get("kind") == "index_put_sell"} == {"open"}
     assert {e["entry"] for e in led_fallback if e.get("kind") == "index_put_sell"} == {"close"}
+
+
+def test_index_skew_steepens_with_vix_and_stops_at_the_data_edge():
+    from src.marswalk.engine import index_skew_mult
+    p = Params(); d = date(2026, 12, 11); exp1 = date(2026, 12, 12)
+    def m(vix): return index_skew_mult(p, 700.0, 600.0, exp1, d, vix / 100)        # deep OTM → z capped at 3
+    assert abs(m(20) - (1 + 0.28 * 3)) < 1e-9
+    assert abs(m(13) - (1 + 0.07 * 3)) < 1e-9 and abs(m(30) - (1 + 0.58 * 3)) < 1e-9
+    assert m(35) == m(30) and m(8) == m(10)                                           # clamped to the measured range
+    assert m(13) < m(20) < m(28)
