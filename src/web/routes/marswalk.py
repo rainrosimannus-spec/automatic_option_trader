@@ -120,6 +120,9 @@ def _build_params(form: dict) -> Params:
         index_put_min_credit_ratio=float(getattr(getattr(get_settings(), "index_puts", None), "min_credit_ratio", 0.0) or 0.0),
         # Rain 2026-12-04: when the live sleeve runs the PUT-index shape, the page runs it too
         # (monthly ATM, cash-secured, no rules); the wheel is off on the page iff new puts are off live
+        # 2026-12-11 (Rain: selection bias): live PutSeller.scan shuffles the universe before selling the first
+        # qualifying names; the page mirrors that (seed 0). The Sunday sweep adds seeds 1..4 → luck band on the card.
+        selection_mode="random", selection_seed=0,
         **_index_sleeve_params(),
     )
 

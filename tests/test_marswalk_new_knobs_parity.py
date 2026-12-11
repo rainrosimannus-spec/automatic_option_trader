@@ -102,10 +102,10 @@ def test_run_now_during_a_sweep_is_queued_not_dropped(monkeypatch):
     svc._state.update(active=True, queued=False)
     p = Params(start_capital=123_000.0)
     svc.run_all_async(p, fetch=False)
-    assert started == [] and svc._pending == [(p, False)] and svc.status()["queued"] is True
+    assert started == [] and svc._pending == [(p, False, 0)] and svc.status()["queued"] is True
     svc._state["active"] = False
     assert svc._drain_pending() is True
-    assert started and started[0][0] is svc.run_all_regimes and started[0][1] == (p, False)
+    assert started and started[0][0] is svc.run_all_regimes and started[0][1] == (p, False, 0)
     assert svc._pending == [] and svc.status()["queued"] is False
     assert svc._drain_pending() is False
 

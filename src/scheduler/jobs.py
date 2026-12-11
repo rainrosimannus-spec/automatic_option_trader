@@ -3080,15 +3080,11 @@ def _job_marswalk_sweep():
     _ensure_event_loop()
     try:
         from src.marswalk.service import run_all_regimes
-        from src.marswalk.engine import Params
-        cfg = get_settings().strategy
-        params = Params(
-            dte_min=getattr(cfg, "dte_min", 5),
-            dte_max=getattr(cfg, "dte_max", 14),
-            delta_min=getattr(cfg, "delta_min", 0.15),
-            delta_max=getattr(cfg, "delta_max", 0.30),
-        )
-        run_all_regimes(params, fetch=True)
+        # 2026-12-11: the sweep runs the PAGE's canonical parameters (it ran a bare 5-14 DTE Params() before, so the
+        # Sunday cards disagreed with every Run-button card — Rain saw "huge minus" synthetic rows on 12-06) and adds
+        # four extra random scan-order draws per regime → the luck band shown under each card (selection bias).
+        from src.web.routes.marswalk import _build_params, _form_defaults
+        run_all_regimes(_build_params(_form_defaults()), fetch=True, band_draws=4)
         log.info("marswalk_sweep_complete")
     except Exception as e:
         log.warning("marswalk_sweep_error", error=str(e))

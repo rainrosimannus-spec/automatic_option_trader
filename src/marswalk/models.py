@@ -38,6 +38,11 @@ def get_engine():
         if "open" not in {c["name"] for c in _inspect(_engine).get_columns("mw_market_bars")}:
             with _engine.begin() as con:
                 con.execute(_text("ALTER TABLE mw_market_bars ADD COLUMN open FLOAT"))
+        have = {c["name"] for c in _inspect(_engine).get_columns("mw_runs")}
+        for col, typ in (("band_lo", "FLOAT"), ("band_hi", "FLOAT"), ("band_med", "FLOAT"), ("band_n", "INTEGER")):
+            if col not in have:
+                with _engine.begin() as con:
+                    con.execute(_text(f"ALTER TABLE mw_runs ADD COLUMN {col} {typ}"))
     return _engine
 
 
@@ -105,6 +110,11 @@ class Run(Base):
     n_trades = Column(Integer, default=0)
     n_assignments = Column(Integer, default=0)
     status = Column(String(20), default="done")  # done | error | running
+    # 2026-12-11 luck band (selection bias): the same run under other random scan-order seeds
+    band_lo = Column(Float, nullable=True)      # lowest final_return_pct across the draws (seed 0 included)
+    band_hi = Column(Float, nullable=True)
+    band_med = Column(Float, nullable=True)
+    band_n = Column(Integer, nullable=True)     # number of draws behind the band
     error = Column(String(400), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 

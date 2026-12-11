@@ -11,6 +11,7 @@ from datetime import datetime
 
 from src.core.logger import get_logger
 from src.marswalk.regimes import load_config
+from dataclasses import replace as _replace
 from src.marswalk.engine import Params, run_regime, save_run
 from src.marswalk import data as mw_data
 from src.marswalk.synthetic import apply_halts, apply_shocks
@@ -66,8 +67,26 @@ def _replace_prior(regime_id: str, params: Params):
             db.delete(r)
 
 
-def run_all_regimes(params: Params, fetch: bool = True):
-    """Synchronous sweep over all regimes under one param set."""
+def band_stats(values: list[float]) -> tuple[float, float, float, int]:
+    """(lo, hi, median, n) of the final returns across scan-order draws."""
+    v = sorted(float(x) for x in values)
+    n = len(v)
+    med = v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+    return v[0], v[-1], med, n
+
+
+def _attach_band(regime_id: str, values: list[float]) -> None:
+    lo, hi, med, n = band_stats(values)
+    with get_mw_db() as db:
+        run = db.query(Run).filter_by(regime_id=regime_id).order_by(Run.id.desc()).first()
+        if run:
+            run.band_lo, run.band_hi, run.band_med, run.band_n = lo, hi, med, n
+
+
+def run_all_regimes(params: Params, fetch: bool = True, band_draws: int = 0):
+    """Synchronous sweep over all regimes under one param set. `band_draws` > 0 (random selection mode only)
+    re-runs each regime under seeds 1..n and stores the luck band (lo/hi/median of the final return) on the
+    saved run — the Sunday sweep does this; the Run button runs a single draw (2026-12-11, selection bias)."""
     if _state["active"]:
         log.info("marswalk_sweep_already_running")
         return
@@ -135,6 +154,18 @@ def run_all_regimes(params: Params, fetch: bool = True):
                     save_run(res)
                     log.info("marswalk_run_done", regime=reg.id,
                              final=res["final_return_pct"], target=res["target_return_pct"])
+                    if band_draws > 0 and getattr(params, "selection_mode", "") == "random":
+                        finals = [res["final_return_pct"]]
+                        for k in range(1, band_draws + 1):
+                            _state["msg"] = f"running {reg.id} — luck draw {k}/{band_draws}"
+                            r2 = run_regime(reg.id, reg.name, reg.category, reg.rank, eff_universe, market,
+                                            _replace(params, selection_seed=k), earnings=earnings,
+                                            cash_yield_annual=reg.cash_yield_annual, universe_schedule=universe_schedule)
+                            if r2:
+                                finals.append(r2["final_return_pct"])
+                        _attach_band(reg.id, finals)
+                        lo, hi, med, n = band_stats(finals)
+                        log.info("marswalk_luck_band", regime=reg.id, lo=round(lo, 1), hi=round(hi, 1), med=round(med, 1), n=n)
             except Exception as e:
                 log.warning("marswalk_regime_failed", regime=reg.id, error=str(e))
             _state["done"] += 1
@@ -149,18 +180,18 @@ def _drain_pending() -> bool:
     """Start the queued sweep, if any. True when one was started."""
     if not _pending or _state["active"]:
         return False
-    params, fetch = _pending.pop()
+    params, fetch, band = _pending.pop()
     _pending.clear()
     _state["queued"] = False
     log.info("marswalk_sweep_dequeued")
-    run_all_async(params, fetch)
+    run_all_async(params, fetch, band)
     return True
 
 
-def run_all_async(params: Params, fetch: bool = True):
+def run_all_async(params: Params, fetch: bool = True, band_draws: int = 0):
     if _state["active"]:
-        _pending[:] = [(params, fetch)]          # latest request wins
+        _pending[:] = [(params, fetch, band_draws)]          # latest request wins
         _state["queued"] = True
         log.info("marswalk_sweep_queued")
         return
-    threading.Thread(target=run_all_regimes, args=(params, fetch), daemon=True).start()
+    threading.Thread(target=run_all_regimes, args=(params, fetch, band_draws), daemon=True).start()

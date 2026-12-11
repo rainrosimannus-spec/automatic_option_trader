@@ -179,7 +179,8 @@ class Params:
     put_strike_otm_pct: float = 0.025
     # 2026-11-24 fidelity: live trades the first qualifying names in universe (screener-rank)
     # order; "best_first" = the old sort by score across the universe.
-    selection_mode: str = "scan_order"
+    selection_mode: str = "scan_order"       # best_first | scan_order (yaml order) | random (live: PutSeller shuffles the universe each scan)
+    selection_seed: int = 0                   # random mode: draw number; the page runs seed 0, the Sunday sweep adds seeds 1..n for the luck band
     # 2026-11-24 fidelity: "pit" = point-in-time universe (S&P 500 ∪ Nasdaq-100 as of each date,
     # monthly top-50 by momentum × dollar volume — src/marswalk/pit_universe.py) when the PIT store
     # exists; "static" = today's config universe (the 2026 screener's winners replayed into the past).
@@ -2346,6 +2347,10 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                     ranked.append((top.score, sym, top, ivr))
             if getattr(params, "selection_mode", "best_first") == "best_first":
                 ranked.sort(key=lambda x: x[0], reverse=True)
+            elif getattr(params, "selection_mode", "best_first") == "random":
+                # 2026-12-11 (Rain: selection bias): live PutSeller.scan does random.shuffle(symbols) before
+                # selling the first qualifying names — mirror it, deterministic per (seed, day).
+                random.Random(int(getattr(params, "selection_seed", 0)) * 1_000_003 + d.toordinal()).shuffle(ranked)
             # else "scan_order" (2026-11-24 fidelity): live PutSeller.scan sells on the first
             # qualifying names in universe order (screener rank), not best-score-first.
             for _, sym, top, ivr in ranked:

@@ -235,6 +235,12 @@
           <span class="text-gray-600">· raw {{ '%+.1f'|format(c.run.final_return_pct) }}% / {{ c.days }}d</span>
         </div>
         {% endif %}
+        {% if c.run.band_n %}
+        <div class="text-[10px] text-sky-400/80"
+             title="Selection luck: the same run under {{ c.run.band_n }} random scan orders (live sells the first qualifying names of a shuffled universe). The spread of this band is the part of the card that is luck, not strategy.">
+          luck band {{ '%+.1f'|format(c.run.band_lo) }} … {{ '%+.1f'|format(c.run.band_hi) }}% raw · median {{ '%+.1f'|format(c.run.band_med) }}% · {{ c.run.band_n }} draws
+        </div>
+        {% endif %}
       </div>
       {% endif %}
     </div>
