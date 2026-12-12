@@ -17,17 +17,28 @@ log = get_logger(__name__)
 router = APIRouter()
 
 
-def perf_series(points) -> dict:
-    """Daily-close NLV return in % from the first snapshot (points = (ts, nlv) ascending)."""
+def perf_series(points, start_nlv: float | None = None) -> dict:
+    """Return in % from the paper start, as a line the eye can read: the first point is the
+    start itself (0%, labelled "start"), then one point per day at that day's last snapshot.
+    Without the explicit start the first point was already the first day's close, so a
+    -4.8% -> -4.5% series drew as a rising line. points = (ts, nlv) ascending."""
     by_day: dict[str, float] = {}
+    first_ts = None
     for ts, nlv in points:
         if nlv and nlv > 0:
+            if first_ts is None:
+                first_ts = ts
+                if start_nlv is None:
+                    start_nlv = float(nlv)
             by_day[ts.strftime("%Y-%m-%d")] = float(nlv)
     days = sorted(by_day)
-    if not days:
-        return {"labels": [], "actual": []}
-    base = by_day[days[0]]
-    return {"labels": days, "actual": [round((by_day[d] / base - 1) * 100, 2) for d in days]}
+    if not days or not start_nlv:
+        return {"labels": [], "actual": [], "start": None, "start_nlv": start_nlv}
+    base = float(start_nlv)
+    labels = ["start"] + days
+    actual = [0.0] + [round((by_day[d] / base - 1) * 100, 2) for d in days]
+    return {"labels": labels, "actual": actual,
+            "start": first_ts.strftime("%Y-%m-%d %H:%M") if first_ts else days[0], "start_nlv": base}
 
 
 def class_table(bets) -> list[dict]:
@@ -71,7 +82,7 @@ def _page_data() -> dict:
     return {
         "cfg": cfg, "armed": cfg.armed, "last": last, "nlv": nlv, "start_nlv": start_nlv, "day0": day0,
         "ret_total": (nlv / start_nlv - 1) if start_nlv else 0.0, "ret_day": (nlv / day0 - 1) if day0 else 0.0,
-        "perf": perf_series(pts), "open_bets": open_bets, "closed": closed[:60], "n_closed": len(closed),
+        "perf": perf_series(pts, start_nlv=float(cfg.paper_capital) if cfg.dry_run else None), "open_bets": open_bets, "closed": closed[:60], "n_closed": len(closed),
         "pnl_total": sum(b.pnl for b in closed), "fees_total": sum(b.fees for b in closed),
         "wins": sum(1 for b in closed if b.pnl > 0), "pnl_today": sum(b.pnl for b in closed_today), "n_today": len(closed_today),
         "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,

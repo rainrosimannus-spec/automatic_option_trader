@@ -34,18 +34,18 @@
 
   {% if perf and perf.labels|length > 1 %}
   <div class="bg-gray-800 rounded p-3">
-    <div class="text-sm font-semibold text-gray-200 mb-2">Return % <span class="text-xs text-gray-500 font-normal">· daily close of the snapshots from {{ perf.labels[0] }}</span></div>
+    <div class="text-sm font-semibold text-gray-200 mb-2">Return % <span class="text-xs text-gray-500 font-normal">· from {{ "{:,.0f}".format(perf.start_nlv) }} at {{ perf.start }} UTC, then each day's last snapshot</span></div>
     <div style="height: 220px;"><canvas id="rumorPerfChart"></canvas></div>
   </div>
   <script>
   document.addEventListener('DOMContentLoaded', function() {
     const ctx = document.getElementById('rumorPerfChart'); if (!ctx || typeof Chart === 'undefined') return;
     const labels = {{ perf.labels | tojson }}; const actual = {{ perf.actual | tojson }};
-    new Chart(ctx, { type: 'line', data: { labels: labels.map(d => d.slice(5).replace('-', '/')), datasets: [
+    new Chart(ctx, { type: 'line', data: { labels: labels.map(d => d === 'start' ? d : d.slice(5).replace('-', '/')), datasets: [
       { label: 'NLV return', data: actual, borderColor: '#34d399', backgroundColor: 'rgba(52,211,153,0.08)', fill: true, borderWidth: 2, tension: 0.3, pointRadius: 0 } ] },
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
         scales: { x: { grid: { color: 'rgba(75,85,99,0.2)' }, ticks: { color: '#6b7280', maxTicksLimit: 12 } },
-                  y: { grid: { color: 'rgba(75,85,99,0.2)' }, ticks: { color: '#6b7280', callback: v => v.toFixed(1) + '%' } } } } });
+                  y: { suggestedMin: 0, suggestedMax: 0, grid: { color: 'rgba(75,85,99,0.2)' }, ticks: { color: '#6b7280', callback: v => v.toFixed(1) + '%' } } } } });
   });
   </script>
   {% endif %}

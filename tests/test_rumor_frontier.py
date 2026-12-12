@@ -144,3 +144,20 @@ def test_new_modules_respect_isolation():
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else ([node.module] if isinstance(node, ast.ImportFrom) else [])
             for n in names:
                 assert not any((n or "").startswith(b) for b in banned), (mod, n)
+
+
+def test_rumor_perf_chart_starts_at_zero_from_the_paper_start():
+    """Rain 2026-12-12: the /rumor chart drew -4.82% -> -4.52% as a rising line because the first
+    point was already the first day's close. The series now starts at 0% on the paper start."""
+    import datetime as dt
+    from src.web.routes.rumor import perf_series
+
+    d0 = dt.datetime(2026, 12, 10, 12, 8)
+    pts = [(d0, 10000.0), (d0 + dt.timedelta(hours=6), 9517.57), (d0 + dt.timedelta(days=1, hours=9), 9548.36)]
+    p = perf_series(pts, start_nlv=10000.0)
+    assert p["labels"] == ["start", "2026-12-10", "2026-12-11"]
+    assert p["actual"] == [0.0, -4.82, -4.52]
+    assert p["start"] == "2026-12-10 12:08" and p["start_nlv"] == 10000.0
+    # no explicit start: the first snapshot is the base
+    assert perf_series(pts)["actual"][0] == 0.0
+    assert perf_series([]) == {"labels": [], "actual": [], "start": None, "start_nlv": None}
