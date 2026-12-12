@@ -28,26 +28,31 @@ def _j(s: str, default):
 
 def perf_series(points, *, target_annual: float = 0.12, peak_nlv: float = 0.0, halt_pct: float = 0.0) -> dict:
     """Return-% chart like the options dashboard's (Rain 2026-12-07: "build a graph for Scottish looser
-    return, too, similar to current options live account"). `points` = (ts, nlv) ascending; one point
-    per UTC day (the day's LAST snapshot). actual = NLV / first-day NLV − 1 in %; target = 12%/yr
-    compounded daily from day one; halt = where the sticky −halt_pct-from-peak rail sits, as a return.
+    return, too, similar to current options live account"). `points` = (ts, nlv[, spy]) ascending.
+    The first point is the START itself (the first snapshot = the funding, 0%, labelled "start"), then
+    one point per UTC day at the day's LAST snapshot — so a move inside the first day is drawn, not
+    hidden in the base (Rain 2026-12-12, after the /rumor chart drew a loss as a rising line).
+    actual = NLV / first-snapshot NLV − 1 in %; target = 12%/yr compounded daily from the start day;
+    halt = where the sticky −halt_pct-from-peak rail sits, as a return.
     No deposit adjustment: the account is funded once — a later top-up needs a new baseline."""
     by_day: dict[str, float] = {}
     spy_day: dict[str, float] = {}
+    first_ts, base = None, 0.0
     for row in points:
         ts, nlv = row[0], row[1]
         spy = float(row[2] or 0.0) if len(row) > 2 else 0.0
         if nlv and nlv > 0:
+            if first_ts is None:
+                first_ts, base = ts, float(nlv)
             by_day[ts.strftime("%Y-%m-%d")] = float(nlv)
             if spy > 0:
                 spy_day[ts.strftime("%Y-%m-%d")] = spy
     days = sorted(by_day)
-    if not days:
-        return {"labels": [], "actual": [], "target": [], "halt": None, "spy": []}
-    base = by_day[days[0]]
+    if not days or not base:
+        return {"labels": [], "actual": [], "target": [], "halt": None, "spy": [], "start": None, "start_nlv": None}
     d0 = datetime.strptime(days[0], "%Y-%m-%d")
     daily = (1.0 + target_annual) ** (1.0 / 365.0) - 1.0
-    labels, actual, target, spy_ret = [], [], [], []
+    labels, actual, target, spy_ret = ["start"], [0.0], [0.0], [None]
     spy_base = next((spy_day[d] for d in days if d in spy_day), None)     # SPY line starts where the level was first recorded
     for d in days:
         n = (datetime.strptime(d, "%Y-%m-%d") - d0).days
@@ -57,7 +62,8 @@ def perf_series(points, *, target_annual: float = 0.12, peak_nlv: float = 0.0, h
         spy_ret.append(round((spy_day[d] / spy_base - 1.0) * 100.0, 2) if (spy_base and d in spy_day) else None)
     halt = round((float(peak_nlv) * (1.0 - float(halt_pct)) / base - 1.0) * 100.0, 2) if (peak_nlv and halt_pct) else None
     return {"labels": labels, "actual": actual, "target": target, "halt": halt,
-            "spy": spy_ret if any(v is not None for v in spy_ret) else []}
+            "spy": spy_ret if any(v is not None for v in spy_ret) else [],
+            "start": first_ts.strftime("%Y-%m-%d %H:%M"), "start_nlv": base}
 
 
 def _page_data() -> dict:

@@ -97,23 +97,27 @@ def test_logger_takes_a_file_name():
 
 def test_perf_series_is_the_dashboard_style_return_chart():
     """2026-12-07 (Rain): return-% chart on /scottish like the options dashboard — one point per UTC
-    day (the day's last snapshot), % vs the first day, 12%/yr target, the −40% HALT rail as a return."""
+    day (the day's last snapshot), 12%/yr target, the −40% HALT rail as a return.
+    2026-12-12 (Rain, after the /rumor chart): the series starts at 0% on the FIRST SNAPSHOT (the
+    funding), so a move inside the first day is drawn instead of being absorbed into the base."""
     from datetime import datetime
     from src.web.routes.scottish import perf_series
     pts = [(datetime(2027, 1, 4, 15, 0), 10000.0), (datetime(2027, 1, 4, 20, 0), 10100.0),   # same day → last wins
            (datetime(2027, 1, 5, 20, 0), 10300.0), (datetime(2027, 1, 7, 20, 0), 9900.0),
            (datetime(2027, 1, 8, 20, 0), 0.0)]                                                 # zero NLV row dropped
     p = perf_series(pts, target_annual=0.12, peak_nlv=10300.0, halt_pct=0.40)
-    assert p["labels"] == ["2027-01-04", "2027-01-05", "2027-01-07"]
-    assert p["actual"] == [0.0, round((10300 / 10100 - 1) * 100, 2), round((9900 / 10100 - 1) * 100, 2)]
-    assert p["target"][0] == 0.0 and 0.08 <= p["target"][2] <= 0.10         # 3 days of 12%/yr ≈ +0.093% (rounded to 2 dp)
-    assert p["halt"] == round((10300 * 0.6 / 10100 - 1) * 100, 2)
-    assert perf_series([]) == {"labels": [], "actual": [], "target": [], "halt": None, "spy": []}
+    assert p["labels"] == ["start", "2027-01-04", "2027-01-05", "2027-01-07"]
+    assert p["actual"] == [0.0, 1.0, 3.0, -1.0]                                 # base = 10,000 at the first snapshot
+    assert p["target"][:2] == [0.0, 0.0] and 0.08 <= p["target"][3] <= 0.10    # 3 days of 12%/yr ≈ +0.093% (rounded to 2 dp)
+    assert p["halt"] == round((10300 * 0.6 / 10000 - 1) * 100, 2)
+    assert p["start"] == "2027-01-04 15:00" and p["start_nlv"] == 10000.0
+    assert perf_series([]) == {"labels": [], "actual": [], "target": [], "halt": None, "spy": [], "start": None, "start_nlv": None}
     assert p["spy"] == []                                                      # two-tuples → no benchmark line
     # 2026-12-10: SPY line from the first day that recorded a level, as a return % (None where no level)
     pts3 = [(datetime(2027, 1, 4, 20, 0), 10000.0, 0.0), (datetime(2027, 1, 5, 20, 0), 10100.0, 700.0),
             (datetime(2027, 1, 6, 20, 0), 10200.0, 707.0)]
-    assert perf_series(pts3)["spy"] == [None, 0.0, 1.0]
+    assert perf_series(pts3)["spy"] == [None, None, 0.0, 1.0]
+
 
 
 def test_scottish_page_renders_the_perf_chart_block():
