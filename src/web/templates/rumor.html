@@ -7,7 +7,7 @@
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
       <h1 class="text-2xl font-bold">📡 Rumor</h1>
-      <div class="text-xs text-gray-400">public-catalyst day trader · {{ "DRY RUN (paper fills on real quotes)" if cfg.dry_run else "LIVE on " ~ cfg.account }} ·
+      <div class="text-xs text-gray-400">public-catalyst day trader · {% if exec.mode == "live" %}<span class="text-red-400 font-semibold">LIVE on {{ exec.account }}</span> · account NLV ${{ "%.0f"|format(exec.nlv) }}{% elif exec.mode == "shadow" %}<span class="text-amber-300 font-semibold">SHADOW</span>: {{ exec.account }} connected (NLV ${{ "%.0f"|format(exec.nlv) }}), orders journaled as "would send", fills paper{% else %}DRY RUN (paper fills on real quotes){% if cfg.account %} · account {{ cfg.account }} configured, execution gateway :{{ cfg.port }} not up{% endif %}{% endif %}{% if exec.mismatch %} · <span class="text-red-400">position mismatch: {{ exec.mismatch[:120] }}</span>{% endif %} ·
         {% if armed %}<span class="text-emerald-400">armed</span>{% else %}<span class="text-amber-400">disarmed (rumor.enabled in settings.yaml)</span>{% endif %}
         · entries {{ cfg.entry_start_et }}–{{ cfg.entry_end_et }} ET · flat by {{ cfg.flat_by_et }} ET · {{ cfg.rails.max_concurrent }} slots · target +{{ "%.1f"|format(cfg.target_net_pct*100) }}% net then trail {{ "%.1f"|format(cfg.trail_pct*100) }}%</div>
     </div>

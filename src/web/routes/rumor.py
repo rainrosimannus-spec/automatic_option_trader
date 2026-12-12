@@ -82,7 +82,10 @@ def _page_data() -> dict:
     return {
         "cfg": cfg, "armed": cfg.armed, "last": last, "nlv": nlv, "start_nlv": start_nlv, "day0": day0,
         "ret_total": (nlv / start_nlv - 1) if start_nlv else 0.0, "ret_day": (nlv / day0 - 1) if day0 else 0.0,
-        "perf": perf_series(pts, start_nlv=float(cfg.paper_capital) if cfg.dry_run else None), "open_bets": open_bets, "closed": closed[:60], "n_closed": len(closed),
+        "perf": perf_series(pts, start_nlv=float(cfg.paper_capital) if cfg.dry_run else None),
+        "exec": {"mode": rdb.get_state(s, "exec_mode", "paper") or "paper", "nlv": float(rdb.get_state(s, "broker_nlv", "0") or 0),
+                 "cash": float(rdb.get_state(s, "broker_cash", "0") or 0), "account": rdb.get_state(s, "broker_account", "") or cfg.account,
+                 "mismatch": rdb.get_state(s, "reconcile_last", "")}, "open_bets": open_bets, "closed": closed[:60], "n_closed": len(closed),
         "pnl_total": sum(b.pnl for b in closed), "fees_total": sum(b.fees for b in closed),
         "wins": sum(1 for b in closed if b.pnl > 0), "pnl_today": sum(b.pnl for b in closed_today), "n_today": len(closed_today),
         "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,

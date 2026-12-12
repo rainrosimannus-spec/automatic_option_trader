@@ -61,15 +61,34 @@ def main() -> int:
     rdb.get_rum_engine(cfg.db_path)
     quotes = Quotes(cfg)
     quotes.connect()
-    engine = RumorEngine(cfg, quotes, _alerts(settings), _llm(cfg))
+    broker = None
+    if cfg.account.strip():
+        from src.rumor.broker import RumorBroker
+        broker = RumorBroker(cfg)
+        if broker.port_open():
+            try:
+                broker.connect()
+            except Exception as e:
+                log.error("rumor_exec_connect_failed_at_start", error=str(e) or repr(e))
+        else:
+            log.warning("rumor_exec_gateway_unreachable", host=cfg.host, port=cfg.port, dry_run=cfg.dry_run)
+        if not cfg.dry_run and not broker.is_connected():
+            log.error("rumor_live_without_execution_link", note="no orders until the gateway answers; entries skipped, exits retried each pass")
+    engine = RumorEngine(cfg, quotes, _alerts(settings), _llm(cfg), broker=broker)
     from src.rumor.impact import refit_strategies, score_multiday_signals
     with rdb.rum_session() as s:
-        rdb.journal(s, "start", f"process started; dry_run {cfg.dry_run}; paper capital {cfg.paper_capital:.0f}; quotes via :{cfg.quotes_port} ({'up' if quotes.connected() else 'FMP fallback'})")
+        rdb.journal(s, "start", f"process started; execution {engine.exec_mode()}{' on ' + cfg.account if engine.exec_mode() != 'paper' else ''}; dry_run {cfg.dry_run}; "
+                               f"paper capital {cfg.paper_capital:.0f}; quotes via :{cfg.quotes_port} ({'up' if quotes.connected() else 'FMP fallback'})")
         engine.stats(s)
         table = refit_strategies(s, cfg.strategies)
         act = [f"{k}:{st.mode}/{st.entry}/{st.hold_days}d" for k, st in sorted(table.items()) if st.active]
         rdb.journal(s, "stats", f"strategies active: {', '.join(act) or 'none'}; all other classes scored only")
-    engine.alert(f"started — {'DRY RUN' if cfg.dry_run else 'LIVE'}, capital {cfg.paper_capital:.0f}, {cfg.rails.max_concurrent} slots, target +{cfg.target_net_pct:.1%} net")
+    if broker is not None:
+        try:
+            engine.reconcile()
+        except Exception as e:
+            log.warning("rumor_reconcile_failed", error=str(e)[:160])
+    engine.alert(f"started — {engine.exec_mode().upper()}, capital {cfg.paper_capital:.0f}, {cfg.rails.max_concurrent} slots, target +{cfg.target_net_pct:.1%} net")
 
     sched = BackgroundScheduler(timezone=pytz.UTC)
     et = pytz.timezone("US/Eastern")
@@ -202,6 +221,16 @@ def main() -> int:
                 rdb.journal(s, "control", f"flatten requested on /rumor: {n} bet(s) closed")
     sched.add_job(safe(control, "control"), "interval", seconds=15, id="control", name="Control poll", max_instances=1)
     sched.add_job(safe(quotes.ensure, "quotes"), "interval", seconds=60, id="quotes", name="Quote link health", max_instances=1)
+
+    def exec_health():
+        """Execution link: reconnect when the gateway is back, then ledger-vs-account reconciliation (shadow + live)."""
+        if broker is None:
+            return
+        if not broker.is_connected() and broker.port_open():
+            broker.reconnect(max_retries=1)
+        engine.reconcile()
+    if broker is not None:
+        sched.add_job(safe(exec_health, "exec_health"), "interval", minutes=5, id="exec_health", name="Execution link health + reconcile", max_instances=1)
     sched.start()
     log.info("rumor_scheduler_started", jobs=[j.name for j in sched.get_jobs()])
 
@@ -236,6 +265,8 @@ def main() -> int:
             sched.shutdown(wait=False)
         finally:
             quotes.disconnect()
+            if broker is not None:
+                broker.disconnect()
             stop.set()
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)

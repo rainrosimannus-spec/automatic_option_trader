@@ -2,9 +2,11 @@
 
 Paper mode (dry_run): fills simulated against real quotes (bid/ask), IBKR fixed commissions + SEC/FINRA fees charged,
 every bet and every untraded signal recorded so the two-week dry run can be judged from the ledger.
-Live mode: identical decisions; orders via a LiveBroker on the account's own gateway (built behind the same interface)."""
+Live mode: identical decisions; orders via src.rumor.broker.RumorBroker on the sub-account's own gateway, behind the one
+`_execute` step every entry / hedge / exit goes through (paper → shadow → live, see RumorEngine.exec_mode)."""
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -53,11 +55,13 @@ def _bp(a: float, b: float) -> float:
 
 
 class RumorEngine:
-    def __init__(self, cfg: RumorConfig, quotes: Quotes, alerts=None, llm_client=None):
+    def __init__(self, cfg: RumorConfig, quotes: Quotes, alerts=None, llm_client=None, broker=None):
         self.cfg = cfg
         self.quotes = quotes
         self.alerts = alerts
         self.llm = llm_client
+        self.broker = broker                        # src.rumor.broker.RumorBroker or None (paper)
+        self._exit_tries: dict[int, int] = {}       # bet id → unfilled live exit attempts (limit widens each try)
         self._seen: dict[str, float] = {}           # dedupe_key → ts
         self._stats: dict[str, dict] = {}
         self._stats_at = 0.0
@@ -109,6 +113,70 @@ class RumorEngine:
         if qty <= 0 or price <= 0:
             return 1e9
         return (self.fees(qty, price, False) + self.fees(qty, price, True)) / (qty * price) * 1e4 + 2 * self.cfg.limit_slip_bp
+
+    # ── execution link (src/rumor/broker.py; built 2026-12-12 before the sub-account exists) ──────────
+    def exec_mode(self) -> str:
+        """paper (no account / no gateway) | shadow (account + gateway, dry_run: orders journaled, fills paper) | live."""
+        if self.broker is None or not self.cfg.account.strip() or not self.broker.is_connected():
+            return "paper"
+        return "shadow" if self.cfg.dry_run else "live"
+
+    def is_live(self) -> bool:
+        return self.exec_mode() == "live"
+
+    def _execute(self, s, symbol: str, action: str, qty: int, limit: float, what: str) -> Optional[tuple[int, float, float, list]]:
+        """One fill → (qty, price, fee, order_ids), or None when nothing filled. Paper/shadow: the slipped quote IS the fill
+        and the fee is the model's; live: a marketable limit goes to IBKR and what filled comes back (IBKR's commission
+        when it was reported, the model's otherwise). A partial live fill is booked for the filled part."""
+        mode = self.exec_mode()
+        if mode == "paper":
+            return qty, limit, self.fees(qty, limit, sell=(action == "SELL")), []
+        if mode == "shadow":
+            rdb.journal(s, "shadow", f"would send {action} {qty} {symbol} limit {limit:.2f} on {self.cfg.account} ({what})")
+            return qty, limit, self.fees(qty, limit, sell=(action == "SELL")), []
+        if not self.broker.ensure_trading():
+            rdb.journal(s, "exec", f"execution link down: {what} {action} {qty} {symbol} NOT sent")
+            return None
+        f = self.broker.execute(symbol, action, qty, limit, wait=self.cfg.fill_wait_secs)
+        if not f.ok:
+            rdb.journal(s, "exec", f"{what}: {action} {qty} {symbol} limit {limit:.2f} → {f.status}{': ' + f.reason if f.reason else ''}")
+            return None
+        fee = f.commission if f.commission > 0 else self.fees(f.filled, f.avg_price, sell=(action == "SELL"))
+        if f.status == "Partial":
+            rdb.journal(s, "exec", f"{what}: partial fill {f.filled}/{qty} {symbol} @ {f.avg_price:.2f}, remainder cancelled")
+        return f.filled, f.avg_price, fee, list(f.order_ids)
+
+    def reconcile(self) -> dict:
+        """Shadow/live: the ledger's live open bets vs the account's stock positions, by symbol. Mismatches are journaled and
+        alerted once per distinct state, never traded away by code. Also refreshes the page's broker state keys."""
+        if self.broker is None or self.exec_mode() == "paper":
+            return {}
+        try:
+            pos = {p.symbol: int(p.quantity) for p in self.broker.positions()}
+        except Exception as e:
+            log.warning("rumor_reconcile_read_failed", error=str(e)[:160])
+            return {}
+        with rdb.rum_session() as s:
+            want: dict[str, int] = {}
+            for b in self.open_bets(s):
+                if b.dry:
+                    continue
+                want[b.symbol] = want.get(b.symbol, 0) + (b.quantity if b.side == "LONG" else -b.quantity)
+            diffs = {sym: (want.get(sym, 0), pos.get(sym, 0)) for sym in set(want) | set(pos) if want.get(sym, 0) != pos.get(sym, 0)}
+            txt = "; ".join(f"{k}: ledger {a:+d} vs account {c:+d}" for k, (a, c) in sorted(diffs.items()))
+            if txt != rdb.get_state(s, "reconcile_last", ""):
+                rdb.set_state(s, "reconcile_last", txt)
+                if txt:
+                    rdb.journal(s, "reconcile", "MISMATCH " + txt[:900])
+                    self.alert("position mismatch: " + txt[:200], priority="high")
+                else:
+                    rdb.journal(s, "reconcile", "ledger and account agree")
+            n = self.broker.account_numbers()
+            rdb.set_state(s, "exec_mode", self.exec_mode())
+            rdb.set_state(s, "broker_nlv", round(n.nlv, 2) if n else 0)
+            rdb.set_state(s, "broker_cash", round(n.cash, 2) if n else 0)
+            rdb.set_state(s, "broker_account", self.cfg.account)
+            return {"diffs": diffs, "positions": pos}
 
     def _resolve_symbol(self, it: Item) -> str:
         if it.symbol:
@@ -292,6 +360,10 @@ class RumorEngine:
         return {"day": today, "day_start_nlv": float(rdb.get_state(s, "day_start_nlv", "0") or 0), "bets_today": int(rdb.get_state(s, "bets_today", "0") or 0)}
 
     def cash(self, s) -> float:
+        if self.is_live():
+            n = self.broker.account_numbers()
+            if n is not None and n.nlv > 0:
+                return float(n.cash)
         v = rdb.get_state(s, "cash", "")
         if v == "":
             rdb.set_state(s, "cash", self.cfg.paper_capital)
@@ -347,6 +419,10 @@ class RumorEngine:
         return res.notional, res.why
 
     def nlv(self, s, marks: Optional[dict[str, float]] = None) -> float:
+        if self.is_live():
+            n = self.broker.account_numbers()
+            if n is not None and n.nlv > 0:
+                return float(n.nlv)
         total = self.cash(s)
         for b in self.open_bets(s):
             px = (marks or {}).get(b.symbol) or b.last_mark or b.high_water or b.entry_price
@@ -364,7 +440,11 @@ class RumorEngine:
         qty = int(slot_cash // fill)
         if qty < 1:
             return None
-        fee_in = self.fees(qty, fill, sell=(side == "SHORT"))
+        done = self._execute(s, sig.symbol, "BUY" if side == "LONG" else "SELL", qty, fill, f"entry {sig.klass}")
+        if done is None:
+            sig.note = (sig.note + "; entry not filled").strip()[:400]
+            return None
+        qty, fill, fee_in, oids = done
         fee_out_est = self.fees(qty, fill, sell=(side == "LONG"))
         # target: +0.5% NET of all fees → price distance = target + (fees in+out)/notional
         tgt_dist = self.cfg.target_net_pct + (fee_in + fee_out_est) / (qty * fill)
@@ -375,7 +455,7 @@ class RumorEngine:
         b = rdb.Bet(signal_id=sig.id, symbol=sig.symbol, side=side, klass=sig.klass, quantity=qty, entry_time=datetime.utcnow(),
                     entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
                     strategy=(st.mode if multi else "intraday"), hold_until=until, stop_price=round(stop, 4), last_mark=round(fill, 4),
-                    dry=self.cfg.dry_run, note=f"{sig.source}: {sig.title[:140]}")
+                    dry=(self.exec_mode() != "live"), ibkr_order_ids=rdb.dumps(oids), note=f"{sig.source}: {sig.title[:140]}")
         if size_why:
             b.note = (b.note + f" | size: {size_why}")[:1000]
         s.add(b)
@@ -383,8 +463,9 @@ class RumorEngine:
         sig.traded = True
         s.flush()
         plan = f"hold to {until} close{', stop ' + format(stop, '.2f') if stop else ''} [{st.mode} {sig.klass}]" if multi else f"target {target:.2f} [{sig.klass}]"
-        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} {plan} (conf {sig.confidence:.2f}); {size_why or 'equal slot'}", b.id)
-        self.alert(f"{'paper ' if self.cfg.dry_run else ''}{side} {qty} {sig.symbol} @ {fill:.2f} → {plan}")
+        tag = "" if self.is_live() else "PAPER "
+        rdb.journal(s, "bet", f"{tag}{side} {qty} {sig.symbol} @ {fill:.2f} {plan} (conf {sig.confidence:.2f}); {size_why or 'equal slot'}", b.id)
+        self.alert(f"{tag.lower()}{side} {qty} {sig.symbol} @ {fill:.2f} → {plan}")
         if multi and self.cfg.rails.hedge_multiday:
             self._open_hedge(s, b, until)
         return b
@@ -400,29 +481,62 @@ class RumorEngine:
         notional = beta * b.quantity * b.entry_price
         if notional < r.hedge_min_notional:
             return None
+        side = "SHORT" if b.side == "LONG" else "LONG"
+        if self.is_live():
+            why = self.broker.block_reason(hs) or ("" if (side == "LONG" or r.allow_short) else "a short hedge leg needs rails.allow_short (borrow)")
+            if why:
+                rdb.journal(s, "hedge", f"hedge of bet {b.id} ({b.symbol}) NOT placed live: {why}; the bet carries market beta {beta:.2f}", b.id)
+                return None
         q = self.quotes.quote(hs)
         if not q.ok:
             return None
-        side = "SHORT" if b.side == "LONG" else "LONG"
         px = (q.bid if side == "SHORT" else q.ask) or q.mid
         fill = px * (1 - self.cfg.limit_slip_bp / 1e4) if side == "SHORT" else px * (1 + self.cfg.limit_slip_bp / 1e4)
         qty = int(notional // fill)
         if qty < 1:
             return None
-        fee = self.fees(qty, fill, sell=(side == "SHORT"))
+        done = self._execute(s, hs, "BUY" if side == "LONG" else "SELL", qty, fill, f"hedge of {b.symbol}")
+        if done is None:
+            rdb.journal(s, "hedge", f"hedge of bet {b.id} ({b.symbol}) not filled; the bet carries market beta {beta:.2f}", b.id)
+            return None
+        qty, fill, fee, oids = done
         h = rdb.Bet(signal_id=b.signal_id, symbol=hs, side=side, klass=b.klass, quantity=qty, entry_time=datetime.utcnow(), entry_price=round(fill, 4),
                     target_price=0.0, high_water=round(fill, 4), fees=fee, status="open", strategy="hedge", hold_until=until, stop_price=0.0,
-                    last_mark=round(fill, 4), dry=self.cfg.dry_run, hedge_of=b.id, note=f"β {beta:.2f} hedge of bet {b.id} ({b.symbol})")
+                    last_mark=round(fill, 4), dry=(self.exec_mode() != "live"), ibkr_order_ids=rdb.dumps(oids), hedge_of=b.id,
+                    note=f"β {beta:.2f} hedge of bet {b.id} ({b.symbol})")
         s.add(h)
         rdb.set_state(s, "cash", self.cash(s) - (qty * fill if side == "LONG" else -qty * fill) - fee)
         s.flush()
-        rdb.journal(s, "bet", f"{'PAPER ' if self.cfg.dry_run else ''}hedge {side} {qty} {hs} @ {fill:.2f} (β {beta:.2f} of {b.symbol} ${b.quantity * b.entry_price:,.0f})", h.id)
+        rdb.journal(s, "bet", f"{'' if self.is_live() else 'PAPER '}hedge {side} {qty} {hs} @ {fill:.2f} (β {beta:.2f} of {b.symbol} ${b.quantity * b.entry_price:,.0f})", h.id)
         return h
 
     def _exit(self, s, b: rdb.Bet, q: Q, reason: str) -> None:
         px = (q.bid if b.side == "LONG" else q.ask) or q.mid or b.entry_price
         fill = px * (1 - self.cfg.limit_slip_bp / 1e4) if b.side == "LONG" else px * (1 + self.cfg.limit_slip_bp / 1e4)
-        fee = self.fees(b.quantity, fill, sell=(b.side == "LONG"))
+        tries = self._exit_tries.get(b.id, 0)
+        if tries:                                                                  # an unfilled live exit widens the limit each pass (≤ 3 extra slips)
+            widen = self.cfg.limit_slip_bp * min(tries, 3) / 1e4
+            fill = fill * (1 - widen) if b.side == "LONG" else fill * (1 + widen)
+        done = self._execute(s, b.symbol, "SELL" if b.side == "LONG" else "BUY", b.quantity, fill, f"exit {reason}")
+        if done is None:
+            self._exit_tries[b.id] = tries + 1
+            b.note = (b.note + f" | exit {reason} unfilled x{tries + 1}")[:1000]
+            return
+        self._exit_tries.pop(b.id, None)
+        qty_done, fill, fee, oids = done
+        if qty_done < b.quantity:                                                  # live partial exit: book the filled part, the rest stays an open row
+            rest = rdb.Bet(signal_id=b.signal_id, symbol=b.symbol, side=b.side, klass=b.klass, quantity=b.quantity - qty_done, entry_time=b.entry_time,
+                           entry_price=b.entry_price, target_price=b.target_price, trail_armed=b.trail_armed, trail_stop=b.trail_stop, high_water=b.high_water,
+                           fees=0.0, status="open", strategy=b.strategy, hold_until=b.hold_until, stop_price=b.stop_price, last_mark=b.last_mark, dry=b.dry,
+                           hedge_of=b.hedge_of, note=(b.note + f" | remainder of bet {b.id} after a partial exit")[:1000])
+            s.add(rest)
+            rdb.journal(s, "exec", f"partial exit {qty_done} of {b.quantity} {b.symbol}; {rest.quantity} stay open as a new row", b.id)
+            b.quantity = qty_done
+        if oids:
+            try:
+                b.ibkr_order_ids = rdb.dumps(json.loads(b.ibkr_order_ids or "[]") + oids)
+            except Exception:
+                b.ibkr_order_ids = rdb.dumps(oids)
         gross = (fill - b.entry_price) * b.quantity if b.side == "LONG" else (b.entry_price - fill) * b.quantity
         b.exit_time, b.exit_price, b.exit_reason = datetime.utcnow(), round(fill, 4), reason
         b.fees = round(b.fees + fee, 4)
@@ -443,6 +557,10 @@ class RumorEngine:
         t = now_et()
         with rdb.rum_session() as s:
             day = self._day_state(s)
+            mode = self.exec_mode()
+            if rdb.get_state(s, "exec_mode", "") != mode:
+                rdb.set_state(s, "exec_mode", mode)
+                rdb.journal(s, "exec", f"execution mode: {mode}" + (f" on {self.cfg.account}" if mode != "paper" else ""))
             bets = self.open_bets(s)
             marks: dict[str, float] = {}
             for b in bets:

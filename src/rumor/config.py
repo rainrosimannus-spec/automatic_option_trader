@@ -39,6 +39,8 @@ class RumorConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4004                         # its own gateway when live (own IBKR user, like Scottish on 4003)
     client_id: int = 41
+    probe_client_id: int = 42                # scripts/rumor_probe.py — never 41 (that kicks the live process off the gateway)
+    fill_wait_secs: float = 20.0             # live: wait this long for a marketable limit before cancelling the remainder
     quotes_host: str = "127.0.0.1"
     quotes_port: int = 4002                  # read-only quotes from the options gateway (company's market data)
     quotes_client_id: int = 23               # 22 = Scottish quotes, 33/34 = probes
