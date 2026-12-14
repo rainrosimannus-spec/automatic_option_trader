@@ -16,7 +16,7 @@ class RumorRails(BaseModel):
     min_market_cap: float = 2e9
     min_avg_volume: float = 1e6              # shares — OR —
     min_avg_dollar_volume: float = 5e7       # $50M a day (a $600 stock trades fewer shares)
-    allow_short: bool = False                # dry run scores shorts on paper; live shorts need locate/borrow
+    allow_short: bool = False                # paper mirrors live (2026-12-14): shorts are skipped in dry run too unless this is on
     allow_overnight: bool = True             # Rain 2026-12-11: multi-day holds where the data earn (per-class strategies); False = intraday only
     max_hold_days: int = 10                  # cap on any strategy's hold
     # sizing (src/rumor/sizing.py, 2026-12-12): risk budget per bet instead of cash / slots
@@ -24,11 +24,12 @@ class RumorRails(BaseModel):
     risk_per_bet_pct: float = 0.01           # share of NLV at risk to the effective stop per bet
     max_notional_pct: float = 0.25           # hard cap per bet, share of NLV
     vol_stop_mult: float = 2.0               # effective stop ≥ this × daily σ × √hold_days
+    max_stop_pct: float = 0.12               # the effective stop is EXECUTED (2026-12-14), capped here (never below the strategy's own stop)
     edge_ref_bp: float = 100.0               # edge_bp × confidence at which the budget is 1.0× (clamped 0.5–1.5×)
     dd_throttle_pct: float = 0.05            # drawdown from NLV peak beyond which new bets are sized ×0.5
     dd_throttle_hard_pct: float = 0.10       # … ×0.25
     # beta hedge on multi-day holds (paper leg; live = a short in the hedge ETF)
-    hedge_multiday: bool = True
+    hedge_multiday: bool = False             # 2026-12-14 off: SPY shares are not placeable live (PRIIPs), so paper mirrors live
     hedge_symbol: str = "SPY"
     hedge_min_notional: float = 300.0        # below this the hedge leg is skipped (commission floor)
 
@@ -56,6 +57,8 @@ class RumorConfig(BaseModel):
     classify_with_llm: bool = True
     max_llm_items_per_poll: int = 25
     signal_max_age_min: int = 90             # a signal older than this is not traded (its move is done)
+    conflict_window_h: int = 72              # a fresh ≥0.6 signal on the same name in the OPPOSITE direction blocks a bet (ADBE 12-10/11)
+    earnings_needs_surprise: bool = True     # a headline earnings_beat/miss trades alone only with a same-name SUE record (NKE preview 12-11)
     # execution
     entry_start_et: str = "04:00"
     entry_end_et: str = "15:30"
@@ -64,6 +67,10 @@ class RumorConfig(BaseModel):
     target_net_pct: float = 0.005            # Rain: +0.5% after all fees
     trail_pct: float = 0.003                 # trailing stop-limit distance once the target is touched
     limit_slip_bp: float = 10.0              # marketable limit = quote ± 10 bp
+    quote_max_spread_bp: float = 40.0        # wider bid/ask is dropped from the quote (marks fall back to the last trade)
+    quote_max_dev_pct: float = 0.015         # in RTH a bid/ask mid further than this from the last trade is stale → dropped (INCY/BKR/NVDA phantom stops)
+    stop_confirm_passes: int = 2             # a stop/disaster exit needs this many consecutive passes …
+    stop_confirm_secs: float = 20.0          # … spanning at least this long before it fires
     commission_per_share: float = 0.005      # IBKR fixed; min 1.00, max 1% of trade value
     commission_min: float = 1.0
     sec_fee_rate: float = 0.0000206          # Section 31 on sells: $20.60/million (SEC advisory 2026-2, from 2026-04-04)

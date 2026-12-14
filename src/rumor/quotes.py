@@ -27,6 +27,30 @@ def _num(v) -> Optional[float]:
         return None
 
 
+def in_rth(now: Optional[datetime] = None) -> bool:
+    """09:30–16:00 ET on a weekday (no holiday calendar: a holiday only means the stricter RTH check runs on a closed market)."""
+    import pytz
+    t = now or datetime.now(pytz.timezone("US/Eastern"))
+    if t.tzinfo is None:
+        t = pytz.utc.localize(t).astimezone(pytz.timezone("US/Eastern"))
+    return t.weekday() < 5 and (9, 30) <= (t.hour, t.minute) < (16, 0)
+
+
+def sanitize_quote(bid: Optional[float], ask: Optional[float], last: Optional[float], max_spread_bp: float = 40.0,
+                   max_dev_pct: float = 0.015, rth: bool = True) -> tuple[Optional[float], Optional[float]]:
+    """Drop a bid/ask that cannot be a live two-sided market: crossed, wider than max_spread_bp, or (in RTH, when a last trade is
+    known) a mid further than max_dev_pct from the last trade. 2026-12-14: FMP's aftermarket bid/ask lingers from the pre-market
+    into the first RTH minutes and printed stops 5–9% outside the day's range (INCY 127.85 on a 118 high, BKR 43.66 on a 44.55 low)."""
+    if not bid or not ask or bid <= 0 or ask <= 0 or ask < bid:
+        return None, None
+    mid = (bid + ask) / 2
+    if (ask - bid) / mid * 1e4 > max_spread_bp:
+        return None, None
+    if rth and last and last > 0 and abs(mid - last) / last > max_dev_pct:
+        return None, None
+    return bid, ask
+
+
 @dataclass
 class Q:
     bid: Optional[float] = None
@@ -140,16 +164,18 @@ class Quotes:
             key = (get_settings().raw.get("fmp", {}) or {}).get("api_key", "")
             r = requests.get("https://financialmodelingprep.com/stable/aftermarket-quote", params={"symbol": symbol, "apikey": key}, timeout=6)
             rows = r.json() if r.status_code == 200 else []
+            bid = ask = vol = None
             if rows:
                 q = rows[0]
-                bid, ask = _num(q.get("bidPrice")), _num(q.get("askPrice"))
-                if bid and ask:
-                    return Q(bid, ask, None, _num(q.get("volume")), "fmp_after")
+                bid, ask, vol = _num(q.get("bidPrice")), _num(q.get("askPrice")), _num(q.get("volume"))
+            # the last trade is read every time: it is the mark, and the bid/ask is only kept when it agrees with it
             r = requests.get("https://financialmodelingprep.com/stable/quote-short", params={"symbol": symbol, "apikey": key}, timeout=6)
             rows = r.json() if r.status_code == 200 else []
-            if rows:
-                px = _num(rows[0].get("price"))
-                return Q(None, None, px, _num(rows[0].get("volume")), "fmp")
+            px = _num(rows[0].get("price")) if rows else None
+            vol = vol or (_num(rows[0].get("volume")) if rows else None)
+            bid, ask = sanitize_quote(bid, ask, px, self.cfg.quote_max_spread_bp, self.cfg.quote_max_dev_pct, rth=in_rth())
+            if (bid and ask) or px:
+                return Q(bid, ask, px, vol, "fmp_after" if bid else "fmp")
         except Exception as e:
             log.debug("rumor_fmp_quote_failed", symbol=symbol, error=str(e)[:120])
         return Q()

@@ -62,6 +62,7 @@ class RumorEngine:
         self.llm = llm_client
         self.broker = broker                        # src.rumor.broker.RumorBroker or None (paper)
         self._exit_tries: dict[int, int] = {}       # bet id → unfilled live exit attempts (limit widens each try)
+        self._stop_hits: dict[int, tuple[int, float]] = {}   # bet id → (consecutive passes with the stop touched, monotonic first hit)
         self._seen: dict[str, float] = {}           # dedupe_key → ts
         self._stats: dict[str, dict] = {}
         self._stats_at = 0.0
@@ -299,7 +300,7 @@ class RumorEngine:
         """Signals whose class has an ACTIVE strategy: 'open' strategies on their trade day inside the opening window, 'now'
         strategies while fresh. Ranked by the strategy's expected edge × confidence."""
         t = t or now_et()
-        now = datetime.utcnow()
+        now = t.astimezone(pytz.utc).replace(tzinfo=None) if t.tzinfo else datetime.utcnow()   # the session clock, so tests are deterministic
         table = self.strategies(s)
         active = {k for k, st in table.items() if st.active}
         if not active:
@@ -318,11 +319,47 @@ class RumorEngine:
                 cutoff = now - timedelta(minutes=MAX_AGE_MIN.get(r.klass, self.cfg.signal_max_age_min))
                 if r.seen_at < cutoff or (r.published_at is not None and r.published_at < cutoff):
                     continue
-            if st.side_for(r.direction) == "SHORT" and not (self.cfg.dry_run or self.cfg.rails.allow_short):
+            if st.side_for(r.direction) == "SHORT" and not self.cfg.rails.allow_short:
+                continue                                                       # paper mirrors live: no shorts without borrow
+            why = self._blocked(s, r, now)
+            if why:
+                if why not in (r.note or ""):
+                    r.note = ((r.note or "") + f"; skipped: {why}").strip("; ")[:400]
                 continue
             out.append((r, st))
         out.sort(key=lambda rs: -(rs[1].edge_bp * rs[0].confidence))
         return out
+
+    def _blocked(self, s, r: rdb.Signal, now: datetime) -> str:
+        """Signal-quality gates (2026-12-14): a fresh opposite-direction signal on the same name, or a headline earnings beat/miss
+        with no earnings-surprise record behind it (previews and recaps read as results)."""
+        cfg = self.cfg
+        if cfg.conflict_window_h > 0:
+            lo = now - timedelta(hours=cfg.conflict_window_h)
+            c = s.scalars(select(rdb.Signal).where(rdb.Signal.symbol == r.symbol, rdb.Signal.direction == -r.direction, rdb.Signal.id != r.id,
+                                                   rdb.Signal.in_universe.is_(True), rdb.Signal.is_new.is_(True), rdb.Signal.confidence >= 0.6,
+                                                   rdb.Signal.seen_at >= lo)).first()
+            if c is not None:
+                return f"conflicting {c.klass} signal #{c.id} {c.seen_at:%m-%d %H:%M}"
+        if cfg.earnings_needs_surprise and r.klass in ("earnings_beat", "earnings_miss") and not r.source.startswith("earnings_sue"):
+            want = "earnings_sue_pos" if r.klass == "earnings_beat" else "earnings_sue_neg"
+            lo = now - timedelta(hours=72)
+            c = s.scalars(select(rdb.Signal).where(rdb.Signal.symbol == r.symbol, rdb.Signal.klass == want, rdb.Signal.seen_at >= lo)).first()
+            if c is None:
+                return "headline earnings result without a surprise record"
+        return ""
+
+    def _stop_confirmed(self, b: rdb.Bet, px: float, what: str) -> bool:
+        """A stop/disaster level touched on one pass is not an exit: it must hold for stop_confirm_passes consecutive passes spanning
+        stop_confirm_secs (a single stale quote printed three exits outside the day's range on 12-10/12-14)."""
+        n, t0 = self._stop_hits.get(b.id, (0, time.monotonic()))
+        n += 1
+        self._stop_hits[b.id] = (n, t0)
+        if n >= max(1, self.cfg.stop_confirm_passes) and time.monotonic() - t0 >= self.cfg.stop_confirm_secs:
+            return True
+        if n == 1:
+            b.note = (b.note + f" | {what} level touched at {px:.2f}, awaiting confirmation")[:1000]
+        return False
 
     # ── 3. session clock ─────────────────────────────────────────────
     def in_entry_window(self, t: Optional[datetime] = None) -> bool:
@@ -405,18 +442,20 @@ class RumorEngine:
             peak = nlv
         return max(0.0, 1.0 - nlv / peak) if peak > 0 else 0.0
 
-    def bet_notional(self, s, sig: rdb.Signal, st: Strategy, nlv: float, slots: int) -> tuple[float, str]:
+    def bet_notional(self, s, sig: rdb.Signal, st: Strategy, nlv: float, slots: int) -> tuple[float, str, float]:
+        """→ (notional, why, effective stop pct). The effective stop (max of the strategy stop and vol_stop_mult·σ·√hold, capped at
+        rails.max_stop_pct) is the one EXECUTED on a multi-day bet, so the risk budget and the stop are the same number."""
         r = self.cfg.rails
         cash = max(0.0, self.cash(s))
         if r.sizing_mode != "vol":
-            return equal_slot(cash, slots), f"equal slot: cash ${cash:,.0f} / {slots}"
+            return equal_slot(cash, slots), f"equal slot: cash ${cash:,.0f} / {slots}", st.stop_pct
         risk = vol_beta(sig.symbol, r.hedge_symbol)
         edge = st.edge_bp if st.edge_bp > 0 else max(0.0, expected_edge_bp(sig.klass, 1.0, self.stats(s), 0.0))
         stop = st.stop_pct if st.hold_days > 0 else r.disaster_stop_pct
         res = size_notional(nlv=nlv, cash=cash, sigma=float(risk.get("sigma", 0.025)), hold_days=st.hold_days, stop_pct=stop, edge_bp=edge, confidence=sig.confidence,
                             risk_per_bet_pct=r.risk_per_bet_pct, max_notional_pct=r.max_notional_pct, vol_stop_mult=r.vol_stop_mult, edge_ref_bp=r.edge_ref_bp,
-                            dd_pct=self.drawdown(s, nlv), dd_soft=r.dd_throttle_pct, dd_hard=r.dd_throttle_hard_pct)
-        return res.notional, res.why
+                            dd_pct=self.drawdown(s, nlv), dd_soft=r.dd_throttle_pct, dd_hard=r.dd_throttle_hard_pct, stop_cap=r.max_stop_pct)
+        return res.notional, res.why, res.eff_stop
 
     def nlv(self, s, marks: Optional[dict[str, float]] = None) -> float:
         if self.is_live():
@@ -431,7 +470,7 @@ class RumorEngine:
         return total
 
     # ── 5. execute (paper) ──────────────────────────────────────────────
-    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float, st: Optional[Strategy] = None, size_why: str = "") -> Optional[rdb.Bet]:
+    def _enter(self, s, sig: rdb.Signal, q: Q, slot_cash: float, st: Optional[Strategy] = None, size_why: str = "", stop_pct: float = 0.0) -> Optional[rdb.Bet]:
         st = st or Strategy(sig.klass, "with", "now", 0, self.cfg.rails.disaster_stop_pct)
         side = st.side_for(sig.direction)
         px = (q.ask if side == "LONG" else q.bid) or q.mid
@@ -452,7 +491,8 @@ class RumorEngine:
         target = fill * (1 + tgt_dist) if side == "LONG" else fill * (1 - tgt_dist)
         multi = st.hold_days > 0
         until = hold_until(trade_day(sig.seen_at) if st.entry == "open" else now_et().date(), st.hold_days).isoformat() if multi else None
-        stop = (fill * (1 - st.stop_pct) if side == "LONG" else fill * (1 + st.stop_pct)) if (multi and st.stop_pct > 0) else 0.0
+        sp = max(stop_pct or 0.0, st.stop_pct)                                  # the sized stop, never tighter than the strategy's own
+        stop = (fill * (1 - sp) if side == "LONG" else fill * (1 + sp)) if (multi and sp > 0) else 0.0
         b = rdb.Bet(signal_id=sig.id, symbol=sig.symbol, side=side, klass=sig.klass, quantity=qty, entry_time=datetime.utcnow(),
                     entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
                     strategy=(st.mode if multi else "intraday"), hold_until=until, stop_price=round(stop, 4), last_mark=round(fill, 4),
@@ -579,7 +619,9 @@ class RumorEngine:
                     if b.hold_until and exit_due(t, datetime.strptime(b.hold_until, "%Y-%m-%d").date()):
                         reason = "hold_end"
                     elif b.stop_price and ((b.side == "LONG" and favourable <= b.stop_price) or (b.side == "SHORT" and favourable >= b.stop_price)):
-                        reason = "stop"
+                        reason = "stop" if self._stop_confirmed(b, favourable, "stop") else ""
+                    else:
+                        self._stop_hits.pop(b.id, None)
                     if reason:
                         self._exit(s, b, q, reason)
                         out["exits"] += 1
@@ -608,7 +650,9 @@ class RumorEngine:
                 if not reason and ds > 0:
                     adverse = _bp(favourable, b.entry_price) * (1 if b.side == "LONG" else -1)
                     if adverse <= -ds * 1e4:
-                        reason = "disaster"
+                        reason = "disaster" if self._stop_confirmed(b, favourable, "disaster") else ""
+                    else:
+                        self._stop_hits.pop(b.id, None)
                 if reason:
                     self._exit(s, b, q, reason)
                     out["exits"] += 1
@@ -665,11 +709,11 @@ class RumorEngine:
                         if edge <= 0:
                             sig.note = (sig.note + f"; skipped: edge {edge:.0f} bp ≤ 0").strip()[:400]
                             continue
-                    slot_cash, size_why = self.bet_notional(s, sig, st, nlv, slots)
+                    slot_cash, size_why, eff_stop = self.bet_notional(s, sig, st, nlv, slots)
                     if slot_cash < 200:
                         sig.note = (sig.note + f"; skipped: size ${slot_cash:,.0f} too small").strip()[:400]
                         continue
-                    b = self._enter(s, sig, q, slot_cash, st, size_why)
+                    b = self._enter(s, sig, q, slot_cash, st, size_why, stop_pct=eff_stop if st.hold_days > 0 else 0.0)
                     if b is not None:
                         out["entries"] += 1
                         slots -= 1

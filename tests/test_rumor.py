@@ -221,11 +221,13 @@ def test_paper_entry_target_trail_and_eod(fresh_db, monkeypatch):
 def test_disaster_stop_and_daily_halt(fresh_db, monkeypatch):
     import src.rumor.trader as tr
     eng = _engine()
+    eng.cfg.stop_confirm_secs = 0.0                                               # 2 passes, no wall-clock wait in the test
     monkeypatch.setattr(tr, "now_et", lambda: datetime(2026, 12, 9, 10, 0, tzinfo=tr.ET))
     _seed_signal(eng, price=50.0)
     eng.quotes.set("ACME", 50.14, 50.16)
     assert eng.manage()["entries"] == 1
     eng.quotes.set("ACME", 48.0, 48.02)                                           # −4% → disaster stop (−2%)
+    assert eng.manage()["exits"] == 0                                             # first touch only records it (2026-12-14 confirmation)
     out = eng.manage()
     assert out["exits"] == 1
     with rdb.rum_session() as s:
@@ -237,6 +239,7 @@ def test_disaster_stop_and_daily_halt(fresh_db, monkeypatch):
     eng.quotes.set("BETA", 20.06, 20.07)
     assert eng.manage()["entries"] == 1
     eng.quotes.set("BETA", 19.0, 19.02)                                           # another −5% → halt reached
+    assert eng.manage()["exits"] == 0
     out = eng.manage()
     assert out["exits"] == 1 and out["halt"].startswith("daily loss halt")
     _seed_signal(eng, sym="GAMA", price=30.0)
@@ -487,6 +490,7 @@ def test_multiday_bet_lifecycle_and_eod_keeps_it(fresh_db, monkeypatch):
     from datetime import date, datetime
     import src.rumor.trader as tr
     eng = _engine(RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 3, "min_market_cap": 1e9}), intraday_all=False)
+    eng.cfg.stop_confirm_secs = 0.0                                                    # 2 passes, no wall-clock wait
     with rdb.rum_session() as s:
         s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 22, 0), published_at=datetime(2026, 12, 10, 21, 30), source="dod", symbol="LMT", klass="gov_contract", direction=1, confidence=0.8, in_universe=True, dedupe_key="a"))
         s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 23, 0), published_at=datetime(2026, 12, 10, 23, 0), source="finra", symbol="XYZ", klass="short_pressure", direction=-1, confidence=0.7, in_universe=True, dedupe_key="b"))
@@ -503,15 +507,16 @@ def test_multiday_bet_lifecycle_and_eod_keeps_it(fresh_db, monkeypatch):
         bets = {b.symbol: b for b in eng.open_bets(s)}
         assert set(bets) == {"LMT", "XYZ"}                                             # takeover has no strategy → scored only
         assert bets["XYZ"].side == "LONG" and bets["XYZ"].strategy == "fade" and bets["LMT"].strategy == "with"
-        assert bets["LMT"].hold_until == "2026-12-17" and abs(bets["LMT"].stop_price - bets["LMT"].entry_price * 0.95) < 0.01
+        # 2026-12-14: the EXECUTED stop is the sized one — max(5% strategy, 2 × σ 2.5% (fallback) × √5 = 11.2%)
+        assert bets["LMT"].hold_until == "2026-12-17" and abs(bets["LMT"].stop_price - bets["LMT"].entry_price * (1 - 2 * 0.025 * 5 ** 0.5)) < 0.01
     assert eng.flatten_all("eod") == 0                                                 # the close keeps multi-day bets
     clock["t"] = tr.ET.localize(datetime(2026, 12, 15, 15, 56))
     eng.manage()
     with rdb.rum_session() as s:
         assert len(eng.open_bets(s)) == 2                                              # day 3: still held
-    eng.quotes.set("XYZ", 47.3, 47.4, 47.35)                                           # −5.3%: stop
+    eng.quotes.set("XYZ", 43.8, 43.9, 43.85)                                           # −12%: through the 11.2% sized stop
     clock["t"] = tr.ET.localize(datetime(2026, 12, 16, 11, 0))
-    eng.manage()
+    eng.manage(); eng.manage()                                                         # touched, then confirmed
     clock["t"] = tr.ET.localize(datetime(2026, 12, 17, 15, 51))
     eng.quotes.set("LMT", 102.9, 103.1, 103.0)
     eng.manage()
@@ -524,6 +529,8 @@ def test_multiday_bet_lifecycle_and_eod_keeps_it(fresh_db, monkeypatch):
     with rdb.rum_session() as s:
         for i, sym in enumerate(["E1", "E2", "E3", "E4", "E5"]):
             s.add(rdb.Signal(seen_at=datetime(2026, 12, 17, 22, 0), source="fmp", symbol=sym, klass="earnings_beat", direction=1, confidence=0.65, in_universe=True, dedupe_key=f"e{i}"))
+            # 2026-12-14: a headline beat trades alone only with a same-name earnings-surprise record
+            s.add(rdb.Signal(seen_at=datetime(2026, 12, 17, 21, 50), source="earnings_sue", symbol=sym, klass="earnings_sue_pos", direction=1, confidence=0.6, in_universe=True, dedupe_key=f"s{i}"))
             eng.quotes.set(sym, 30.0, 30.02, 30.01)
     clock["t"] = tr.ET.localize(datetime(2026, 12, 18, 9, 35))
     eng.manage()

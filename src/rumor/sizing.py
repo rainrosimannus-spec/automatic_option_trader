@@ -30,12 +30,14 @@ def dd_throttle(dd_pct: float, soft: float, hard: float) -> float:
 
 def size_notional(*, nlv: float, cash: float, sigma: float, hold_days: int, stop_pct: float, edge_bp: float, confidence: float,
                   risk_per_bet_pct: float, max_notional_pct: float, vol_stop_mult: float, edge_ref_bp: float,
-                  dd_pct: float = 0.0, dd_soft: float = 0.05, dd_hard: float = 0.10) -> SizeResult:
+                  dd_pct: float = 0.0, dd_soft: float = 0.05, dd_hard: float = 0.10, stop_cap: float = 0.0) -> SizeResult:
     nlv = max(0.0, nlv)
     cash = max(0.0, cash)
     horizon = max(1, hold_days)
     vol_stop = vol_stop_mult * max(0.0, sigma) * math.sqrt(horizon)
     eff_stop = max(stop_pct or 0.0, vol_stop, 0.01)
+    if stop_cap > 0:
+        eff_stop = min(eff_stop, max(stop_cap, stop_pct or 0.0))             # capped, never below the strategy's own stop
     base = nlv * risk_per_bet_pct / eff_stop
     edge_mult = 1.0
     if edge_ref_bp > 0:

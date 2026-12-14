@@ -67,6 +67,11 @@ class Verdict:
     reason: str = ""
 
 
+# 2026-12-14: "Will Nike (NKE) Beat Estimates Again in Its Next Earnings Report?" was traded as a beat
+_PREVIEW = re.compile(r"^\s*(will|can|could|should|would|might|is|are|does|do)\b|\?\s*$"
+                      r"|\b(expected to|likely to|poised to|set to|on track to|next earnings|earnings preview|what to expect|ahead of (its |the )?(q[1-4]|earnings|results))\b", re.I)
+
+
 def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = None) -> Verdict:
     extra = extra or {}
     if isinstance(extra.get("verdict"), Verdict):
@@ -102,6 +107,8 @@ def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = 
             if best is None or v.confidence > best.confidence:
                 best = v
     if best is not None:
+        if best.klass in ("earnings_beat", "earnings_miss") and _PREVIEW.search(title):
+            return Verdict("other", 0, 0.2, False, "rules", f"earnings preview, not a result ({best.klass} wording)")
         # rumour-flavoured wording is weaker evidence than a definitive statement
         if re.search(r"\b(report(ed|edly|s)?|sources|people familiar|rumou?r|could|may|mulls|weighs|considers)\b", title, re.I) and best.klass == "takeover":
             best.confidence = min(best.confidence, 0.6)

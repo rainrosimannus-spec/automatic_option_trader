@@ -55,7 +55,10 @@ def test_engine_emits_stacked_signal_once(fresh_db, monkeypatch):
     r = eng.poll([Item("fmp_pr", "ACME", "Acme agrees to acquire Beta for $45 per share in cash (NYSE: ACME) update", published_at=datetime.utcnow())])
     assert r["stacked"] == 0                                                                                 # same class set: no second stack
     with rdb.rum_session() as s:
-        assert [c.klass for c, _st in eng.candidates(s, tr.ET.localize(datetime(2026, 12, 14, 9, 35)))].count("stacked") == 1    # the seed strategy trades it
+        from datetime import time as dtime
+        from src.rumor.strategies import trade_day
+        t_open = tr.ET.localize(datetime.combine(trade_day(datetime.utcnow()), dtime(9, 35)))                  # the signal's trade day, whatever the wall clock
+        assert [c.klass for c, _st in eng.candidates(s, t_open)].count("stacked") == 1    # the seed strategy trades it
 
 
 def test_bh_and_holdout():
