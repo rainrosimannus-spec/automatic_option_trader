@@ -132,8 +132,15 @@ def _norm_flex_date(date_str: str) -> str:
     return date_str[:10]
 
 
-def parse_deposits_from_flex(xml_content: str, include_withdrawals: bool = False) -> List[Dict]:
+def parse_deposits_from_flex(xml_content: str, include_withdrawals: bool = False, account_id: str | None = None) -> List[Dict]:
     """Parse cash-flow rows from Flex XML.
+
+    account_id (2026-12-14, Rain): a login's Flex statement carries EVERY account under it — the
+    options login's statement showed the 10,000 EUR wired straight into the Scottish Looser
+    partition (U30639906, 2026-12-09) and the sync tagged it as an options deposit (Total Invested
+    220k → 230k, return ~4.5 pp too low). When account_id is given, a row whose own accountId
+    (or its parent FlexStatement's) names a different account is dropped. Rows with no account
+    attribute anywhere are kept (older query layouts).
 
     Deposits/withdrawals appear in Flex statements EITHER as dedicated
     <DepositWithdrawal> elements OR — depending on how the Flex query is built — as
@@ -152,9 +159,11 @@ def parse_deposits_from_flex(xml_content: str, include_withdrawals: bool = False
     rows = []
     seen = set()  # dedupe key — transactionID when present, else (date, amount, currency)
 
-    def _add(amount: float, currency: str, date_str: str, notes: str, txid: str = ""):
+    def _add(amount: float, currency: str, date_str: str, notes: str, txid: str = "", row_account: str = ""):
         if amount == 0:
             return
+        if account_id and row_account and row_account != account_id:
+            return                                   # another account under the same login
         if amount < 0 and not include_withdrawals:
             return
         date_str = _norm_flex_date(date_str)
@@ -176,35 +185,42 @@ def parse_deposits_from_flex(xml_content: str, include_withdrawals: bool = False
             "transaction_id": txid or "",
         })
 
-    # Form 1: dedicated DepositWithdrawal elements.
-    for dw in root.iter("DepositWithdrawal"):
-        amount = float(dw.get("amount", 0) or 0)
-        currency = dw.get("currency", "USD")
-        date_str = dw.get("reportDate") or dw.get("settleDate") or dw.get("date") or ""
-        default_note = "deposit" if amount > 0 else "withdrawal"
-        notes = dw.get("description") or dw.get("type") or default_note
-        _add(amount, currency, date_str, notes, dw.get("transactionID") or "")
+    # Each FlexStatement is one account; rows usually repeat accountId themselves, the statement
+    # attribute is the fallback. A statement without the wrapper (synthetic/legacy) scans the root.
+    statements = list(root.iter("FlexStatement")) or [root]
 
-    # Form 2: CashTransaction rows whose type is the deposits/withdrawals category. Other
-    # CashTransaction types (dividends, interest, fees, withholding) are NOT capital flows and
-    # are skipped.
-    for ct in root.iter("CashTransaction"):
-        ctype = (ct.get("type") or "")
-        low = ctype.lower()
-        if "deposit" not in low and "withdrawal" not in low:
-            continue
-        amount = float(ct.get("amount", 0) or 0)
-        currency = ct.get("currency", "USD")
-        date_str = (
-            ct.get("settleDate")
-            or ct.get("reportDate")
-            or ct.get("dateTime")
-            or ct.get("date")
-            or ""
-        )
-        default_note = "deposit" if amount > 0 else "withdrawal"
-        notes = ct.get("description") or ctype or default_note
-        _add(amount, currency, date_str, notes, ct.get("transactionID") or "")
+    for st in statements:
+        st_account = st.get("accountId") or ""
+
+        # Form 1: dedicated DepositWithdrawal elements.
+        for dw in st.iter("DepositWithdrawal"):
+            amount = float(dw.get("amount", 0) or 0)
+            currency = dw.get("currency", "USD")
+            date_str = dw.get("reportDate") or dw.get("settleDate") or dw.get("date") or ""
+            default_note = "deposit" if amount > 0 else "withdrawal"
+            notes = dw.get("description") or dw.get("type") or default_note
+            _add(amount, currency, date_str, notes, dw.get("transactionID") or "", dw.get("accountId") or st_account)
+
+        # Form 2: CashTransaction rows whose type is the deposits/withdrawals category. Other
+        # CashTransaction types (dividends, interest, fees, withholding) are NOT capital flows and
+        # are skipped.
+        for ct in st.iter("CashTransaction"):
+            ctype = (ct.get("type") or "")
+            low = ctype.lower()
+            if "deposit" not in low and "withdrawal" not in low:
+                continue
+            amount = float(ct.get("amount", 0) or 0)
+            currency = ct.get("currency", "USD")
+            date_str = (
+                ct.get("settleDate")
+                or ct.get("reportDate")
+                or ct.get("dateTime")
+                or ct.get("date")
+                or ""
+            )
+            default_note = "deposit" if amount > 0 else "withdrawal"
+            notes = ct.get("description") or ctype or default_note
+            _add(amount, currency, date_str, notes, ct.get("transactionID") or "", ct.get("accountId") or st_account)
 
     log.info("flex_cashflows_parsed", count=len(rows), include_withdrawals=include_withdrawals)
     return rows
@@ -274,7 +290,7 @@ def sync_injections_from_ibkr(
         )
 
     xml_content = fetch_flex_statement(flex_token, flex_query_id)
-    deposits = parse_deposits_from_flex(xml_content, include_withdrawals=include_withdrawals)
+    deposits = parse_deposits_from_flex(xml_content, include_withdrawals=include_withdrawals, account_id=account_id)
     return _upsert_injections(deposits, account_id)
 
 

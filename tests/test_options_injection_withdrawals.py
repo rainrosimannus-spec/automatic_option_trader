@@ -42,3 +42,24 @@ def test_pass_through_nets_to_zero_with_withdrawals():
 def test_deposits_only_would_overstate():
     rows = ci.parse_deposits_from_flex(_XML, include_withdrawals=False)
     assert [r["amount_original"] for r in rows] == [10000.0]
+
+
+def test_rows_of_another_account_under_the_same_login_are_dropped():
+    """2026-12-14 (Rain): the options login's Flex statement carried the 10,000 EUR wired straight into the
+    Scottish partition; the sync tagged it as an options deposit (Total Invested 220k -> 230k)."""
+    from src.portfolio.capital_injections import parse_deposits_from_flex
+    xml = """<FlexQueryResponse><FlexStatements>
+<FlexStatement accountId="U111"><CashTransactions>
+<CashTransaction accountId="U111" type="Deposits/Withdrawals" currency="EUR" amount="100000" settleDate="20260625" description="WIRE" transactionID="10"/>
+</CashTransactions></FlexStatement>
+<FlexStatement accountId="U999"><CashTransactions>
+<CashTransaction accountId="U999" type="Deposits/Withdrawals" currency="EUR" amount="10000" settleDate="20261209" description="WIRE" transactionID="11"/>
+<CashTransaction type="Deposits/Withdrawals" currency="EUR" amount="5000" settleDate="20261210" description="WIRE no row account" transactionID="12"/>
+</CashTransactions></FlexStatement>
+</FlexStatements></FlexQueryResponse>"""
+    mine = parse_deposits_from_flex(xml, include_withdrawals=True, account_id="U111")
+    assert [r["transaction_id"] for r in mine] == ["10"]                       # the sub-account's rows (own or statement-level id) are dropped
+    theirs = parse_deposits_from_flex(xml, include_withdrawals=True, account_id="U999")
+    assert [r["transaction_id"] for r in theirs] == ["11", "12"]
+    everything = parse_deposits_from_flex(xml, include_withdrawals=True)         # no account filter = the old behaviour
+    assert len(everything) == 3
