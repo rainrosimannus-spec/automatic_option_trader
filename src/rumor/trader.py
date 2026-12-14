@@ -426,7 +426,8 @@ class RumorEngine:
         total = self.cash(s)
         for b in self.open_bets(s):
             px = (marks or {}).get(b.symbol) or b.last_mark or b.high_water or b.entry_price
-            total += b.quantity * px if b.side == "LONG" else b.quantity * (2 * b.entry_price - px)
+            # a short's sale proceeds were credited to cash at entry, so the open leg is a liability: subtract what it costs to cover
+            total += b.quantity * px if b.side == "LONG" else -b.quantity * px
         return total
 
     # ── 5. execute (paper) ──────────────────────────────────────────────

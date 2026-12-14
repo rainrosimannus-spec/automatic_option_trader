@@ -247,3 +247,19 @@ def test_broker_module_isolation_and_main_wiring():
     assert "RumorBroker(cfg)" in main and "broker=broker" in main and "exec_health" in main and "broker.disconnect()" in main
     assert "refusing to start live" in main                                 # live without an account id never starts
     assert pathlib.Path("scripts/rumor_probe.py").exists()
+
+
+def test_paper_nlv_marks_a_short_leg_as_a_liability(fresh_db):
+    """A short's proceeds are credited to cash at entry, so NLV = cash + longs − cost to cover. The old 2·entry − mark formula
+    counted each short leg ~2× its notional too high (the 12-10 27k spike and the 12-14 SPY hedge legs at 13.7k)."""
+    e, q = _eng(None, True, allow_short=True)
+    with rdb.rum_session() as s:
+        sig = _sig(s, "ACME", direction=-1)
+        b = e._enter(s, sig, q.quote("ACME"), 5000.0)
+        assert b is not None and b.side == "SHORT"
+        cash = e.cash(s)
+        assert cash > 10000.0                                               # proceeds credited
+        # unchanged mark → NLV is the start capital less the entry fee, not start + notional
+        assert abs(e.nlv(s, {"ACME": b.entry_price}) - (10000.0 - b.fees)) < 0.01
+        # the price falls 1% → the short gains 1% of its notional
+        assert abs(e.nlv(s, {"ACME": b.entry_price * 0.99}) - (10000.0 - b.fees + 0.01 * b.quantity * b.entry_price)) < 0.01
