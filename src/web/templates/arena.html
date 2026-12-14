@@ -12,7 +12,7 @@
       <h1 class="text-2xl font-bold">🏁 Arena</h1>
       <div class="text-xs text-gray-400">
         {% if started %}Scoring since {{ start }} · {{ cfg.contestants|length }} contestants · stake {{ usd(cfg.stake) }} each
-        {% else %}<span class="text-amber-300">Testing period — scoring starts {{ start }} ({{ days_to_start }} days)</span> · stake {{ usd(cfg.stake) }} each{% endif %}
+        {% else %}<span class="text-amber-300">Testing period — scoring starts {{ start }} ({{ days_to_start }} days)</span> · stake {{ usd(cfg.stake) }} each{% endif %} · all figures USD{% if cfg.scottish_currency != "USD" or cfg.rumor_currency != "USD" %} ({% if cfg.scottish_currency != "USD" %}Scottish read in {{ cfg.scottish_currency }}{% endif %}{% if cfg.rumor_currency != "USD" %}{% if cfg.scottish_currency != "USD" %}, {% endif %}Rumor read in {{ cfg.rumor_currency }}{% endif %}, converted at IBKR's hourly rate){% endif %}
         · {{ n_snapshots }} daily points
       </div>
     </div>

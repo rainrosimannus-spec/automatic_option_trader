@@ -91,11 +91,17 @@ def test_sources_read_external_sqlite_read_only(tmp_path):
         con.executemany(f"insert into {table} (ts, nlv) values (?, ?)", [("2026-12-11 10:00", 9_900.0), ("2026-12-11 13:00", 10_050.0)])
         con.commit(); con.close()
     cfg = ArenaConfig(scottish_db_path=str(tmp_path / "scot.db"), rumor_db_path=str(tmp_path / "rum.db"))
-    vals = service.read_sources(cfg, trader_nlv_usd=lambda: (201_000.0, "now"))
-    assert vals["trader"][0] == 201_000.0 and vals["scottish"][0] == 10_050.0 and vals["rumor"][0] == 10_050.0
+    rates = {"EUR": 1.0, "USD": 0.925}                                       # IBKR LOCAL→BASE: 1 USD = 0.925 EUR
+    vals = service.read_sources(cfg, trader_nlv_usd=lambda: (201_000.0, "now"), rates=rates)
+    # 2026-12-14 (Rain): the board is USD — Scottish's EUR table is converted, Rumor's paper USD is not
+    assert vals["trader"][0] == 201_000.0 and vals["scottish"][0] == round(10_050.0 / 0.925, 2) and vals["rumor"][0] == 10_050.0
     cfg2 = ArenaConfig(scottish_db_path=str(tmp_path / "missing.db"), rumor_db_path=str(tmp_path / "rum.db"))
-    vals2 = service.read_sources(cfg2, trader_nlv_usd=lambda: None)
+    vals2 = service.read_sources(cfg2, trader_nlv_usd=lambda: None, rates=rates)
     assert set(vals2) == {"rumor"}
+    # no rate for the source's currency → that source is skipped, never stored unconverted
+    vals3 = service.read_sources(cfg, trader_nlv_usd=lambda: (1.0, "now"), rates={"EUR": 1.0})
+    assert set(vals3) == {"trader", "rumor"}                                 # USD sources need no rate
+    assert service.usd_per("USD") == 1.0 and abs(service.usd_per("EUR", rates) - 1 / 0.925) < 1e-9 and service.usd_per("EUR", {}) is None
 
 
 @pytest.fixture

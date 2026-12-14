@@ -29,9 +29,28 @@ def _ro_last_nlv(path: str, table: str) -> tuple[float, str] | None:
     return (float(row[0]), str(row[1])) if row else None
 
 
-def read_sources(cfg: ArenaConfig | None = None, trader_nlv_usd=None) -> dict[str, tuple[float, str]]:
-    """{contestant: (nlv, source_ts)} for every source that answers. `trader_nlv_usd` is a callable
-    (injected so the web tests never touch IBKR); default = the options account's USD NLV."""
+def usd_per(currency: str, rates: dict | None = None) -> float | None:
+    """USD per 1 unit of `currency` from IBKR's hourly ExchangeRate cache (LOCAL→BASE, EUR base = 1.0):
+    USD per X = rate[X] / rate[USD]. 1.0 for USD; None when the cache cannot answer."""
+    if not currency or currency.upper() == "USD":
+        return 1.0
+    try:
+        if rates is None:
+            from src.portfolio.fx import load_fx_rates
+            rates = load_fx_rates()
+        usd = float((rates or {}).get("USD") or 0.0)
+        cur = float((rates or {}).get(currency.upper()) or 0.0)
+        return (cur / usd) if usd > 0 and cur > 0 else None
+    except Exception:
+        return None
+
+
+def read_sources(cfg: ArenaConfig | None = None, trader_nlv_usd=None, rates: dict | None = None) -> dict[str, tuple[float, str]]:
+    """{contestant: (nlv_usd, source_ts)} for every source that answers. `trader_nlv_usd` is a callable
+    (injected so the web tests never touch IBKR); default = the options account's USD NLV. Scottish and
+    Rumor snapshot tables are in their own currency (cfg.*_currency) and converted to USD here; a source
+    whose rate is unknown is SKIPPED for this snapshot rather than recorded in the wrong currency
+    (Rain 2026-12-14: the Scottish NLV was shown in USD but read in EUR)."""
     cfg = cfg or get_arena_config()
     out: dict[str, tuple[float, str]] = {}
     if trader_nlv_usd is None:
@@ -39,15 +58,20 @@ def read_sources(cfg: ArenaConfig | None = None, trader_nlv_usd=None) -> dict[st
             from src.broker.account import get_account_summary, nlv_usd
             v = nlv_usd(get_account_summary())
             return (v, datetime.utcnow().isoformat(timespec="seconds")) if v > 0 else None
-    for key, fn in (("trader", trader_nlv_usd),
-                    ("scottish", lambda: _ro_last_nlv(cfg.scottish_db_path, "scot_snapshots")),
-                    ("rumor", lambda: _ro_last_nlv(cfg.rumor_db_path, "rum_snapshots"))):
+    for key, fn, currency in (("trader", trader_nlv_usd, "USD"),
+                              ("scottish", lambda: _ro_last_nlv(cfg.scottish_db_path, "scot_snapshots"), cfg.scottish_currency),
+                              ("rumor", lambda: _ro_last_nlv(cfg.rumor_db_path, "rum_snapshots"), cfg.rumor_currency)):
         if key not in cfg.contestants:
             continue
         try:
             r = fn()
-            if r:
-                out[key] = r
+            if not r:
+                continue
+            fx = usd_per(currency, rates)
+            if fx is None:
+                log.warning("arena_source_fx_unknown", contestant=key, currency=currency)
+                continue
+            out[key] = (round(float(r[0]) * fx, 2), r[1])
         except Exception as e:
             log.warning("arena_source_failed", contestant=key, error=str(e))
     return out

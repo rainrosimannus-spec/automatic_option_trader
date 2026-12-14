@@ -28,6 +28,11 @@ class ArenaConfig(BaseModel):
     db_path: str = "data/arena.db"
     scottish_db_path: str = "data/scottish.db"  # read-only source
     rumor_db_path: str = "data/rumor.db"        # read-only source
+    # The scoreboard is in USD (the trader's NLV is read in USD). A contestant whose snapshot table is in another
+    # currency is converted at IBKR's hourly ExchangeRate (src/portfolio/fx cache) — Scottish is a EUR-base
+    # sub-account (Rain 2026-12-14); Rumor's paper book is USD, switch to EUR when its live sub-account is EUR-base.
+    scottish_currency: str = "EUR"
+    rumor_currency: str = "USD"
     snapshot_every_min: int = 30
 
 
