@@ -40,6 +40,7 @@ PRIORS: dict[str, dict] = {
     "exec_change":   {"hit_rate_30m": 0.50, "mean_abs_30m": 200, "mean_signed_30m": 0,   "p_target": 0.25, "half_life_min": 60},
     "halt_news":     {"hit_rate_30m": 0.50, "mean_abs_30m": 900, "mean_signed_30m": 0,   "p_target": 0.40, "half_life_min": 60},
     "other":         {"hit_rate_30m": 0.50, "mean_abs_30m": 80,  "mean_signed_30m": 0,   "p_target": 0.20, "half_life_min": 30},
+    "acquirer":      {"hit_rate_30m": 0.55, "mean_abs_30m": 150, "mean_signed_30m": -35, "p_target": 0.30, "half_life_min": 240},   # buyer dips (backtest 2026-12-10: −35 bp at the close)
     # footprints: priors deliberately let them trade on paper so the dry run measures them; refit at n ≥ 20
     "flow_calls":    {"hit_rate_30m": 0.58, "mean_abs_30m": 250, "mean_signed_30m": 45,  "p_target": 0.45, "half_life_min": 240},
     "flow_puts":     {"hit_rate_30m": 0.58, "mean_abs_30m": 250, "mean_signed_30m": 45,  "p_target": 0.45, "half_life_min": 240},

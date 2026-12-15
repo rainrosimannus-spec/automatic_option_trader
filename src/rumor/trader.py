@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from src.core.logger import get_logger
 from src.rumor import db as rdb
-from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules, headline_guard
+from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules, deal_headline, headline_guard
 from src.rumor.config import RumorConfig
 from src.rumor.evidence import stack, to_item, votes_from_signals
 from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
@@ -33,7 +33,7 @@ log = get_logger(__name__)
 ET = pytz.timezone("US/Eastern")
 NOISY_SOURCES = {"finnhub_general", "seekingalpha", "wire_prn", "wire_bw", "wire_gnw", "fmp_news"}   # LLM only when a symbol is known
 # footprints are actionable longer than a headline: a 17:00 ET contract list trades at the next 04:00 ET open
-MAX_AGE_MIN = {"gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_clearance": 26 * 60, "short_pressure": 26 * 60, "odds_jump": 6 * 60,
+MAX_AGE_MIN = {"acquirer": 6 * 60, "gov_contract": 18 * 60, "trial_terminated": 26 * 60, "hsr_clearance": 26 * 60, "short_pressure": 26 * 60, "odds_jump": 6 * 60,
                "flow_calls": 4 * 60, "flow_puts": 4 * 60, "halt_reopen": 30, "court_ruling": 24 * 60,
                "takeover_rumor": 6 * 60, "accounting_flag": 26 * 60, "listing_deficiency": 26 * 60, "cyber_incident": 26 * 60, "debt_default": 26 * 60,
                "late_filing": 26 * 60, "borrow_squeeze": 26 * 60, "threshold_list": 26 * 60, "insider_cluster": 26 * 60, "insider_sell_unusual": 26 * 60,
@@ -247,6 +247,12 @@ class RumorEngine:
                 llm_used += 1
                 if lv is not None and (lv.confidence > v.confidence or v.klass == "other"):
                     v = headline_guard(lv, it.title)                      # the LLM reads the body; the headline still has to carry the class
+            # 2026-12-15: the BUYER of a deal is a −1 class whatever the headline was labelled (takeover, fda_positive, other…):
+            # AZN was booked long on "AstraZeneca strikes $11.2bn deal for Rhythm" + "AstraZeneca to buy … Rhythm" (fda_positive from the body).
+            # Checked BEFORE the noise gate so a headline the rules call "other" still lands as acquirer.
+            if sym and v.klass not in ("acquirer", "halt_news") and deal_headline(it.title) and not is_etf_like(sym) \
+                    and acquirer_side(it.title, (quote_facts(sym) or {}).get("name", "")):
+                v = Verdict("acquirer", -1, 0.6, v.is_new, v.by, f"acquirer side of a deal (premium goes to the target); headline read as {v.klass}")
             if v.klass == "other" and v.by != "llm":
                 continue                                              # unclassified noise is counted, not stored
             in_uni, why, px = False, "no symbol", 0.0
@@ -255,8 +261,6 @@ class RumorEngine:
                 r = self.cfg.rails
                 in_uni, why = passes(facts, min_price=r.min_price, min_market_cap=r.min_market_cap, min_avg_volume=r.min_avg_volume, min_avg_dollar_volume=r.min_avg_dollar_volume)
                 px = float((facts or {}).get("price") or 0.0)
-                if v.klass == "takeover" and acquirer_side(it.title, (facts or {}).get("name", "")):
-                    v = Verdict("other", 0, 0.3, v.is_new, v.by, "acquirer side of a takeover (premium goes to the target)")
             score = expected_edge_bp(v.klass, v.confidence, stats, 0.0) if v.direction else 0.0
             sig = rdb.Signal(published_at=it.published_at, source=it.source, symbol=sym, title=it.title[:500], text=(it.text or "")[:2000],
                              url=it.url[:500], dedupe_key=key[:160], klass=v.klass, direction=v.direction, confidence=v.confidence,

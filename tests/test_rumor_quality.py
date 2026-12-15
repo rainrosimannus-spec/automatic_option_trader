@@ -3,7 +3,7 @@ printed outside the day's range), the sized stop is the executed stop, earnings 
 a surprise record, opposite-direction conflicts block, paper mirrors live (no shorts, no SPY hedge leg)."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -138,3 +138,58 @@ def test_headline_guard_applies_to_llm_verdicts_too():
     assert headline_guard(llm, "Oracle raises full-year outlook on cloud demand") is llm
     beat = Verdict("earnings_beat", 1, 0.7, True, "llm", "beat")
     assert headline_guard(beat, "Will Nike (NKE) Beat Estimates Again in Its Next Earnings Report?").klass == "other"
+
+
+# ── 2026-12-15: AZN booked LONG as the buyer of Rhythm — acquirer side, headline-only matching, one story one vote ──
+@pytest.mark.parametrize("title,is_buyer", [
+    ("AstraZeneca strikes $11.2bn deal for Rhythm Pharmaceuticals to expand into rare obesity treatments", True),
+    ("AstraZeneca to buy rare-obesity drugmaker Rhythm for $10.1B in cash", True),
+    ("AstraZeneca in advanced talks to buy Rhythm Pharmaceuticals for about $10B", True),
+    ("AstraZeneca agrees to buy Rhythm Pharmaceuticals", True),
+    ("Rhythm Pharmaceuticals to be acquired by AstraZeneca for $11.2bn", False),
+    ("AstraZeneca FDA approval for Imfinzi in gastric cancer", False),
+])
+def test_acquirer_side_recognises_deal_headlines(title, is_buyer):
+    from src.rumor.classify import acquirer_side
+    assert acquirer_side(title, "AstraZeneca PLC") is is_buyer
+    assert acquirer_side(title, "Rhythm Pharmaceuticals, Inc.") is False
+
+
+def test_rule_classes_need_the_headline_not_only_the_body():
+    assert by_rules("AstraZeneca strikes $11.2bn deal for Rhythm Pharmaceuticals", "… AstraZeneca agreed to acquire Rhythm for $225 per share in cash …").klass == "other"
+    v = by_rules("AstraZeneca to buy rare-obesity drugmaker Rhythm for $10.1B in cash", "… Rhythm's drug won FDA approval in 2024 …")
+    assert v.klass == "other" and "body" in v.reason
+    assert by_rules("Rhythm Pharmaceuticals to be acquired by AstraZeneca for $225 per share in cash", "").klass == "takeover"
+
+
+def test_buyer_of_a_deal_is_stored_as_acquirer_minus_one(fresh_db, monkeypatch):
+    import src.rumor.trader as tr
+    from src.rumor.classify import CLASSES
+    from src.rumor.impact import PRIORS
+    from src.rumor.sources import Item
+    assert CLASSES["acquirer"] == -1 and "acquirer" in PRIORS and "acquirer" in tr.MAX_AGE_MIN
+    monkeypatch.setattr(tr, "quote_facts", lambda sym: {"price": 180.0, "market_cap": 2e11, "avg_volume": 5e6, "exchange": "NASDAQ", "name": "AstraZeneca PLC"})
+    eng = _engine(intraday_all=False)
+    eng.poll([Item("fmp_news", "AZN", "AstraZeneca to buy rare-obesity drugmaker Rhythm for $10.1B in cash", published_at=datetime.utcnow()),
+              Item("fmp_news", "AZN", "AstraZeneca strikes $11.2bn deal for Rhythm Pharmaceuticals to expand into rare obesity treatments", published_at=datetime.utcnow())])
+    with rdb.rum_session() as s:
+        from sqlalchemy import select
+        rows = s.scalars(select(rdb.Signal).where(rdb.Signal.symbol == "AZN")).all()
+        assert rows and all(r.klass == "acquirer" and r.direction == -1 for r in rows), [(r.klass, r.direction) for r in rows]
+
+
+def test_one_story_one_vote_and_stale_analyst_grades_do_not_vote():
+    from types import SimpleNamespace as N
+    from src.rumor.evidence import votes_from_signals, same_story
+    now = datetime(2026, 12, 15, 10, 0)
+    rows = [N(klass="takeover", direction=1, confidence=0.85, in_universe=True, is_new=True, seen_at=now - timedelta(hours=2),
+              title="AstraZeneca strikes $11.2bn deal for Rhythm Pharmaceuticals to expand into rare obesity treatments"),
+            N(klass="fda_positive", direction=1, confidence=0.8, in_universe=True, is_new=True, seen_at=now - timedelta(minutes=10),
+              title="AstraZeneca to buy rare-obesity drugmaker Rhythm Pharmaceuticals for $10.1B in cash to expand rare obesity treatments"),
+            N(klass="analyst_up", direction=1, confidence=0.7, in_universe=True, is_new=True, seen_at=now - timedelta(days=5), title="HSBC upgrade: Hold → Buy (AZN)"),
+            N(klass="buyback", direction=1, confidence=0.7, in_universe=True, is_new=True, seen_at=now - timedelta(days=1), title="AstraZeneca announces $5B share buyback")]
+    assert same_story(rows[0].title, rows[0].seen_at, rows[1].title, rows[1].seen_at)
+    votes = votes_from_signals(rows, now=now)
+    assert sorted(v.klass for v in votes) == ["buyback", "takeover"]                      # one Rhythm story, no 5-day-old upgrade
+    rows[2].seen_at = now - timedelta(days=1)
+    assert sorted(v.klass for v in votes_from_signals(rows, now=now)) == ["analyst_up", "buyback", "takeover"]

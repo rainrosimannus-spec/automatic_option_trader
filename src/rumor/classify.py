@@ -20,6 +20,7 @@ CLASSES: dict[str, int] = {
     "analyst_up": +1, "analyst_down": -1, "insider_buy": +1, "short_report": -1, "index_add": +1, "buyback": +1,
     "offering": -1, "bankruptcy": -1, "contract": +1, "earnings_beat": +1, "earnings_miss": -1, "exec_change": 0,
     "halt_news": 0, "other": 0,
+    "acquirer": -1,          # 2026-12-15: the BUYER in a deal headline (premium goes to the target; the buyer dips) — AZN/Rhythm was booked long
     # footprints (src/rumor/footprints.py) — records and prints that precede the press release
     "flow_calls": +1, "flow_puts": -1, "gov_contract": +1, "trial_terminated": -1, "hsr_clearance": +1, "short_pressure": -1,
     "halt_reopen": 0, "odds_jump": 0, "court_ruling": 0,
@@ -129,7 +130,9 @@ def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = 
             if best is None or v.confidence > best.confidence:
                 best = v
     if best is not None:
-        if best.klass in ("guidance_up", "guidance_down") and not _RX[best.klass].search(title):
+        # 2026-12-15: every rule class must match in the HEADLINE — body-only matches produced the AZN takeover (+1 on the buyer)
+        # and an fda_positive on a deal story (the target's drug approval in the body)
+        if not _RX[best.klass].search(title):
             return Verdict("other", 0, 0.2, False, "rules", f"{best.klass} wording only in the body, not the headline")
         # rumour-flavoured wording is weaker evidence than a definitive statement
         if re.search(r"\b(report(ed|edly|s)?|sources|people familiar|rumou?r|could|may|mulls|weighs|considers)\b", title, re.I) and best.klass == "takeover":
@@ -166,7 +169,15 @@ def by_llm(client, model: str, symbol: str, title: str, text: str, source: str) 
         return None
 
 
-_ACQ = re.compile(r"^\s*(?P<who>[A-Z][\w&.,'\- ]{1,60}?)\s+(to acquire|acquires|agrees to acquire|completes (the )?acquisition|to buy|buys|signs? (a )?definitive agreement to acquire)\b", re.I)
+_ACQ = re.compile(r"^\s*(?P<who>[A-Z][\w&.,'\- ]{1,60}?)\s+(to acquire|acquires|agrees to (acquire|buy|purchase)|completes (the )?acquisition|to buy|buys|to purchase|purchases|snaps up"
+                  r"|signs? (a )?definitive agreement to acquire|strikes (a )?(\$?[\d.,]+ ?(bn|billion|m|mn|million)? )?deal (for|to buy|to acquire)"
+                  r"|(in|nears?|near|reaches|reached) (advanced |exclusive )?(talks|a deal|agreement|deal) to (buy|acquire)|(makes?|launches|submits) (a |an )?(\$?[\d.,]+ ?(bn|billion|m|million)? )?(bid|offer|takeover bid) for"
+                  r"|offers? to (buy|acquire)|to take over|takes over|in talks to (buy|acquire)|in advanced talks to (buy|acquire)|set to (buy|acquire))\b", re.I)
+
+
+def deal_headline(title: str) -> bool:
+    """Cheap pre-check: the headline opens with '<Someone> to buy/acquire/strikes a deal for …'."""
+    return bool(_ACQ.match(title or ""))
 
 
 def acquirer_side(title: str, company_name: str) -> bool:

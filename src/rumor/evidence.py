@@ -92,14 +92,41 @@ def to_item(st: Stack, now: Optional[datetime] = None) -> Item:
                 {"verdict": v, "score": st.score, "classes": list(st.classes), "amplifiers": list(st.amplifiers)})
 
 
+MAX_AGE_DAYS = {"analyst_up": 2, "analyst_down": 2}          # 2026-12-15: a 5-day-old HSBC upgrade was the third AZN vote
+SAME_STORY_JACCARD = 0.5
+SAME_STORY_DAYS = 2
+_STOP = {"the", "and", "for", "with", "its", "into", "from", "that", "this", "will", "after", "over", "about", "inc", "corp", "plc", "ltd", "co"}
+
+
+def _tokens(title: str) -> set[str]:
+    import re
+    return {w for w in re.sub(r"[^a-z0-9 ]+", " ", (title or "").lower()).split() if len(w) >= 4 and w not in _STOP}
+
+
+def same_story(a_title: str, a_seen, b_title: str, b_seen) -> bool:
+    """Two signals on one name within SAME_STORY_DAYS whose headlines share ≥ SAME_STORY_JACCARD of their words are ONE story:
+    'AstraZeneca strikes $11.2bn deal for Rhythm' (takeover) and 'AstraZeneca to buy … Rhythm for $10.1B' (fda_positive) were two votes."""
+    if a_seen is None or b_seen is None or abs((a_seen - b_seen).total_seconds()) > SAME_STORY_DAYS * 86400:
+        return False
+    ta, tb = _tokens(a_title), _tokens(b_title)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / len(ta | tb) >= SAME_STORY_JACCARD
+
+
 def votes_from_signals(rows, now: Optional[datetime] = None, min_conf: float = 0.5) -> list[Vote]:
     now = now or datetime.utcnow()
     lo = now - timedelta(days=WINDOW_DAYS)
-    out = []
-    for r in rows:
+    kept = []
+    for r in sorted(rows, key=lambda x: -float(x.confidence or 0.0)):          # strongest first: a duplicate story keeps its best reading
         if r.seen_at is None or r.seen_at < lo or not r.in_universe or not r.is_new or r.klass in ("other", "stacked"):
             continue
         if r.direction != 0 and r.confidence < min_conf:
             continue
-        out.append(Vote(r.klass, int(r.direction), float(r.confidence)))
-    return out
+        max_days = MAX_AGE_DAYS.get(r.klass)
+        if max_days is not None and r.seen_at < now - timedelta(days=max_days):
+            continue
+        if any(same_story(r.title, r.seen_at, k.title, k.seen_at) for k in kept):
+            continue
+        kept.append(r)
+    return [Vote(r.klass, int(r.direction), float(r.confidence)) for r in kept]
