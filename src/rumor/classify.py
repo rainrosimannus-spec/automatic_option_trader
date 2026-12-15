@@ -72,6 +72,28 @@ _PREVIEW = re.compile(r"^\s*(will|can|could|should|would|might|is|are|does|do)\b
                       r"|\b(expected to|likely to|poised to|set to|on track to|next earnings|earnings preview|what to expect|ahead of (its |the )?(q[1-4]|earnings|results))\b", re.I)
 
 
+# 2026-12-15: "These Analysts Cut Their Forecasts On Oracle Following Q2 Results" was stored as guidance_up (+0.8) — the article
+# body matched "raises … forecast" and the headline is analyst commentary, not a company statement.
+_ANALYST = re.compile(r"\b(analysts?|brokers?|brokerages?|price targets?|downgrad\w*|upgrad\w*|reiterat\w*|UBS|Goldman|Jefferies|Morgan Stanley|JPMorgan|Citi|"
+                      r"Barclays|BofA|Wells Fargo|Piper|Baird|Stifel|Needham|Oppenheimer|Bernstein|Evercore|Wedbush|Mizuho|Truist|Raymond James|KeyBanc|RBC|HSBC|"
+                      r"Deutsche Bank|Benzinga)\b", re.I)
+_SPECULATIVE = re.compile(r"\b(may|could|might|would|should|expected to|likely to|poised to|set to)\b", re.I)
+_RX = {k: rx for k, _c, rx in _R}
+
+
+def headline_guard(v: Verdict, title: str) -> Verdict:
+    """Demote verdicts the HEADLINE does not support, whichever classifier produced them: earnings previews/questions are not
+    results; guidance classes need the company as the actor (not analysts/brokers) and a statement, not speculation or opinion."""
+    if v.klass in ("earnings_beat", "earnings_miss") and _PREVIEW.search(title):
+        return Verdict("other", 0, 0.2, False, v.by, f"earnings preview, not a result ({v.klass} wording)")
+    if v.klass in ("guidance_up", "guidance_down"):
+        if _ANALYST.search(title):
+            return Verdict("other", 0, 0.2, False, v.by, f"analyst forecast change, not company guidance ({v.klass} wording)")
+        if _PREVIEW.search(title) or _SPECULATIVE.search(title):
+            return Verdict("other", 0, 0.2, False, v.by, f"guidance speculation/preview/opinion, not a company statement ({v.klass} wording)")
+    return v
+
+
 def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = None) -> Verdict:
     extra = extra or {}
     if isinstance(extra.get("verdict"), Verdict):
@@ -107,13 +129,13 @@ def by_rules(title: str, text: str = "", source: str = "", extra: dict | None = 
             if best is None or v.confidence > best.confidence:
                 best = v
     if best is not None:
-        if best.klass in ("earnings_beat", "earnings_miss") and _PREVIEW.search(title):
-            return Verdict("other", 0, 0.2, False, "rules", f"earnings preview, not a result ({best.klass} wording)")
+        if best.klass in ("guidance_up", "guidance_down") and not _RX[best.klass].search(title):
+            return Verdict("other", 0, 0.2, False, "rules", f"{best.klass} wording only in the body, not the headline")
         # rumour-flavoured wording is weaker evidence than a definitive statement
         if re.search(r"\b(report(ed|edly|s)?|sources|people familiar|rumou?r|could|may|mulls|weighs|considers)\b", title, re.I) and best.klass == "takeover":
             best.confidence = min(best.confidence, 0.6)
             best.reason += " (report, not definitive)"
-        return best
+        return headline_guard(best, title)
     return Verdict("other", 0, 0.0, True, "none", "no rule matched")
 
 

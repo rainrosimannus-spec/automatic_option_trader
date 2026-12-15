@@ -113,3 +113,28 @@ def test_candidates_block_conflicts_headline_beats_and_paper_shorts(fresh_db, mo
     eng.cfg.rails.allow_short = True
     with rdb.rum_session() as s:
         assert "XYZ" in {r.symbol for r, st in eng.candidates(s)}
+
+
+@pytest.mark.parametrize("title,text,klass", [
+    ("These Analysts Cut Their Forecasts On Oracle Following Q2 Results", "… one firm raises its forecast for cloud …", "other"),   # 12-15 miss: body matched, headline is analyst commentary
+    ("Carnival may start 2027 with cautious guidance, but UBS sees scope for upside", "", "other"),                                # speculation + broker
+    ("Cracker Barrel Raises FY27 Outlook: Is It Time to Buy the Stock?", "", "other"),                                             # opinion piece / question
+    ("Cloudflare climbs after landing $8.6B CPU computing deal; raises guidance", "", "guidance_up"),
+    ("Puma shares go off track after profit warning", "", "guidance_down"),
+    ("Humana Targets $42 in 2028 Earnings as Medicare Advantage Growth Boosts Outlook", "", "guidance_up"),
+])
+def test_guidance_needs_the_company_as_actor_in_the_headline(title, text, klass):
+    v = by_rules(title, text)
+    assert v.klass == klass, v
+    if klass == "other":
+        assert v.confidence < 0.6                                       # (a title no rule matches is also "other", is_new True)
+
+
+def test_headline_guard_applies_to_llm_verdicts_too():
+    from src.rumor.classify import Verdict, headline_guard
+    llm = Verdict("guidance_up", 1, 0.8, True, "llm", "raised outlook")
+    g = headline_guard(llm, "These Analysts Cut Their Forecasts On Oracle Following Q2 Results")
+    assert g.klass == "other" and g.by == "llm" and "analyst" in g.reason
+    assert headline_guard(llm, "Oracle raises full-year outlook on cloud demand") is llm
+    beat = Verdict("earnings_beat", 1, 0.7, True, "llm", "beat")
+    assert headline_guard(beat, "Will Nike (NKE) Beat Estimates Again in Its Next Earnings Report?").klass == "other"

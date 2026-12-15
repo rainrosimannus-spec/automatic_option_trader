@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from src.core.logger import get_logger
 from src.rumor import db as rdb
-from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules
+from src.rumor.classify import CLASSES, Verdict, acquirer_side, by_llm, by_rules, headline_guard
 from src.rumor.config import RumorConfig
 from src.rumor.evidence import stack, to_item, votes_from_signals
 from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
@@ -246,7 +246,7 @@ class RumorEngine:
                 lv = by_llm(self.llm, self.cfg.classifier_model, sym, it.title, it.text, it.source)
                 llm_used += 1
                 if lv is not None and (lv.confidence > v.confidence or v.klass == "other"):
-                    v = lv
+                    v = headline_guard(lv, it.title)                      # the LLM reads the body; the headline still has to carry the class
             if v.klass == "other" and v.by != "llm":
                 continue                                              # unclassified noise is counted, not stored
             in_uni, why, px = False, "no symbol", 0.0
