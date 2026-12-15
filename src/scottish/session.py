@@ -165,8 +165,11 @@ class ScottishSession:
         with sdb.scot_session() as s:
             state, reason, peak, day_start = self._bookkeep(s, nums.nlv)
             rules = [{"id": r.id, "contract": r.contract_key, "kind": r.kind, "level": r.level, "note": r.note} for r in sdb.active_rules(s)]
-            past = [{"when": d.ts.strftime("%Y-%m-%d %H:%M UTC"), "trigger": d.trigger, "status": d.status,
-                     "regime": d.regime, "thesis": d.thesis[:700]} for d in sdb.recent_decisions(s, 6)]
+            # 2026-12-15: three sessions in full, three older ones as one-liners - six full theses fed the same conclusion back
+            # session after session (the XSP anchor)
+            past = [{"when": d.ts.strftime("%Y-%m-%d %H:%M UTC"), "trigger": d.trigger, "status": d.status, "tactic": d.tactic,
+                     "regime": d.regime, "thesis": d.thesis[:700] if i < 3 else d.thesis[:160]} for i, d in enumerate(sdb.recent_decisions(s, 6))]
+            menu = self.menu_review(sdb.recent_decisions(s, 12))
             fills = [{"when": o.updated_at.strftime("%m-%d %H:%M"), "what": f"{o.action} {o.quantity} {o.symbol} {o.sec_type} {o.right} {o.strike:g} {o.expiry}".replace("  ", " ").strip(),
                       "fill": o.fill_price, "status": o.status, "why": (o.message or "")[:160]} for o in s.query(sdb.Order).order_by(sdb.Order.id.desc()).limit(12).all()]
         ctx = self._ctx(nums, holdings)
@@ -196,11 +199,36 @@ class ScottishSession:
             "open_orders": open_orders, "active_rules": rules, "recent_fills": fills, "market": market,
             "earnings_next_7d": earnings,
             "track_record": self.track_record(),
+            "menu_review": menu,
             "previous_sessions": past,
         }
         text = "BRIEFING (JSON):\n" + json.dumps(brief, default=str, indent=1) + \
                "\n\nTools: get_quotes, get_history, get_option_chain. Then submit_plan or no_action once."
         return text, ctx, brief
+
+    @staticmethod
+    def menu_review(decisions) -> dict:
+        """What the trader has been looking at (2026-12-15): tactics traded and tactics merely priced over the last sessions, the
+        no-action streak, and the tactics never priced - a mirror for a menu that has shrunk to one instrument. No advice in it."""
+        from src.scottish.brain import TACTICS
+        traded: dict[str, int] = {}
+        priced: dict[str, int] = {}
+        streak = 0
+        counting = True
+        for d in decisions:                                                    # newest first
+            if d.status in ("executed", "partial", "vetoed", "failed") and d.tactic:
+                traded[d.tactic] = traded.get(d.tactic, 0) + 1
+                counting = False
+            elif d.status == "no_action":
+                if counting:
+                    streak += 1
+                for tac in [x.strip() for x in (d.tactic or "").split(",") if x.strip()]:
+                    priced[tac] = priced.get(tac, 0) + 1
+            else:
+                counting = False
+        seen = set(traded) | set(priced)
+        return {"sessions_reviewed": len(decisions), "no_action_streak": streak, "tactics_traded": traded, "tactics_priced_without_trading": priced,
+                "tactics_never_priced": [t for t in TACTICS if t not in seen and t != "other"]}
 
     # ── tools for the brain ────────────────────────────────────────────────────────────────
     def tools_impl(self) -> dict:
@@ -222,8 +250,13 @@ class ScottishSession:
                 rets = [math.log(closes[i] / closes[i - 1]) for i in range(len(closes) - 20, len(closes))]
                 mu = sum(rets) / 20
                 out["rv20_ann"] = round((sum((r - mu) ** 2 for r in rets) / 19) ** 0.5 * math.sqrt(252), 3)
-            step = max(1, len(hist) // 60)
-            out["closes"] = [(d, round(c, 2)) for d, c in hist[::step]][-60:]
+            # 2026-12-15: the whole series was thinned to 60 points ("my history tool samples every 8 days"); now the last 60
+            # sessions are daily and only the older part is thinned
+            out["closes_daily"] = [(d, round(c, 2)) for d, c in hist[-60:]]
+            older = hist[:-60]
+            step = max(1, len(older) // 40)
+            out["closes_older_sampled"] = [(d, round(c, 2)) for d, c in older[::step]] if older else []
+            out["note"] = f"{len(closes)} daily bars; stats above use all of them; closes_daily = last 60 sessions, closes_older_sampled every {step} sessions"
             return out
         return {"get_quotes": lambda symbols: self.broker.quotes(list(symbols)),
                 "get_history": get_history,
@@ -253,6 +286,7 @@ class ScottishSession:
                 return did
             if res.plan is None:
                 d.status, d.thesis = "no_action", res.no_action_reason
+                d.tactic = ",".join(res.tactics_priced or [])[:32]
                 sdb.journal(s, "decision", f"no action: {res.no_action_reason[:300]}", did)
                 self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
                 return did

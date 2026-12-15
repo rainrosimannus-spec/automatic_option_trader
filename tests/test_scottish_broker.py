@@ -262,3 +262,13 @@ def test_brain_knows_xsp_and_the_chain_parameters():
     props = chain["input_schema"]["properties"]
     assert set(chain["input_schema"]["required"]) == set(props) == {"symbol", "min_dte", "max_dte", "moneyness_pct", "right", "max_expirations"}
     assert props["right"]["enum"] == ["C", "P", ""] and "FRACTION" in chain["description"]
+
+
+def test_vix_and_spx_quote_as_index_contracts():
+    """2026-12-15: get_quotes("VIX") built a Stock and came back empty twice in the trader's own notes."""
+    from src.scottish.broker import ScottishBroker
+    from src.scottish.config import ScottishConfig
+    b = ScottishBroker(ScottishConfig())
+    assert b._contract("VIX").secType == "IND" and b._contract("VIX").exchange == "CBOE"
+    assert b._contract("SPX").secType == "IND" and b._contract("XSP").secType == "IND"
+    assert b._contract("AAPL").secType == "STK"

@@ -35,6 +35,8 @@ _INFO_CODES = {2103, 2104, 2105, 2106, 2107, 2108, 2119, 2158}
 # European — no assignment risk, the natural size for a five-figure account. Quotes of the underlying
 # come from the Index contract (delayed-frozen fallback, no CBOE index feed on either login).
 INDEX_OPTIONS: dict[str, tuple[str, str]] = {"XSP": ("CBOE", "XSP")}
+# 2026-12-15: get_quotes("VIX") built Stock("VIX") -> unqualified -> empty quote; the trader noted "live VIX quote came back empty" twice
+INDEX_LEVELS: dict[str, str] = {"VIX": "CBOE", "SPX": "CBOE", "NDX": "NASDAQ", "RUT": "RUSSELL", "VIX3M": "CBOE"}
 
 # Standard strike increments, coarsest-first search picks the finest grid that fits the quote budget.
 _STRIKE_INCREMENTS = (0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0)
@@ -374,6 +376,8 @@ class ScottishBroker:
             return c
         if idx:
             return Index(sym, idx[0], "USD")
+        if sym in INDEX_LEVELS:
+            return Index(sym, INDEX_LEVELS[sym], "USD")
         return Stock(sym, "SMART", "USD")
 
     def snapshot_quote(self, contract, wait: float = 3.0) -> Quote:

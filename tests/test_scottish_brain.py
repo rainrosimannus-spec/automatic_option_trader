@@ -85,3 +85,12 @@ def test_api_error_is_reported_not_raised():
             raise RuntimeError("503 overloaded")
     res = run_brain(ScottishConfig(), "b", {}, client=Boom([]))
     assert res.plan is None and "503" in res.error
+
+
+def test_no_action_records_the_tactics_priced_and_the_prompt_has_no_xsp_anchor():
+    res = run_brain(ScottishConfig(), "b", {}, client=FakeClient([[tu("no_action", {"reason": "no edge", "tactics_priced": ["index_premium", "stock", "bogus"]})]]))
+    assert res.plan is None and res.tactics_priced == ["index_premium", "stock"]
+    from src.scottish.brain import SYSTEM_PROMPT, TOOLS
+    assert "cleanest way" not in SYSTEM_PROMPT and "menu_review" in SYSTEM_PROMPT and "one instrument among thousands" in SYSTEM_PROMPT
+    na = next(t for t in TOOLS if t["name"] == "no_action")
+    assert "tactics_priced" in na["input_schema"]["required"]

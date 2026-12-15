@@ -289,3 +289,16 @@ def test_reconcile_stale_orders_marks_old_new_rows_failed(scot_db):
     assert s.reconcile_stale_orders(older_than_min=10) == 2
     with sdb.scot_session() as db:
         assert sorted(r.status for r in db.query(sdb.Order).all()) == ["failed", "new", "unknown"]
+
+
+def test_menu_review_counts_traded_priced_streak_and_never_priced():
+    """2026-12-15: the briefing mirror for a menu that shrank to one instrument (7 no_action sessions re-pricing XSP)."""
+    from types import SimpleNamespace as N
+    from src.scottish.session import ScottishSession
+    rows = [N(status="no_action", tactic="index_premium,event_vol"), N(status="no_action", tactic="index_premium"),
+            N(status="no_action", tactic=""), N(status="executed", tactic="index_premium"), N(status="vetoed", tactic="index_premium"),
+            N(status="no_action", tactic="index_premium")]
+    m = ScottishSession.menu_review(rows)
+    assert m["no_action_streak"] == 3 and m["tactics_traded"] == {"index_premium": 2}
+    assert m["tactics_priced_without_trading"] == {"index_premium": 3, "event_vol": 1}
+    assert set(m["tactics_never_priced"]) == {"trend", "reversal", "stock", "hedge"} and m["sessions_reviewed"] == 6
