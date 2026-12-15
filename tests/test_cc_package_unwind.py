@@ -75,7 +75,7 @@ def test_live_rule_c_passes_dte_and_gates_on_it():
     import inspect
     from src.strategy import profit_taker
     src = inspect.getsource(profit_taker.ProfitTaker)
-    assert "self._package_unwind(db, pos, live_ask, opt_exchange, currency, rc, dte=dte)" in src
+    assert "self._package_unwind(db, pos, live_ask, opt_exchange, currency, rc, dte=dte," in src
     body = inspect.getsource(profit_taker.ProfitTaker._package_unwind)
     assert "package_unwind_dte_ok(dte, min_dte, call_ask=live_ask, tiny_ask=tiny)" in body
     assert body.index("package_unwind_dte_ok(dte, min_dte, call_ask=live_ask, tiny_ask=tiny)") < body.index("get_stock_live_quote(")

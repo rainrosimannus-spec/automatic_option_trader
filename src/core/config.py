@@ -466,6 +466,15 @@ class RiskConfig(BaseModel):
     cc_package_unwind_enabled: bool = True
     cc_package_unwind_min_profit_pct: float = 0.005   # package must beat net basis by 0.5% of cost basis
     cc_package_unwind_fill_wait_secs: float = 20.0    # wait for the buyback before selling the shares
+    # 2026-12-15 (Rain: "make the most of closing these situations"): EXECUTION of the unwind. The call
+    # buyback no longer hits ask + 5¢ at once — it starts at the mid and is walked to the gate's limit in
+    # `work_steps` moves over `work_secs` (then the usual fill wait); the shares start at the mid and walk
+    # to the marketable bid over `sale_work_secs`, after which the per-scan re-pricer follows the bid.
+    # Stock quotes for every lot-sale decision come from FMP in real time first; IBKR's quote on this
+    # login is the 15-minute delayed feed (Error 10091) and is the fallback only. Live-only (execution).
+    cc_unwind_work_secs: float = 60.0
+    cc_unwind_work_steps: int = 4
+    cc_unwind_sale_work_secs: float = 30.0
     # 2026-11-24 (Rain): the unwind is a bag rule for calls with WEEKS to run (VRT 29/36 d, CTAS 24 d
     # by hand); inside the last week the call-away is the exit, so Rule C does not fire (ADSK with
     # 3 days left paid $10.27/share of time value for nothing). Calendar days, fails closed.

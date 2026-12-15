@@ -408,7 +408,7 @@ def reprice_lot_sales(db, currency: str = "USD") -> dict[str, str]:
 
 def _sell_lot_direct(db, symbol: str, shares: int, bid: float, *, source: str,
                      rationale: str, signal: str, current_price: float | None,
-                     currency: str = "USD"):
+                     currency: str = "USD", start_limit: float | None = None):
     """Sell `shares` of a wheel lot NOW at a limit of `bid` and record it — the stop and the
     package unwind both end here. Direct order (not a suggestion awaiting approval: only
     auto_approve_options/portfolio exist, so a sell_stock suggestion would sit unapproved),
@@ -427,6 +427,10 @@ def _sell_lot_direct(db, symbol: str, shares: int, bid: float, *, source: str,
     limit = sale_limit(bid, getattr(get_settings().risk, "wheel_sale_bid_pad_pct", 0.0005))
     if limit is None:
         return None
+    # 2026-12-15: the package unwind starts the sale at the stock's mid and walks it down to this
+    # marketable limit (work_limit_order); every other caller sells marketable at once.
+    if start_limit is not None and start_limit > limit:
+        limit = round(float(start_limit), 2)
     bid = limit
     trade = sell_stock(symbol, shares, limit_price=round(bid, 2), currency=currency)
     if not trade:

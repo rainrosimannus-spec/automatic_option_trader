@@ -56,6 +56,37 @@ def reprice_decision(source: str, bid: float | None, ask: float | None, current_
     return "modify", new
 
 
+def work_ladder(bid: float | None, ask: float | None, side: str, *, final: float,
+                steps: int = 4, tick: float = TICK) -> list[float]:
+    """Limit prices to try in order when closing a package (2026-12-15, Rain: 'make the most of
+    these closes' — by hand he works the mid; the code paid the ask). BUY (the call buyback):
+    from the mid rounded UP to the tick, in `steps` even moves, to `final` = the gate's limit
+    (ask + 5¢) — the order can never pay more than the gate allowed. SELL (the shares): from the
+    mid rounded DOWN to `final` = the marketable bid-less-pad. A missing or crossed quote, or a
+    mid already beyond `final`, gives [final] — the old one-shot behaviour."""
+    final = round(float(final), 2)
+    if not bid or not ask or bid <= 0 or ask <= 0 or ask < bid or steps < 1:
+        return [final]
+    mid = (bid + ask) / 2.0
+    import math
+    if side.upper() == "BUY":
+        start = round(math.ceil(mid / tick - 1e-9) * tick, 2)
+        if start >= final:
+            return [final]
+    else:
+        start = round(math.floor(mid / tick + 1e-9) * tick, 2)
+        if start <= final:
+            return [final]
+    out = []
+    for i in range(steps + 1):
+        p = round(start + (final - start) * i / steps, 2)
+        if not out or abs(p - out[-1]) >= tick / 2:
+            out.append(p)
+    if abs(out[-1] - final) >= tick / 2:
+        out.append(final)
+    return out
+
+
 def unwind_min_profit(base_pct: float, earnings_soon: bool, enabled: bool) -> float:
     """Rule C profit bar: 0 on earnings eve when the knob is on, else the configured bar."""
     if enabled and earnings_soon:

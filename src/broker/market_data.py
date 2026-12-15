@@ -1179,22 +1179,73 @@ def get_stock_live_price(
         return None
 
 
+def _in_us_rth(now=None) -> bool:
+    import pytz
+    from datetime import datetime as _dt, time as _time
+    et = (now or _dt.now(pytz.utc)).astimezone(pytz.timezone("America/New_York"))
+    return et.weekday() < 5 and _time(9, 30) <= et.time() < _time(16, 0)
+
+
+def _fmp_stock_quote(symbol: str, *, max_spread_pct: float = 0.02, max_dev_pct: float = 0.015
+                     ) -> Optional[tuple[float, float, Optional[float]]]:
+    """Real-time US stock bid/ask from FMP's aftermarket-quote (the live book, despite the name),
+    last from /quote. Fails CLOSED (None) on a missing side, a crossed or ≥ max_spread_pct book,
+    or — in regular hours — a mid more than max_dev_pct away from the last print (stale book).
+    Runs outside the IB lock. 2026-12-15 (Rain): the wheel's lot-sale decisions (unwind, stop, exit,
+    re-pricing) were judged on IBKR's 15-minute DELAYED stock quote because the API login has no
+    NYSE/NASDAQ stock subscription (Error 10091) — THC's unwind sat on a stale bid."""
+    try:
+        from src.portfolio.fmp import _get
+        a = _get("aftermarket-quote", symbol)
+        a = a[0] if isinstance(a, list) and a else (a if isinstance(a, dict) else None)
+        if not a:
+            return None
+        bid, ask = float(a.get("bidPrice") or 0), float(a.get("askPrice") or 0)
+        if bid <= 0 or ask <= 0 or ask < bid:
+            return None
+        mid = (bid + ask) / 2.0
+        if (ask - bid) / mid >= max_spread_pct:
+            return None
+        last = None
+        q = _get("quote", symbol)
+        q = q[0] if isinstance(q, list) and q else (q if isinstance(q, dict) else None)
+        if q and q.get("price"):
+            last = float(q["price"])
+            if _in_us_rth() and abs(mid - last) / last > max_dev_pct:
+                log.info("fmp_stock_quote_stale", symbol=symbol, bid=bid, ask=ask, last=last)
+                return None
+        return (bid, ask, last)
+    except Exception as e:
+        log.debug("fmp_stock_quote_error", symbol=symbol, error=str(e))
+        return None
+
+
 def get_stock_live_quote(
     symbol: str,
     exchange: str = "SMART",
     currency: str = "USD",
 ) -> Optional[tuple[float, float, Optional[float]]]:
     """
-    Fetch live bid/ask/last for a stock from IBKR using reqMktData.
-    Returns (bid, ask, last) tuple, or None if no valid two-sided quote.
+    Two-sided stock quote (bid, ask, last) for the wheel's lot-sale decisions, or None.
 
-    Companion to get_stock_live_price() which returns a single price.
-    This helper preserves bid/ask separately so callers can validate spreads
-    (e.g., pre-market wheel-exit job rejecting wide-spread phantom quotes).
+    Order of preference (2026-12-15, Rain): a US/SMART name is quoted from FMP in real time first;
+    IBKR is the fallback — and on this login IBKR's stock quote is the 15-minute DELAYED feed
+    (delayed-frozen market data type; Error 10091 on every NYSE/NASDAQ request), so a decision
+    taken on it is a decision taken on a quarter-hour-old bid. Foreign names go to IBKR only.
 
-    Requires both bid > 0 AND ask > 0 to return a result. Single-sided quotes
-    (e.g., illiquid pre-market with bid only) return None.
+    Requires both bid > 0 AND ask > 0 to return a result. Single-sided quotes return None.
     """
+    if (currency or "USD") == "USD" and (exchange or "SMART") == "SMART":
+        q = _fmp_stock_quote(symbol)
+        if q is not None:
+            log.debug("stock_live_quote_fetched", symbol=symbol, source="fmp", bid=q[0], ask=q[1], last=q[2])
+            return q
+    return _ibkr_stock_quote(symbol, exchange, currency)
+
+
+def _ibkr_stock_quote(symbol: str, exchange: str = "SMART", currency: str = "USD",
+                      ) -> Optional[tuple[float, float, Optional[float]]]:
+    """IBKR reqMktData bid/ask/last (delayed-frozen type where no live subscription exists)."""
     try:
         from src.broker.connection import get_ib_lock
         _ensure_market_data_type()
@@ -1215,7 +1266,8 @@ def get_stock_live_quote(
                           bid=bid, ask=ask, last=last)
                 return None
 
-            log.debug("stock_live_quote_fetched", symbol=symbol,
+            log.debug("stock_live_quote_fetched", symbol=symbol, source="ibkr",
+                      market_data_type=getattr(ticker, "marketDataType", None),
                       bid=bid, ask=ask, last=last)
             return (bid, ask, last)
     except Exception as e:

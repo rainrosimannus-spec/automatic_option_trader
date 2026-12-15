@@ -32,6 +32,27 @@ def early_close_limit(call_ask: float) -> float:
     return round(call_ask + EARLY_CLOSE_ASK_PAD, 2)
 
 
+def work_limit_order(ib, trade, prices, step_secs: float) -> str:
+    """Walk a resting limit order through `prices` (2026-12-15): wait `step_secs` at the current
+    limit, and while it is not filled re-price in place to the next rung. Returns the order status
+    after the last rung's wait (the caller adds its own final fill wait). Fail-safe: a re-price
+    error stops the walk and the order rests at its current limit."""
+    from src.broker.orders import modify_limit_price
+    from src.strategy.fx_treasury import _wait_fill
+    status = trade.orderStatus.status or ""
+    for px in prices:
+        status, _ = _wait_fill(ib, trade, step_secs)
+        if status in ("Filled", "Cancelled", "ApiCancelled", "Inactive"):
+            return status
+        try:
+            modify_limit_price(trade, px)
+        except Exception as e:
+            log.warning("work_limit_reprice_failed", symbol=getattr(trade.contract, "symbol", "?"),
+                        price=px, error=str(e))
+            return status
+    return status
+
+
 def deep_itm_early_close_triggered(spot: float | None, strike: float, call_ask: float,
                                    dte: int, *, over_pct: float, min_dte: int,
                                    fees_per_share: float = 0.0,
@@ -677,7 +698,8 @@ class ProfitTaker:
                     # the shares in this same pass — profit banked now, capital freed weeks
                     # before expiry (VRT 10-29, CTAS 10-27, ISRG 10-07 were done by hand).
                     if getattr(rc, "cc_package_unwind_enabled", False) and \
-                            self._package_unwind(db, pos, live_ask, opt_exchange, currency, rc, dte=dte):
+                            self._package_unwind(db, pos, live_ask, opt_exchange, currency, rc, dte=dte,
+                                                 live_bid=live_bid):
                         acted.append(pos.symbol)
                         continue
 
@@ -716,11 +738,14 @@ class ProfitTaker:
         return acted
 
     def _package_unwind(self, db, pos: Position, live_ask: float, opt_exchange: str,
-                        currency: str, rc, dte=None) -> bool:
+                        currency: str, rc, dte=None, live_bid: float | None = None) -> bool:
         """Rule C body: judge the package with a fresh two-sided STOCK quote, buy the call back,
         wait for the fill, then sell the shares the call covered. True when the sale was placed.
         Every exit invariant is kept: IBKR positions read before any sale (fail-closed), the
-        stock leaves only after the buyback shows Filled, orders.sell_stock clamps to held."""
+        stock leaves only after the buyback shows Filled, orders.sell_stock clamps to held.
+        Execution (2026-12-15, Rain): both legs are WORKED — the buyback from the call's mid up to
+        the gate's ask + 5¢, the shares from the stock's mid down to the marketable bid."""
+        from src.strategy.lot_sale import work_ladder, sale_limit
         from src.broker.market_data import get_stock_live_quote
         from src.broker.account import get_stock_positions
         from src.broker.connection import get_ib
@@ -794,17 +819,27 @@ class ProfitTaker:
                  net_basis=round(net_basis, 2),
                  package=round(stock_bid - (live_ask + EARLY_CLOSE_ASK_PAD) - fees, 2),
                  shares=shares)
+        steps = max(1, int(getattr(rc, "cc_unwind_work_steps", 4)))
+        ladder = work_ladder(live_bid, live_ask, "BUY", final=early_close_limit(live_ask), steps=steps)
         ctrade = self._close_covered_call(db, pos, live_ask, opt_exchange, currency,
                                           reason="package_unwind",
-                                          limit_price=early_close_limit(live_ask))
+                                          limit_price=ladder[0])
         if not ctrade:
             return False
+        if len(ladder) > 1:
+            log.info("cc_unwind_buyback_worked", symbol=symbol, strike=pos.strike, ladder=ladder,
+                     call_bid=live_bid, call_ask=round(live_ask, 2))
+            step_secs = float(getattr(rc, "cc_unwind_work_secs", 60.0)) / (len(ladder) - 1)
+            work_limit_order(get_ib(), ctrade, ladder[1:], step_secs)
         wait_secs = float(getattr(rc, "cc_package_unwind_fill_wait_secs", 20.0))
         status, _filled = _wait_fill(get_ib(), ctrade, wait_secs)
         if status != "Filled":
             log.warning("cc_unwind_buyback_pending", symbol=symbol, strike=pos.strike,
                         status=status, note="buyback not filled — shares kept, re-judged next pass")
             return False
+        pad_pct = getattr(get_settings().risk, "wheel_sale_bid_pad_pct", 0.0005)
+        sell_ladder = work_ladder(stock_bid, stock_ask, "SELL", final=sale_limit(stock_bid, pad_pct) or stock_bid,
+                                  steps=steps)
         trade = _sell_lot_direct(
             db, symbol, shares, stock_bid,
             source="wheel_unwind",
@@ -813,7 +848,12 @@ class ProfitTaker:
                        f"${round(live_ask, 2)} (+5c, fees) beats net basis ${round(net_basis, 2)} "
                        f"by ≥{min_profit:.1%}. Call bought back; sell {shares} {symbol} now "
                        f"instead of waiting for {pos.expiry}."),
-            current_price=(stock_bid + stock_ask) / 2, currency=currency)
+            current_price=(stock_bid + stock_ask) / 2, currency=currency,
+            start_limit=sell_ladder[0] if len(sell_ladder) > 1 else None)
+        if trade is not None and len(sell_ladder) > 1:
+            log.info("cc_unwind_sale_worked", symbol=symbol, ladder=sell_ladder)
+            step_secs = float(getattr(rc, "cc_unwind_sale_work_secs", 30.0)) / (len(sell_ladder) - 1)
+            work_limit_order(get_ib(), trade, sell_ladder[1:], step_secs)
         return trade is not None
 
     def _close_covered_call(self, db, pos: Position, ask_price: float,
