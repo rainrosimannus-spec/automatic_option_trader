@@ -182,8 +182,8 @@ if echo "$RUMOR_BLOCK" | grep -qE '^\s+enabled:\s*true' && echo "$RUMOR_BLOCK" |
     if [ -n "$RG_TS" ]; then
       RG_EP=$(TZ=Europe/Luxembourg date -d "$RG_TS" +%s 2>/dev/null) && RG_AGE=$(( ($(date +%s) - RG_EP) / 60 ))
     fi
-    if grep -q "^IbPassword=CHANGE_ME" /home/rain/ibc-config/config-rumor.ini 2>/dev/null; then
-      :   # credentials not entered yet — nothing to launch
+    if grep -q "^IbPassword=CHANGE_ME" /home/rain/ibc-config/config-rumor.ini 2>/dev/null || [ -f /home/rain/ibc-config/rumor-gw.hold ]; then
+      :   # credentials not entered yet, or a hold file (IBKR refused the login 2026-12-15: user not activated — repeated attempts lock the user)
     elif [ -n "$RG_AGE" ] && [ "$RG_AGE" -lt 30 ]; then
       echo "$TIMESTAMP [WATCHDOG] rumor gateway missing — IB Key push sent ${RG_AGE} min ago, holding" >> $LOGFILE
     else

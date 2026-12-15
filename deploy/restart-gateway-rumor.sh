@@ -16,6 +16,10 @@ if ss -ltn 2>/dev/null | grep -q ":4004 "; then
   echo "!!! :4004 still listening — old gateway did not die; check: pgrep -af jtsConfigDir=${SETTINGS}"
   exit 1
 fi
+if [ -f /home/rain/ibc-config/rumor-gw.hold ]; then
+  echo "!!! ~/ibc-config/rumor-gw.hold exists (IBKR refused the login 2026-12-15: user not activated) — when IBKR confirms activation: rm ~/ibc-config/rumor-gw.hold"
+  exit 1
+fi
 if grep -q "^IbPassword=CHANGE_ME" /home/rain/ibc-config/config-rumor.ini 2>/dev/null; then
   echo "!!! ~/ibc-config/config-rumor.ini still has the placeholder password — set IbPassword first (nano in a terminal)"
   exit 1
