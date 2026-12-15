@@ -483,6 +483,13 @@ class RiskConfig(BaseModel):
     # skips it and the ≥7-day unwind rule never fires on it. When the call ask is at or under this,
     # the dte rule is bypassed: the unwind buys the token back and sells the lot. 0 = off.
     cc_package_unwind_tiny_call_ask: float = 0.10
+    # Rain 2026-12-15: 58 covered calls finished → 1 called away; the unwind and the deep-ITM close
+    # bought the rest back, five of them paying $480–$1,650 of TIME value to leave early (ISRG ×2,
+    # ADSK, QCOM, CTAS; THC would have paid $1,160). The unwind now fires only when the call's time
+    # value (ask − intrinsic) is ≤ this share of the stock price — Rain's hand unwinds were ~0.2%.
+    # Above it the lot is held: called away at the strike or the call expires and the premium stays.
+    # Mirrored in MarsWalk (Params.cc_package_unwind_max_time_value_pct, sim default 0 = off). 0 = off.
+    cc_package_unwind_max_time_value_pct: float = 0.01
     # 2026-11-24 (Rain): lot-sale EXECUTION. Every stop / unwind / exit sale used to be a DAY limit
     # at one bid snapshot, never touched again (ADSK exit rested unfilled into earnings). Now the
     # limit is a hair under the bid and every CC scan / stop pass re-prices a resting sale to the

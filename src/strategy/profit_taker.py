@@ -753,7 +753,7 @@ class ProfitTaker:
         from src.strategy.wheel import (_realized_cc_premium_per_share, _ibkr_share_verdict,
                                         _liquidation_in_flight, _sell_lot_direct)
         from src.strategy.wheel_rules import (package_unwind_triggered, package_unwind_net_basis,
-                                              package_unwind_dte_ok)
+                                              package_unwind_dte_ok, package_unwind_time_value_ok)
 
         symbol = pos.symbol
         # Rain 2026-11-24: bag rule — only while the call still has at least a week to run.
@@ -777,6 +777,14 @@ class ProfitTaker:
             return False
         stock_bid, stock_ask, _last = quote
         if not stock_bid or not stock_ask or (stock_ask - stock_bid) / ((stock_ask + stock_bid) / 2) >= 0.02:
+            return False
+        # Rain 2026-12-15: never pay more than max_time_value_pct of the stock price in time value to leave.
+        max_tv = float(getattr(rc, "cc_package_unwind_max_time_value_pct", 0.0) or 0.0)
+        if not package_unwind_time_value_ok(stock_bid, pos.strike, live_ask, max_tv):
+            log.info("cc_unwind_skip_time_value", symbol=symbol, strike=pos.strike, stock_bid=round(stock_bid, 2),
+                     call_ask=round(live_ask, 2),
+                     time_value=round(live_ask - max(0.0, stock_bid - float(pos.strike or 0)), 2),
+                     cap=round(max_tv * stock_bid, 2))
             return False
         realized = _realized_cc_premium_per_share(db, stock_pos)
         fees = float(getattr(rc, "cc_early_close_fees_per_share", 0.0))

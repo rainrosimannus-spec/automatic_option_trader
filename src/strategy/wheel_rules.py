@@ -156,6 +156,21 @@ def package_unwind_dte_ok(dte, min_dte: int, call_ask: float | None = None, tiny
         return False
 
 
+def package_unwind_time_value_ok(spot: float | None, strike: float | None, call_ask: float | None,
+                                 max_tv_pct: float) -> bool:
+    """Rain 2026-12-15: the unwind pays the call's TIME value to leave early; by hand he only does it
+    when that is small (VRT 10-29: 225C with the stock at 251, ~0.2% of spot). THC 290C at 11.60 with
+    the stock at 285 is 4% of spot — hold, let it be called away or expire. OK when the knob is off
+    (≤ 0) or time value = ask − max(0, spot − strike) ≤ max_tv_pct × spot. Fails CLOSED on missing
+    inputs. The tiny-call bypass needs no special case: a call asking ≤ 10¢ has ≤ 10¢ of time value."""
+    if max_tv_pct is None or max_tv_pct <= 0:
+        return True
+    if not spot or spot <= 0 or strike is None or call_ask is None or call_ask < 0:
+        return False
+    tv = float(call_ask) - max(0.0, float(spot) - float(strike))
+    return tv <= max_tv_pct * float(spot)
+
+
 def reentry_cooldown_active(sale_date, today, cooldown_days: int) -> bool:
     """True while fewer than `cooldown_days` weekdays have passed since `sale_date`.
 

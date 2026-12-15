@@ -277,6 +277,7 @@ class Params:
     cc_package_unwind_min_profit_pct: float = 0.005
     cc_package_unwind_min_dte: int = 7   # 2026-11-24 (Rain): bag rule, calls with ≥ a week to run only
     cc_package_unwind_tiny_call_ask: float = 0.0   # 2026-12-02 (Rain): bypass min_dte when the call ask ≤ this (live 0.10); 0 = off
+    cc_package_unwind_max_time_value_pct: float = 0.0   # 2026-12-15 (Rain): unwind only when call time value ≤ this × spot (live 0.01); 0 = off
     # ── Per-name strike floor from the realised 3-day move (rule 3; live StrategyConfig.put_otm_*) ──
     # "flat" = today's fixed window (default, byte-identical); "realized" = floor lifted to
     # max(put_otm_floor, k × pctl-quantile of trailing forward declines), target/cap ≥ floor.
@@ -1597,6 +1598,10 @@ def run_regime(regime_id, regime_name, category, rank, universe, market, params:
                                                          params.cc_package_unwind_min_dte,
                                                          call_ask=ask,
                                                          tiny_ask=params.cc_package_unwind_tiny_call_ask):
+                    keep.append(c)
+                    continue
+                if not wheel_rules.package_unwind_time_value_ok(spot, c["strike"], ask,
+                                                                params.cc_package_unwind_max_time_value_pct):
                     keep.append(c)
                     continue
                 carry = st.get("carry_ps", 0.0) if params.carry_in_basis in ("unwind", "all") else 0.0

@@ -102,3 +102,31 @@ def test_marswalk_unwind_skips_calls_inside_the_floor():
 
 def test_earnings_eve_bar_ships_off():
     assert RiskConfig().cc_package_unwind_earnings_eve_enabled is False
+
+
+# ── Rain 2026-12-15: time-value cap — the unwind never pays more than 1% of spot in time value ──
+def test_time_value_cap_on_rains_cases():
+    from src.strategy.wheel_rules import package_unwind_time_value_ok as ok
+    assert ok(284.81, 290.0, 11.60, 0.01) is False          # THC: 11.60 of pure time value = 4.1% of spot → hold
+    assert ok(251.10, 225.0, 26.60, 0.01) is True           # VRT 10-29 hand unwind: 0.50 time value = 0.2%
+    assert ok(213.04, 210.0, 6.69, 0.01) is False           # CTAS 10-27: 3.65 = 1.7% → would have held
+    assert ok(284.81, 290.0, 0.08, 0.01) is True            # tiny call passes on its own
+    assert ok(284.81, 290.0, 11.60, 0.0) is True            # knob off
+    assert ok(None, 290.0, 11.60, 0.01) is False and ok(284.81, 290.0, None, 0.01) is False   # fail closed
+
+
+def test_time_value_cap_defaults_live_on_sim_off_and_is_mirrored():
+    import inspect
+    from src.marswalk.engine import Params
+    from src.strategy import profit_taker
+    from src.web.routes import marswalk as route
+    import src.marswalk.engine as eng
+    assert RiskConfig().cc_package_unwind_max_time_value_pct == 0.01
+    assert Params().cc_package_unwind_max_time_value_pct == 0.0
+    body = inspect.getsource(profit_taker.ProfitTaker._package_unwind)
+    assert body.index("package_unwind_time_value_ok(") < body.index("package_unwind_triggered(")
+    e = inspect.getsource(eng)
+    assert e.index("package_unwind_dte_ok(") < e.index("package_unwind_time_value_ok(") < e.index("package_unwind_triggered(")
+    assert "cc_package_unwind_max_time_value_pct=float(getattr(r, \"cc_package_unwind_max_time_value_pct\"" in inspect.getsource(route)
+    html = open("src/web/templates/dashboard.html").read()
+    assert "Time-value cap (Rain 2026-12-15)" in html
