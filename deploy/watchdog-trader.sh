@@ -171,6 +171,28 @@ if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/
   fi
 fi
 
+# ── Rumor gateway (2026-12-15): its own IBKR user, display :13, API :4004, tmux rumor-gw ──
+# Relaunched only when rumor is enabled AND has an account id in settings.yaml, with the same 30-min IB Key pacing.
+RUMOR_BLOCK=$(sed -n '/^rumor:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null)
+if echo "$RUMOR_BLOCK" | grep -qE '^\s+enabled:\s*true' && echo "$RUMOR_BLOCK" | grep -qE '^\s+account:\s*"?U[0-9]{6,}'; then
+  if ! tmux has-session -t =rumor-gw 2>/dev/null; then
+    RG_TS=$(grep -h "Second Factor Authentication initiated" /home/rain/ibc/logs/rumor/*.txt 2>/dev/null \
+            | sed -E 's/^([0-9-]+ [0-9:]+):[0-9]{3}.*/\1/' | sort | tail -1)
+    RG_AGE=""
+    if [ -n "$RG_TS" ]; then
+      RG_EP=$(TZ=Europe/Luxembourg date -d "$RG_TS" +%s 2>/dev/null) && RG_AGE=$(( ($(date +%s) - RG_EP) / 60 ))
+    fi
+    if grep -q "^IbPassword=CHANGE_ME" /home/rain/ibc-config/config-rumor.ini 2>/dev/null; then
+      :   # credentials not entered yet — nothing to launch
+    elif [ -n "$RG_AGE" ] && [ "$RG_AGE" -lt 30 ]; then
+      echo "$TIMESTAMP [WATCHDOG] rumor gateway missing — IB Key push sent ${RG_AGE} min ago, holding" >> $LOGFILE
+    else
+      echo "$TIMESTAMP [WATCHDOG] rumor gateway missing — restarting (last push ${RG_AGE:-never} min ago)" >> $LOGFILE
+      tmux new-session -d -s rumor-gw '~/start-gateway-rumor.sh'
+    fi
+  fi
+fi
+
 # ── Scottish Looser (2026-12-05): own process on its own IBKR account ───────────────────────
 # Restarted only when armed in settings.yaml (scottish: enabled: true) — a disarmed process exits at
 # once by design, and respawning it every minute would be noise. Pattern is anchored on
@@ -184,7 +206,7 @@ if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/
   fi
 fi
 
-# ── Rumor (2026-12-10): own process, no gateway of its own in dry run ───────────────────────
+# ── Rumor (2026-12-10): own process; its gateway (:4004, 2026-12-15) is handled above ─────────
 # Restarted only when armed in settings.yaml (rumor: enabled: true). Pattern anchored on src.rumor.main.
 if sed -n '/^rumor:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -qE '^\s+enabled:\s*true'; then
   if ! pgrep -u rain -f "python.*src.rumor.main" > /dev/null; then
