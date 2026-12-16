@@ -2127,13 +2127,14 @@ def _exit_call_cards(suggestions: list[dict], held_facts: dict[str, dict],
                     f"The strike sent is never below your average cost at the broker.")
             reason = f"At a loss ({plan['pnl_pct']:+.1f}%): call at break-even {strike:.0f} exp {expiry.strftime('%b %d')}"
         else:
-            body = (f"Break-even is out of reach for a call. Alternative to selling at {plan['pnl_pct']:+.1f}% "
-                    f"today: sell {contracts} covered call(s), strike {strike:.0f} (12% above the price), "
-                    f"expiry {expiry.strftime('%b %d %Y')}. If called you take {plan['called_pnl_pct']:+.1f}% "
-                    f"instead of {plan['pnl_pct']:+.1f}% now, plus the premium; if not, you keep the shares "
-                    f"and the premium.")
-            reason = (f"Deep loss ({plan['pnl_pct']:+.1f}%): call at {strike:.0f} exp {expiry.strftime('%b %d')} "
-                      f"— called = {plan['called_pnl_pct']:+.1f}% instead of {plan['pnl_pct']:+.1f}%")
+            body = (f"Break-even is far for a near-dated call. Alternative to selling at {plan['pnl_pct']:+.1f}% "
+                    f"today: sell {contracts} covered call(s), strike {strike:.0f} (your break-even, never below "
+                    f"the purchase price). Expiry {expiry.strftime('%b %d %Y')} or, if that has no bid, the first "
+                    f"later month up to {plan['horizon'].strftime('%b %Y')} whose bid clears the premium floor. "
+                    f"If called you leave at {plan['called_pnl_pct']:+.1f}% vs cost plus the premium; if not, "
+                    f"you keep the shares and the premium. No hurry either way.")
+            reason = (f"Deep loss ({plan['pnl_pct']:+.1f}%): call at break-even {strike:.0f}, "
+                      f"first paying expiry up to {plan['horizon'].strftime('%b %Y')}")
         create_suggestion(
             symbol=symbol,
             action="sell_covered_call_review",

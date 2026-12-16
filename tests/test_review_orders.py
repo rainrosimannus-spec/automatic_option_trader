@@ -369,11 +369,12 @@ def test_chain_choice_skips_a_class_the_position_cannot_cover():
 def test_premium_floor_is_judged_in_base_currency(monkeypatch):
     import src.portfolio.fx as fx
     monkeypatch.setattr(fx, "load_fx_rates", lambda: {"EUR": 1.0, "USD": 0.89, "GBP": 1.18, "HKD": 0.114})
-    assert ro.premium_ok(0.20, 100, "USD")                 # $20 a contract ~ EUR 17.8
-    assert not ro.premium_ok(0.10, 100, "USD")
-    assert ro.premium_ok(0.30, 500, "HKD")                 # HK$150 ~ EUR 17
-    assert not ro.premium_ok(0.10, 500, "HKD")
-    assert ro.premium_ok(15.0, 100, "GBP")                 # 15 PENCE x 100 = GBP 15 ~ EUR 17.7
+    # Floor EUR 90 a contract (~USD 100, Rain 2026-12-16)
+    assert ro.premium_ok(1.10, 100, "USD")                 # $110 a contract ~ EUR 98
+    assert not ro.premium_ok(0.90, 100, "USD")             # $90 ~ EUR 80
+    assert ro.premium_ok(2.00, 500, "HKD")                 # HK$1000 ~ EUR 109
+    assert not ro.premium_ok(1.00, 500, "HKD")
+    assert ro.premium_ok(80.0, 100, "GBP")                 # 80 PENCE x 100 = GBP 80 ~ EUR 94
     assert not ro.premium_ok(0.0, 100, "USD") and not ro.premium_ok(float("nan"), 100, "USD")
 
 
@@ -453,9 +454,10 @@ def test_exit_call_plan_has_three_tiers():
     loss = ro.exit_call_plan(100.0, 92.0, today)
     assert loss["tier"] == "breakeven" and loss["strike"] == 100              # break-even within 20%
     deep = ro.exit_call_plan(100.0, 60.0, today)
-    assert deep["tier"] == "deep" and deep["strike"] == 68                    # ceil(60 x 1.12), below cost
-    assert deep["called_pnl_pct"] == pytest.approx(-32.0) and deep["pnl_pct"] == pytest.approx(-40.0)
-    assert deep["expiry"] > loss["expiry"]                                    # a month further out
+    assert deep["tier"] == "deep" and deep["strike"] == 100                   # at cost — never below (2026-12-16)
+    assert deep["called_pnl_pct"] == pytest.approx(0.0) and deep["pnl_pct"] == pytest.approx(-40.0)
+    assert deep["expiry"] == loss["expiry"]                                   # card names the near expiry...
+    assert (deep["horizon"] - today).days >= 170 and loss["horizon"] is None # ...the executor walks to the horizon
     assert ro.exit_call_plan(0, 50.0, today) is None
     assert ro.exit_call_plan(100.0, float("nan"), today) is None              # a shut market quotes NaN
 
@@ -490,20 +492,21 @@ def test_review_writes_a_call_card_beside_every_sell_or_reduce_card(monkeypatch)
     assert by["LOSS"]["strike"] == 100 and by["LOSS"]["quantity"] == 2 and by["LOSS"]["signal"] == "monthly_exit_call_breakeven"
     assert by["NEAR"]["strike"] == 104
     assert by["GAIN"]["strike"] == 130 and by["GAIN"]["signal"] == "monthly_exit_call_profit"
-    assert by["DEEP"]["strike"] == 68 and by["DEEP"]["signal"] == ro.EXIT_CALL_DEEP_SIGNAL
-    assert "-32.0% instead of -40.0%" in by["DEEP"]["rationale"]             # the card says the number
+    assert by["DEEP"]["strike"] == 100 and by["DEEP"]["signal"] == ro.EXIT_CALL_DEEP_SIGNAL   # at cost, never below (2026-12-16)
+    assert "never below the purchase price" in by["DEEP"]["rationale"] and "premium floor" in by["DEEP"]["rationale"]
     assert by["TRIM"]["quantity"] == 4                                        # covers the trim, not the lot
     assert all(kw["action"] == "sell_covered_call_review" and kw["source"] == "rescreen" for kw in made)
     assert {o["symbol"] for o in out} == set(by)
 
 
-def test_deep_tier_card_is_not_raised_to_the_average_cost(wired):
-    # Cost 100, price 60: the card offers 68 on purpose. The executor must not lift it to 100
-    # (no bid there) — only to the card's strike or 5% above today's price, whichever is higher.
+def test_deep_tier_card_is_raised_to_the_average_cost_too(wired):
+    # Cost 100, price 60. Until 2026-12-16 a deep card at 68 went out below cost on purpose; the XRO
+    # 63 call then capped a recovery (81.85 on a 74.61 cost). Now EVERY card — an old deep card
+    # still in the queue included — is lifted to the broker's average cost.
     ib = wired["ib"] = FakeIB([_stk(qty=300, avg=100.0)], close=60.0, strikes=(60, 65, 70, 75, 100, 105))
     sid = _card(action="sell_covered_call_review", qty=3, strike=68.0, right="C", signal=ro.EXIT_CALL_DEEP_SIGNAL)
     assert ro.execute_review_covered_call(sid) == "submitted"
-    assert ib.placed[0][0].strike == 70                                       # first listed strike >= 68
+    assert ib.placed[0][0].strike == 100                                      # never below cost
     # The same position on a break-even card IS lifted to cost.
     ib = wired["ib"] = FakeIB([_stk(qty=300, avg=100.0)], close=60.0, strikes=(60, 65, 70, 75, 100, 105))
     sid = _card(action="sell_covered_call_review", qty=3, strike=68.0, right="C", signal="monthly_exit_call_breakeven")
@@ -601,7 +604,9 @@ def test_button_plan_is_at_or_above_the_purchase_price():
     assert ro.button_call_plan(100.0, 92.0, today)["strike"] == 100                 # break-even
     assert ro.button_call_plan(100.0, 120.0, today)["strike"] == 126                # 5% above price when in profit
     deep = ro.button_call_plan(100.0, 60.0, today)
-    assert deep["strike"] == 100 and deep["far"] and deep["expiry"] > ro.button_call_plan(100.0, 92.0, today)["expiry"]
+    assert deep["strike"] == 100 and deep["far"] and deep["expiry"] == ro.button_call_plan(100.0, 92.0, today)["expiry"]
+    assert (deep["horizon"] - today).days >= 170                              # executor walks ~6 months out when far under cost
+    assert ro.button_call_plan(100.0, 92.0, today)["horizon"] is None
     assert ro.button_call_plan(100.0, float("nan"), today) is None
 
 
@@ -803,3 +808,67 @@ def test_tokyo_call_card_is_sent_with_the_smart_priced_spot(wired):
     assert order.totalQuantity == 2 and opt.exchange == "OSE.JPN"
     assert opt.strike == 58000.0                           # first listed strike at or above cost
     assert "SMART" in ib.asked                             # priced via SMART, ordered on OSE.JPN
+
+
+def test_call_expiry_walk_one_per_month_to_the_horizon():
+    today = date(2026, 12, 21)
+    exps = ["20261224", "20270115", "20270122", "20270219", "20270319", "20270326", "20270416",
+            "20270521", "20270618", "20270716", "20270820", "20270917", "20280121"]
+    assert ro.call_expiry_walk(exps, "20270219", today, far=False) == ["20270219", "20270319", "20270326"]
+    walk = ro.call_expiry_walk(exps, "20270219", today, far=True)
+    assert walk[0] == "20270219" and "20270326" not in walk                    # one per month, nearest the 3rd Friday
+    assert walk[-1] <= (today + timedelta(days=ro.DEEP_CALL_HORIZON_DAYS)).strftime("%Y%m%d")
+    assert "20280121" not in walk and "20270416" in walk
+
+
+class _WalkIB(FakeIB):
+    """Bids by expiry: the near months at an at-cost strike quote nothing, a far one pays."""
+    def __init__(self, *a, bids=None, exps=None, **k):
+        super().__init__(*a, **k)
+        self._bids, self._exps = bids or {}, exps or []
+    def reqSecDefOptParams(self, *a):
+        return [SimpleNamespace(exchange="SMART", tradingClass="X", multiplier="100",
+                                expirations=list(self._exps), strikes=list(self.strikes))]
+    # conId encodes strike AND expiry, as a real conId pins both; qualifying by conId restores them
+    def reqContractDetails(self, c):
+        if getattr(c, "secType", "") == "OPT":
+            i = self._exps.index(c.lastTradeDateOrContractMonth[:8])
+            return [SimpleNamespace(contract=SimpleNamespace(
+                        strike=float(k), conId=100000 * (i + 1) + 5000 + int(k * 10), multiplier="100",
+                        tradingClass="X", lastTradeDateOrContractMonth=c.lastTradeDateOrContractMonth))
+                    for k in self.strikes]
+        return [SimpleNamespace(validExchanges="SMART", minTick=0.01, marketRuleIds="")]
+    def qualifyContracts(self, c):
+        if getattr(c, "secType", "") == "OPT" and c.conId and not c.strike:
+            i, rest = divmod(c.conId, 100000)
+            for k in self.strikes:
+                if 5000 + int(k * 10) == rest:
+                    c.strike = k; c.symbol = "X"; c.right = "C"; c.multiplier = "100"; c.tradingClass = "X"
+                    c.lastTradeDateOrContractMonth = self._exps[i - 1]
+                    return [c]
+            return []
+        c.conId = c.conId or (222 if getattr(c, "secType", "") == "OPT" else 111)
+        return [c]
+    def reqMktData(self, c, *a):
+        b = self._bids.get(getattr(c, "lastTradeDateOrContractMonth", "")[:8], 0.0)
+        return SimpleNamespace(bid=b, ask=b + 0.1 if b else 0.0)
+
+
+def test_far_under_cost_walks_to_the_first_paying_expiry(wired):
+    d = lambda n: (date.today() + timedelta(days=n)).strftime("%Y%m%d")
+    exps = [d(40), d(70), d(100), d(130), d(400)]
+    ib = wired["ib"] = _WalkIB([_stk(qty=300, avg=100.0)], close=60.0, strikes=(60, 70, 100, 110),
+                               exps=exps, bids={d(40): 0.0, d(70): 0.0, d(100): 1.20, d(130): 2.50, d(400): 6.0})
+    sid = _card(action="sell_covered_call_review", qty=3, strike=100.0, right="C", expiry=d(40),
+                signal=ro.HOLDINGS_CALL_SIGNAL)
+    assert ro.execute_review_covered_call(sid) == "submitted"
+    opt, order = ib.placed[0]
+    assert opt.strike == 100 and opt.lastTradeDateOrContractMonth[:8] == d(100)   # first that pays, not the juiciest far one
+    assert order.lmtPrice == 1.20                                                 # (no FX table in tests: floor = any bid > 0)
+    # nothing pays within the horizon -> nothing sent
+    ib = wired["ib"] = _WalkIB([_stk(qty=300, avg=100.0)], close=60.0, strikes=(60, 70, 100, 110),
+                               exps=exps, bids={d(400): 6.0})
+    sid = _card(action="sell_covered_call_review", qty=3, strike=100.0, right="C", expiry=d(40),
+                signal=ro.HOLDINGS_CALL_SIGNAL)
+    assert ro.execute_review_covered_call(sid) != "submitted"
+    assert ib.placed == []

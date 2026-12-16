@@ -73,10 +73,15 @@ DIRECT_SELL_DAYS = 3              # GTD, not DAY (re-clicking daily defeats "a c
 # premium stay. Three tiers by where the price stands against cost:
 CALL_OTM_PCT = 0.05            # below cost: strike at break-even, or 5% up if that is higher
 EXIT_CALL_OTM_PROFIT = 0.08    # above cost: strike 8% up — paid to wait for a bit more
-EXIT_CALL_OTM_DEEP = 0.12      # deep below cost: strike 12% up — a smaller loss than selling now
-BREAKEVEN_REACH_PCT = 0.20     # break-even further than this has no bid: use the deep tier
+BREAKEVEN_REACH_PCT = 0.20     # break-even further than this has no near-dated bid: use the deep tier
 LOSS_CALL_MAX_OTM_PCT = BREAKEVEN_REACH_PCT
-EXIT_CALL_DEEP_SIGNAL = "monthly_exit_call_deep"   # the one tier whose strike sits BELOW cost
+# Deep tier (Rain, 2026-12-16, after the XRO 63 call capped a recovery to 81.85 on a 74.61 cost):
+# NEVER a strike below the net purchase price — "I'm not in a hurry selling the positions even if
+# they are deep down". The premium comes from TIME instead: the call goes ~6 months out, where a
+# strike at cost still has a bid. If even that has none (IREN −70%), the executor's premium floor
+# refuses and nothing is written — the shares wait.
+DEEP_CALL_HORIZON_DAYS = 180
+EXIT_CALL_DEEP_SIGNAL = "monthly_exit_call_deep"   # the far-dated at-cost tier (strike >= cost since 2026-12-16)
 MIN_CALL_BID = 0.20        # same floor the option side uses for a covered call (min_premium)
 MIN_CALL_DTE = 14
 # A name sold on an approved review card is not bought back by the compounder for this long.
@@ -118,9 +123,11 @@ def exit_call_plan(avg_cost: float, price: float, today: date) -> dict | None:
     profit    — price at or above cost: strike 8% above the price, ~45-60 days out.
     breakeven — below cost but the break-even is within 20%: strike at break-even (or 5% up),
                 ~45-60 days; called away means out at no loss.
-    deep      — break-even further than 20% away (a call there has no bid): strike 12% above the
-                price, a month further out so it still earns something. Called away realises a
-                smaller loss than selling today; the card says the number.
+    deep      — break-even further than 20% away: the SAME at-cost strike (never below the net
+                purchase price). The card names the near expiry; the executor walks the listed
+                expiries outward to `horizon` (DEEP_CALL_HORIZON_DAYS) and sends the FIRST whose bid
+                clears the premium floor — a juicier near expiry wins, a far one is the fallback,
+                nothing is written if none pays. Called away means out at no loss plus the premium.
     None when there is no usable price or cost."""
     if not price or price != price or price <= 0 or not avg_cost or avg_cost != avg_cost or avg_cost <= 0:
         return None                               # x != x rejects NaN (a closed market's quote)
@@ -129,9 +136,10 @@ def exit_call_plan(avg_cost: float, price: float, today: date) -> dict | None:
     elif avg_cost <= price * (1 + BREAKEVEN_REACH_PCT):
         tier, strike, expiry = "breakeven", loss_call_strike(avg_cost, price), review_call_expiry(today)
     else:
-        tier, strike, expiry = "deep", price * (1 + EXIT_CALL_OTM_DEEP), review_call_expiry(today + timedelta(days=30))
+        tier, strike, expiry = "deep", loss_call_strike(avg_cost, price), review_call_expiry(today)
     strike = float(math.ceil(strike))
     return {"tier": tier, "strike": strike, "expiry": expiry,
+            "horizon": today + timedelta(days=DEEP_CALL_HORIZON_DAYS) if tier == "deep" else None,
             "signal": EXIT_CALL_DEEP_SIGNAL if tier == "deep" else f"monthly_exit_call_{tier}",
             "pnl_pct": (price / avg_cost - 1) * 100,
             "called_pnl_pct": (strike / avg_cost - 1) * 100}
@@ -147,15 +155,18 @@ HOLDINGS_CALL_EXPIRES_HOURS = 24 * 100       # a resting GTC call may work for w
 
 def button_call_plan(avg_cost: float, price: float, today: date) -> dict | None:
     """Strike and expiry for the holdings-row button: the first strike at or above the purchase
-    price (at least 5% above today's price), ~45-60 days out — a month further when the purchase
-    price is more than 20% above today's price, where a short-dated call there earns nothing."""
+    price (at least 5% above today's price), ~45-60 days out. When the purchase price is more than
+    20% above today's price (`far`) the executor walks the expiries outward to `horizon`
+    (DEEP_CALL_HORIZON_DAYS) and sends the first whose bid clears the premium floor. The strike is
+    never below the purchase price (Rain, 2026-12-16)."""
     if not price or price != price or price <= 0 or not avg_cost or avg_cost != avg_cost or avg_cost <= 0:
         return None
     floor = max(float(avg_cost), float(price) * (1 + CALL_OTM_PCT))
     far = floor > price * (1 + BREAKEVEN_REACH_PCT)
-    expiry = review_call_expiry(today + timedelta(days=30)) if far else review_call_expiry(today)
+    expiry = review_call_expiry(today)
     strike = float(math.ceil(floor))
     return {"strike": strike, "expiry": expiry, "far": far,
+            "horizon": today + timedelta(days=DEEP_CALL_HORIZON_DAYS) if far else None,
             "pnl_pct": (price / avg_cost - 1) * 100, "called_pnl_pct": (strike / avg_cost - 1) * 100}
 
 
@@ -487,7 +498,10 @@ def _last_price(ib, contract) -> float | None:
 # Japan (OSE.JPN), the Netherlands (EUREX/FTA), London (ICEEU; chain strikes come in pence) and
 # Australia (ASX). Korea and Israel list no stock options.
 CALL_CURRENCIES = frozenset({"USD", "HKD", "JPY", "EUR", "GBP", "AUD"})
-MIN_CALL_PREMIUM_BASE = 15.0     # per contract, in the account's base currency (~ the US $0.20 x 100)
+# Rain, 2026-12-16: "the floor should be 100 USD per contract" — about EUR 90 in the EUR-base account.
+# Below this a call is not worth pledging the shares for; the far-under-cost expiry walk uses the same
+# floor to decide which expiry is the first that pays. (Was EUR 15 ≈ the US $0.20 x 100 bid floor.)
+MIN_CALL_PREMIUM_BASE = 90.0     # per contract, in the account's base currency (~ USD 100)
 
 
 def pick_chain(chains, shares: int, currency: str):
@@ -552,6 +566,37 @@ def strike_in_major(strike: float, spot_major: float) -> float:
     if spot_major and spot_major > 0 and k > 20 * spot_major:
         return k / 100.0
     return k
+
+
+def call_expiry_walk(expirations, first: str, today: date, far: bool) -> list[str]:
+    """Expiries the executor tries, in order. Near the cost: the card's expiry and the next two
+    (a strike may be missing from one class). Far under cost: the card's expiry, then ONE listed
+    expiry per later calendar month (the one nearest the third Friday — weeklies skipped, a quote
+    costs 2 s each) up to DEEP_CALL_HORIZON_DAYS, so the first that pays the premium floor wins."""
+    later = sorted(e for e in expirations if e > first)
+    if not far:
+        return [first] + later[:2]
+    horizon = (today + timedelta(days=DEEP_CALL_HORIZON_DAYS)).strftime("%Y%m%d")
+    by_month: dict[str, str] = {}
+    for e in later:
+        if e > horizon or len(e) < 8:
+            continue
+        m = e[:6]
+        if m == first[:6]:
+            continue
+        if m not in by_month or abs(int(e[6:8]) - 17) < abs(int(by_month[m][6:8]) - 17):
+            by_month[m] = e
+    return [first] + [by_month[m] for m in sorted(by_month)]
+
+
+def _option_bid_ask(ib, opt):
+    """One snapshot quote of a resolved option under the portfolio lock."""
+    from src.portfolio.connection import get_portfolio_lock
+    with get_portfolio_lock():
+        ticker = ib.reqMktData(opt, "", True, False)
+        ib.sleep(2)
+        ib.cancelMktData(opt)
+    return ticker.bid, ticker.ask
 
 
 def resolve_call(ib, stock, chain, expiry: str, floor: float, spot_major: float | None = None):
@@ -860,32 +905,43 @@ def execute_review_covered_call(suggestion_id: int) -> str:
         spot = float(qu.quote_to_major(spot_quote, ccy))     # strikes, cost and the card are in major units
 
         # Never below the card's strike, never closer than 5% to today's price, and — except for
-        # the deep tier, whose whole point is a strike below cost that still beats selling now —
-        # never below the broker's average cost. Whichever is highest.
-        cost_floor = 0.0 if card.get("signal") == EXIT_CALL_DEEP_SIGNAL else book.avg_cost
+        # The broker's average cost is the floor for EVERY card since 2026-12-16 (the deep tier used
+        # to sit below cost on purpose; the XRO 63 call then capped a recovery to 81.85 on 74.61).
+        cost_floor = book.avg_cost
         floor = max(float(card["strike"] or 0), spot * (1 + CALL_OTM_PCT), cost_floor)
 
         expiry = pick_expiry(chain.expirations, card["expiry"], date.today())
         if not expiry:
             return _set(suggestion_id, "pending", "Nothing sent: no listed expiry far enough out.")
-        # The nearest expiry may list no strike above the floor (AstraZeneca's November class
-        # stopped at 135 against a 136 floor); walk to the next expiries before giving up.
-        opt = None
-        for exp_try in [expiry] + [e for e in sorted(chain.expirations) if e > expiry][:2]:
-            opt = resolve_call(ib, stock, chain, exp_try, floor, spot)
-            if opt is not None:
-                break
+        # Far under cost (the at-cost floor more than 20% above the spot — FSLR −41%, IREN −71%): a
+        # near-dated call at cost has no bid. Rain, 2026-12-16: never lower the strike — walk the
+        # listed expiries from the card's outward, one per month, up to DEEP_CALL_HORIZON_DAYS, and
+        # send the FIRST whose bid clears the premium floor. A juicier near expiry wins over a far
+        # one; if none pays, nothing goes out and the shares wait. Otherwise (the common case) the
+        # nearest expiry may merely list no strike above the floor (AstraZeneca's November class
+        # stopped at 135 against a 136 floor): try the next two before giving up.
+        far = floor > spot * (1 + BREAKEVEN_REACH_PCT)
+        candidates = call_expiry_walk(chain.expirations, expiry, date.today(), far)
+        opt, bid, ask = None, None, None
+        for exp_try in candidates:
+            o = resolve_call(ib, stock, chain, exp_try, floor, spot)
+            if o is None:
+                continue
+            b_, a_ = _option_bid_ask(ib, o)
+            if far and not premium_ok(b_, lot, ccy):
+                log.info("review_call_expiry_walk_no_bid", symbol=symbol, expiry=exp_try, strike=o.strike, bid=b_)
+                continue
+            opt, bid, ask = o, b_, a_
+            break
         if opt is None:
+            if far:
+                return _retry_or_release(
+                    suggestion_id, f"no worthwhile bid for a call at or above {floor:.2f} {ccy} on any "
+                                   f"listed expiry up to {candidates[-1] if candidates else expiry}")
             return _set(suggestion_id, "pending",
                         f"Nothing sent: no listed call at or above {floor:.2f} {ccy} for {expiry} or the two expiries after it.")
         expiry = opt.lastTradeDateOrContractMonth[:8]
         strike_major = strike_in_major(opt.strike, spot)
-
-        with get_portfolio_lock():
-            ticker = ib.reqMktData(opt, "", True, False)
-            ib.sleep(2)
-            ib.cancelMktData(opt)
-        bid, ask = ticker.bid, ticker.ask
         if not premium_ok(bid, lot, ccy):
             return _retry_or_release(
                 suggestion_id, f"no worthwhile bid for the {strike_major:g} call {expiry} on {chain.exchange}")
