@@ -331,9 +331,12 @@ def _upsert_injections(deposits: List[Dict], account_id: str | None) -> int:
             txid = dep.get("transaction_id") or ""
             existing = None
             if txid:
-                # trailing space in both stored value and pattern prevents txid:12 matching txid:123
+                # trailing space in both stored value and pattern prevents txid:12 matching txid:123.
+                # 2026-12-16 (Rain): NOT scoped to account_id — an IBKR transactionID is unique across the
+                # login, and a row hand-retagged to another account (a wire that passed through the options
+                # master into a partition) must not be re-inserted here on the next sync (it was: the
+                # options Total Invested jumped back up two days after the retag).
                 existing = db.query(PortfolioCapitalInjection).filter(
-                    PortfolioCapitalInjection.account_id == account_id,
                     PortfolioCapitalInjection.notes.like(f"txid:{txid} %"),
                 ).first()
             if existing is None:

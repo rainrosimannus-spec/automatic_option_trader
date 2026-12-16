@@ -76,3 +76,24 @@ def test_no_deposits_keeps_all_bootstrap(temp_db, monkeypatch):
     assert added == 0
     with db_mod.get_db() as db:
         assert db.query(PortfolioCapitalInjection).count() == 1  # bootstrap preserved
+
+
+def test_txid_already_booked_under_another_account_is_not_reinserted(temp_db, monkeypatch):
+    """2026-12-16 (Rain): a wire passed through the options master into a partition account and was
+    hand-retagged to the partition's account_id; the next nightly sync re-inserted it under the options
+    account because the txid lookup was scoped to account_id. A transactionID is unique across the
+    login — one row per txid, whichever account it is filed under."""
+    monkeypatch.setattr(ci, "_get_fx_rate_to_usd", lambda cur, date: 1.09)
+    monkeypatch.setattr("src.portfolio.bridge.bump_bridge_benchmark", lambda *a, **k: None)
+    with db_mod.get_db() as db:
+        db.add(PortfolioCapitalInjection(
+            date="2026-12-09", amount_original=10000.0, currency="EUR", eur_usd_rate=1.09,
+            amount_usd=10894.0, notes="txid:11 CASH RECEIPTS [retagged]", source="ibkr_flex",
+            account_id="U999"))
+        db.commit()
+    added = ci._upsert_injections([{"date": "2026-12-09", "amount_original": 10000.0, "currency": "EUR",
+                                    "notes": "CASH RECEIPTS", "transaction_id": "11"}], "U111")
+    assert added == 0
+    with db_mod.get_db() as db:
+        rows = db.query(PortfolioCapitalInjection).all()
+        assert len(rows) == 1 and rows[0].account_id == "U999"
