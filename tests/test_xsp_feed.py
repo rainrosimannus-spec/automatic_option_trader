@@ -55,7 +55,8 @@ def test_refresh_uses_cached_chain_and_publishes(tmp_path, monkeypatch):
     from types import SimpleNamespace as N
     import src.broker.market_data as md
     calls = {"params": 0, "ticks": []}
-    monkeypatch.setattr(md, "get_index_spot", lambda sym, ex, waits=None: 696.4)
+    monkeypatch.setattr(md, "_fmp_index_quote", lambda sym, max_age_secs=120.0: (696.4, datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)))
+    monkeypatch.setattr(md, "get_index_spot_quote", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked IBKR for the level")))
     def params(sym, ex):
         calls["params"] += 1
         return (["20261217", "20261218", "20261221"], [float(k) for k in range(600, 760)], 1)
@@ -101,7 +102,8 @@ def test_job_skips_outside_the_session_and_when_the_dir_is_unwritable(monkeypatc
 def test_feed_yields_when_the_ib_lock_is_busy(tmp_path, monkeypatch):
     from types import SimpleNamespace as N
     import src.broker.market_data as md
-    monkeypatch.setattr(md, "get_index_spot", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked IBKR")))
+    monkeypatch.setattr(md, "_fmp_index_quote", lambda *a, **k: None)
+    monkeypatch.setattr(md, "get_index_spot_quote", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked IBKR")))
     monkeypatch.setattr(xf, "ib_free", lambda timeout: False)
     cfg = N(symbol="XSP", exchange="CBOE", trading_class="XSP", band_pct=0.10, dtes=[1, 2], settle_secs=3.0,
             batch=45, dir=str(tmp_path), lock_wait_secs=0.5)
@@ -149,3 +151,48 @@ def test_feed_is_quiet_after_scan_times_but_the_scan_publishes_itself(monkeypatc
     assert ran == []
     jobs.job_xsp_feed(after_scan=True)       # called by the scan itself → publishes
     assert ran == [1]
+
+
+def test_feed_falls_back_to_ibkr_delayed_when_fmp_has_nothing_fresh(tmp_path, monkeypatch):
+    """FMP stale/missing → the IBKR delayed tick is used (lock probed first) and labelled as such."""
+    from types import SimpleNamespace as N
+    import sqlite3
+    import src.broker.market_data as md
+    monkeypatch.setattr(md, "_fmp_index_quote", lambda *a, **k: None)
+    seen = {}
+    def ibkr(sym, ex, waits=None, fmp=True):
+        seen["fmp"] = fmp
+        return (701.2, datetime(2026, 12, 17, 15, 1, tzinfo=timezone.utc), "ibkr_delayed")
+    monkeypatch.setattr(md, "get_index_spot_quote", ibkr)
+    monkeypatch.setattr(md, "get_index_option_params",
+                        lambda sym, ex: (["20261218", "20261221"], [float(k) for k in range(600, 760)], 1))
+    monkeypatch.setattr(md, "get_index_option_chain_ticks",
+                        lambda sym, exp, strikes, right, ex, tc, settle_secs: {k: (1.0, 1.1, None) for k in strikes})
+    monkeypatch.setattr(xf, "ib_free", lambda timeout: True)
+    cfg = N(symbol="XSP", exchange="CBOE", trading_class="XSP", band_pct=0.10, dtes=[1, 2], settle_secs=3.0,
+            batch=45, dir=str(tmp_path), lock_wait_secs=0.5)
+    out = xf.XspQuoteFeed(cfg).refresh(today=date(2026, 12, 17))
+    assert seen["fmp"] is False                      # the feed asked IBKR only as the backup
+    assert out["index"] == {"level": 701.2, "time": "2026-12-17T15:01:00+00:00", "source": "ibkr_delayed"}
+    con = sqlite3.connect(tmp_path / xf.DB_NAME)
+    assert con.execute("SELECT level, source FROM index_level").fetchone() == (701.2, "ibkr_delayed")
+    con.close()
+
+
+def test_feed_publishes_fmp_level_with_its_print_time(tmp_path, monkeypatch):
+    from types import SimpleNamespace as N
+    import src.broker.market_data as md
+    monkeypatch.setattr(md, "_fmp_index_quote",
+                        lambda sym, max_age_secs=120.0: (713.18, datetime(2026, 12, 17, 15, 18, 37, tzinfo=timezone.utc)))
+    monkeypatch.setattr(md, "get_index_spot_quote", lambda *a, **k: (_ for _ in ()).throw(AssertionError("asked IBKR")))
+    monkeypatch.setattr(md, "get_index_option_params",
+                        lambda sym, ex: (["20261218", "20261221"], [float(k) for k in range(600, 760)], 1))
+    monkeypatch.setattr(md, "get_index_option_chain_ticks",
+                        lambda sym, exp, strikes, right, ex, tc, settle_secs: {k: (1.0, 1.1, None) for k in strikes})
+    monkeypatch.setattr(xf, "ib_free", lambda timeout: (_ for _ in ()).throw(AssertionError("probed the lock for the level")))
+    cfg = N(symbol="XSP", exchange="CBOE", trading_class="XSP", band_pct=0.10, dtes=[1, 2], settle_secs=3.0,
+            batch=1000, dir=str(tmp_path), lock_wait_secs=0.5)
+    # batch 1000 → one burst per expiry; the lock IS probed before each burst, so allow it there
+    monkeypatch.setattr(xf, "ib_free", lambda timeout: True)
+    out = xf.XspQuoteFeed(cfg).refresh(today=date(2026, 12, 17))
+    assert out["index"] == {"level": 713.18, "time": "2026-12-17T15:18:37+00:00", "source": "fmp"}

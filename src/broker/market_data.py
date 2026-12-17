@@ -4,7 +4,7 @@ All contract creation uses per-stock exchange and currency from the watchlist.
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from ib_insync import Stock, Index, Option, Contract, OptionChain
@@ -1341,14 +1341,60 @@ def _index_spot_once(sym: str, exchange: str, wait: float) -> Optional[float]:
     return None
 
 
-def get_index_spot(symbol: str = "XSP", exchange: str = "CBOE", waits=_INDEX_SPOT_WAITS) -> Optional[float]:
-    """Live/last value of a CBOE index (XSP, SPX). Falls back to SPX/10 for XSP when the
-    mini index itself has no quote. None when nothing usable comes back.
+_FMP_INDEX_MAX_AGE_SECS = 120.0
+_FMP_INDEX_SYMBOLS = {            # FMP ticker, scale → level of the CBOE index asked for
+    "XSP": (("^XSP", 1.0), ("^SPX", 0.1), ("^GSPC", 0.1)),
+    "SPX": (("^SPX", 1.0), ("^GSPC", 1.0)),
+}
 
-    Retries (2026-12-01): the 10:10 ET XSP scan lost its single 3 s request to a transient
-    Error 354 and the sleeve sold nothing that morning, while both indexes answered a
-    read-only client minutes later. Each attempt waits longer than the last (3, 5, 8 s) and
-    tries the index then SPX/10 before the next one; ~30 s worst case, once or twice a day."""
+
+def _fmp_index_quote(symbol: str, max_age_secs: float = _FMP_INDEX_MAX_AGE_SECS
+                     ) -> Optional[tuple[float, datetime]]:
+    """Real-time level of a CBOE index from FMP's /quote (^XSP itself; ^SPX/10 stands in when the
+    mini index is missing) as (level, quote_time UTC). None when FMP has nothing or the print is
+    older than max_age_secs — outside the index's hours the last print is stale by design, so the
+    caller falls back to IBKR's frozen value. Runs outside the IB lock.
+    2026-12-17 (Rain): the API login has no CBOE index subscription, so the IBKR path below is the
+    15-minute DELAYED tick (Error 10167) and the trader's connection stopped receiving it for whole
+    mornings (10:10 ET scan sold nothing on 12-15 and 12-17) while a fresh client got it at once."""
+    try:
+        from src.portfolio.fmp import _get
+    except Exception:
+        return None
+    now = datetime.now(timezone.utc)
+    for fsym, scale in _FMP_INDEX_SYMBOLS.get(symbol, (("^" + symbol, 1.0),)):
+        try:
+            q = _get("quote", fsym)
+            q = q[0] if isinstance(q, list) and q else (q if isinstance(q, dict) else None)
+            if not q or not q.get("price") or not q.get("timestamp"):
+                continue
+            level = float(q["price"]) * scale
+            qt = datetime.fromtimestamp(int(q["timestamp"]), tz=timezone.utc)
+            age = (now - qt).total_seconds()
+            if level <= 0:
+                continue
+            if age > max_age_secs:
+                log.info("index_spot_fmp_stale", symbol=symbol, fmp_symbol=fsym, age_secs=round(age), level=level)
+                continue
+            return (level, qt)
+        except Exception as e:
+            log.debug("index_spot_fmp_error", symbol=symbol, fmp_symbol=fsym, error=str(e))
+    return None
+
+
+def get_index_spot_quote(symbol: str = "XSP", exchange: str = "CBOE", waits=_INDEX_SPOT_WAITS,
+                         fmp: bool = True) -> Optional[tuple[float, datetime, str]]:
+    """(level, quote_time UTC, source) of a CBOE index, or None. Source "fmp" = FMP real-time print
+    no older than _FMP_INDEX_MAX_AGE_SECS; "ibkr_delayed" = IBKR's tick on this login (15 min
+    delayed, no index subscription), tried only when FMP has nothing fresh or fmp=False.
+
+    IBKR retries (2026-12-01): each attempt waits longer than the last (3, 5, 8 s) and tries the
+    index then SPX/10 before the next one; ~30 s worst case."""
+    if fmp:
+        r = _fmp_index_quote(symbol)
+        if r is not None:
+            return (r[0], r[1], "fmp")
+        log.warning("index_spot_fmp_unavailable", symbol=symbol)
     for i, wait in enumerate(waits):
         v = _index_spot_once(symbol, exchange, wait)
         if v is None and symbol == "XSP":
@@ -1357,9 +1403,17 @@ def get_index_spot(symbol: str = "XSP", exchange: str = "CBOE", waits=_INDEX_SPO
         if v is not None:
             if i:
                 log.info("index_spot_retry_ok", symbol=symbol, attempt=i + 1, spot=v)
-            return v
+            return (v, datetime.now(timezone.utc), "ibkr_delayed")
         log.warning("index_spot_retry", symbol=symbol, attempt=i + 1, attempts=len(waits), waited=wait)
     return None
+
+
+def get_index_spot(symbol: str = "XSP", exchange: str = "CBOE", waits=_INDEX_SPOT_WAITS,
+                   fmp: bool = True) -> Optional[float]:
+    """Level of a CBOE index (XSP, SPX): FMP real-time first, IBKR delayed as backup — see
+    get_index_spot_quote. None when neither has anything usable."""
+    r = get_index_spot_quote(symbol, exchange, waits, fmp=fmp)
+    return r[0] if r else None
 
 
 def get_index_option_params(symbol: str = "XSP", exchange: str = "CBOE") -> tuple[list[str], list[float], Optional[int]]:

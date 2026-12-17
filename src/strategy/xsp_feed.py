@@ -38,12 +38,13 @@ README = """XSP quote feed — written by the options trader, read-only for ever
 Files (replaced whole on every refresh, about once a minute 09:30-16:00 ET on trading days):
   xsp_quotes.json  one JSON document, see below
   xsp_quotes.db    SQLite with the same content: tables meta(key,value),
-                   index_level(symbol, level, quote_time), put_quotes(expiry, dte, strike, bid, ask, quote_time)
+                   index_level(symbol, level, quote_time, source), put_quotes(expiry, dte, strike, bid, ask, quote_time)
 
 JSON layout:
   generated_at   ISO-8601 UTC time the snapshot was published
   symbol         "XSP"
-  index          {"level": <float>, "time": <ISO-8601 UTC when the level was read>}
+  index          {"level": <float>, "time": <ISO-8601 UTC of the index print>,
+                  "source": "fmp" (real-time print) | "ibkr_delayed" (15-minute delayed tick, backup)}
   band           {"low": <index × (1 − band_pct)>, "high": <index>, "pct": <band_pct>}
   expiries       [{"expiry": "YYYYMMDD", "dte": <trading days out>,
                    "puts": [{"strike": <float>, "bid": <float|null>, "ask": <float|null>,
@@ -85,12 +86,13 @@ def _iso(ts) -> Optional[str]:
 
 
 def build_payload(symbol: str, spot: float, spot_time, band_pct: float,
-                  quotes: list[tuple[str, int, dict]]) -> dict:
-    """quotes: [(expiry, dte, {strike: (bid, ask, tick_time)})] → the JSON document."""
+                  quotes: list[tuple[str, int, dict]], source: str = "ibkr_delayed") -> dict:
+    """quotes: [(expiry, dte, {strike: (bid, ask, tick_time)})] → the JSON document.
+    source: "fmp" (real-time print) or "ibkr_delayed" (15-minute delayed tick)."""
     return {
         "generated_at": _iso(datetime.now(timezone.utc)),
         "symbol": symbol,
-        "index": {"level": round(float(spot), 4), "time": _iso(spot_time)},
+        "index": {"level": round(float(spot), 4), "time": _iso(spot_time), "source": source},
         "band": {"low": round(spot * (1.0 - band_pct), 2), "high": round(spot, 2), "pct": band_pct},
         "expiries": [
             {"expiry": exp, "dte": dte,
@@ -127,15 +129,16 @@ def write_sqlite(payload: dict, directory: Path) -> Path:
         con.executescript("""
             PRAGMA journal_mode=DELETE;
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE index_level (symbol TEXT, level REAL, quote_time TEXT);
+            CREATE TABLE index_level (symbol TEXT, level REAL, quote_time TEXT, source TEXT);
             CREATE TABLE put_quotes (expiry TEXT, dte INTEGER, strike REAL, bid REAL, ask REAL, quote_time TEXT);
         """)
         con.executemany("INSERT INTO meta VALUES (?, ?)", [
             ("generated_at", payload["generated_at"]), ("symbol", payload["symbol"]),
             ("band_low", str(payload["band"]["low"])), ("band_high", str(payload["band"]["high"])),
             ("band_pct", str(payload["band"]["pct"]))])
-        con.execute("INSERT INTO index_level VALUES (?, ?, ?)",
-                    (payload["symbol"], payload["index"]["level"], payload["index"]["time"]))
+        con.execute("INSERT INTO index_level VALUES (?, ?, ?, ?)",
+                    (payload["symbol"], payload["index"]["level"], payload["index"]["time"],
+                     payload["index"].get("source", "ibkr_delayed")))
         con.executemany("INSERT INTO put_quotes VALUES (?, ?, ?, ?, ?, ?)", [
             (e["expiry"], e["dte"], p["strike"], p["bid"], p["ask"], p["time"])
             for e in payload["expiries"] for p in e["puts"]])
@@ -191,17 +194,24 @@ class XspQuoteFeed:
         return self._expirations, self._strikes
 
     def refresh(self, today: Optional[date] = None) -> Optional[dict]:
-        from src.broker.market_data import get_index_spot, get_index_option_chain_ticks
+        from src.broker.market_data import _fmp_index_quote, get_index_spot_quote, get_index_option_chain_ticks
         today = today or date.today()
         wait = float(getattr(self.cfg, "lock_wait_secs", 0.5) or 0.0)
-        if not ib_free(wait):
-            log.debug("xsp_feed_yielded", step="spot")
-            return None
-        spot = get_index_spot(self.cfg.symbol, self.cfg.exchange, waits=(3.0,))
-        if not spot:
-            log.info("xsp_feed_no_spot")
-            return None
-        spot_time = datetime.now(timezone.utc)
+        # Index level: FMP's real-time print first (no IB lock, no request on the trader's
+        # connection); IBKR's delayed tick only when FMP has nothing fresh. 2026-12-17: the
+        # trader's connection received no delayed index tick for most of the morning.
+        q = _fmp_index_quote(self.cfg.symbol)
+        if q is not None:
+            spot, spot_time, source = q[0], q[1], "fmp"
+        else:
+            if not ib_free(wait):
+                log.debug("xsp_feed_yielded", step="spot")
+                return None
+            r = get_index_spot_quote(self.cfg.symbol, self.cfg.exchange, waits=(3.0,), fmp=False)
+            if not r:
+                log.info("xsp_feed_no_spot")
+                return None
+            spot, spot_time, source = r
         exps, strikes = self._chain(today)
         if not exps:
             log.info("xsp_feed_no_chain")
@@ -219,9 +229,9 @@ class XspQuoteFeed:
                     self.cfg.symbol, exp, band[i:i + batch], "P", self.cfg.exchange, self.cfg.trading_class,
                     settle_secs=float(self.cfg.settle_secs)))
             quotes.append((exp, dte, ticks))
-        payload = build_payload(self.cfg.symbol, spot, spot_time, float(self.cfg.band_pct), quotes)
+        payload = build_payload(self.cfg.symbol, spot, spot_time, float(self.cfg.band_pct), quotes, source=source)
         publish(payload, Path(self.cfg.dir))
         n = sum(1 for e in payload["expiries"] for p in e["puts"] if p["bid"] is not None)
-        log.info("xsp_feed_published", spot=round(spot, 2), expiries=[e["expiry"] for e in payload["expiries"]],
+        log.info("xsp_feed_published", spot=round(spot, 2), source=source, expiries=[e["expiry"] for e in payload["expiries"]],
                  strikes=len(band), quoted=n, dir=str(self.cfg.dir))
         return payload
