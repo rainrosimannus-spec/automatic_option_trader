@@ -616,6 +616,29 @@ class AppConfig(BaseModel):
 
 
 # ── Phase 2 (2026-11-04): cash-settled INDEX PUT sleeve ──────────────────────
+class XspFeedConfig(BaseModel):
+    """XSP quote feed for a second trader on this machine (Rain 2026-12-17): the index level and the
+    put bid/ask band (next two expiries, strikes from band_pct under the index to the index) published
+    once a minute in US trading hours to world-readable JSON + SQLite files that are REPLACED whole on
+    every refresh (no history). Read-only for the consumer. `dir` must be readable by the other Linux
+    user: a directory outside this home (e.g. /srv/trader-share/xsp, owned by the trader's user, 0755)."""
+    enabled: bool = True
+    dir: str = "/srv/trader-share/xsp"
+    interval_secs: int = 60
+    band_pct: float = 0.10                # strikes from 10% under the index up to the index
+    dtes: list[int] = [1, 2]              # trading days out — the consumer sells 1 and 2 days out
+    settle_secs: float = 3.0              # one quote burst's wait per batch
+    batch: int = 45                       # contracts per burst (IBKR's default line allotment is 100)
+    # Never jam the trader's own jobs (Rain): before every IBKR step the feed waits at most this long
+    # for the connection lock, else it yields and tries again next minute; and it stays quiet for
+    # quiet_after_scan_min after each XSP scan time, the scan job publishing a fresh snapshot itself.
+    lock_wait_secs: float = 0.5
+    quiet_after_scan_min: int = 3
+    symbol: str = "XSP"
+    exchange: str = "CBOE"
+    trading_class: str = "XSP"
+
+
 class IndexPutConfig(BaseModel):
     """Short XSP (mini-SPX, cash-settled, European) puts beside the single-name wheel.
 
@@ -809,6 +832,7 @@ class Settings(BaseModel):
     web: WebConfig = WebConfig()
     portfolio: PortfolioConfig = PortfolioConfig()
     index_puts: IndexPutConfig = IndexPutConfig()
+    xsp_feed: XspFeedConfig = XspFeedConfig()
     scottish: ScottishConfig = ScottishConfig()   # Scottish Looser (2026-12-05): own module, no import cycle
     rumor: RumorConfig = RumorConfig()            # Rumor (2026-12-10): public-catalyst day trader, ships disarmed + dry run
     arena: ArenaConfig = ArenaConfig()            # Arena (2026-12-11): trader vs Scottish vs Rumor scoreboard, own db, read-only sources

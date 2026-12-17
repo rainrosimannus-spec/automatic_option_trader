@@ -12,6 +12,7 @@ Market sessions (local time):
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from datetime import datetime, timedelta
 from functools import partial, wraps
@@ -1331,6 +1332,12 @@ def job_index_put_scan():
         log.error("index_put_scan_error", error=str(e))
     finally:
         _scan_lock.release()
+    # Rain 2026-12-17: the shared XSP feed publishes right after the scan, from the same chain the
+    # scan used (cached per day) and fresh quotes — sequential, so it never contends with the scan.
+    try:
+        job_xsp_feed(after_scan=True)
+    except Exception as e:
+        log.debug("xsp_feed_after_scan_error", error=str(e))
 
 
 def job_xsp_gth_quote_log(time_et: str):
@@ -1403,6 +1410,69 @@ def job_shadow_universe_refresh(force: bool = False):
         log.info("shadow_universe_refreshed", **{k: (v if k != "empty" else len(v)) for k, v in res.items()})
     except Exception as e:
         log.error("shadow_universe_refresh_error", error=str(e))
+
+
+_xsp_feed_singleton = None
+_xsp_feed_dir_warned = False
+
+
+def _xsp_feed_quiet(now_et, scan_times: list, quiet_min: int) -> bool:
+    """True inside [scan time, scan time + quiet_min) ET for any XSP scan time — the per-minute feed
+    stays out of the scan's way; the scan job publishes a snapshot itself when it is done."""
+    for t in scan_times or []:
+        try:
+            hh, mm = [int(x) for x in str(t).split(":")]
+        except ValueError:
+            continue
+        start = now_et.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if start <= now_et < start + timedelta(minutes=int(quiet_min)):
+            return True
+    return False
+
+
+def job_xsp_feed(after_scan: bool = False):
+    """XSP quote feed for the second trader on this machine (Rain 2026-12-17): once a minute in US
+    index hours, publish the index level + put bid/ask band to world-readable files, replaced whole.
+    Read-only market data — runs even when trading is paused; skipped when disconnected, outside
+    the session, in the quiet minutes after an XSP scan time (unless called BY the scan, after_scan),
+    or when the share directory cannot be written (logged once). Inside, every IBKR step first probes
+    the connection lock and yields the minute rather than queue behind another job."""
+    global _xsp_feed_singleton, _xsp_feed_dir_warned
+    _ensure_event_loop()
+    from src.core.config import get_settings as _gs
+    s = _gs()
+    cfg = getattr(s, "xsp_feed", None)
+    if cfg is None or not cfg.enabled or not is_connected():
+        return
+    from src.strategy.index_puts import us_index_session_now
+    open_, _why = us_index_session_now()
+    if not open_:
+        return
+    if not after_scan:
+        now_et = datetime.now(pytz.timezone("US/Eastern"))
+        if _xsp_feed_quiet(now_et, getattr(getattr(s, "index_puts", None), "scan_times_et", None) or [],
+                           int(getattr(cfg, "quiet_after_scan_min", 3) or 0)):
+            return
+    from pathlib import Path
+    d = Path(cfg.dir)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        if not os.access(d, os.W_OK):
+            raise PermissionError(str(d))
+    except Exception as e:
+        if not _xsp_feed_dir_warned:
+            log.warning("xsp_feed_dir_unavailable", dir=str(d), error=str(e),
+                        hint="sudo mkdir -p DIR && sudo chown <trader user> DIR && sudo chmod 755 DIR")
+            _xsp_feed_dir_warned = True
+        return
+    _xsp_feed_dir_warned = False
+    try:
+        from src.strategy.xsp_feed import XspQuoteFeed
+        if _xsp_feed_singleton is None:
+            _xsp_feed_singleton = XspQuoteFeed(cfg)
+        _xsp_feed_singleton.refresh()
+    except Exception as e:
+        log.error("xsp_feed_error", error=str(e))
 
 
 def job_index_put_manage():
@@ -2181,6 +2251,17 @@ def create_scheduler() -> BackgroundScheduler:
             name="Index Put Manage (stop + settlement)",
             max_instances=1,
         )
+        # XSP quote feed for the second trader on this machine (Rain 2026-12-17): every interval,
+        # the job itself gates on the US index session and on the share directory.
+        _feed_cfg = getattr(_gs_idx(), "xsp_feed", None)
+        if _feed_cfg is not None and _feed_cfg.enabled:
+            scheduler.add_job(
+                job_xsp_feed,
+                IntervalTrigger(seconds=max(20, int(_feed_cfg.interval_secs))),
+                id="xsp_feed",
+                name="XSP quote feed (shared file, read-only consumer)",
+                max_instances=1, coalesce=True,
+            )
         # Read-only GTH quote log (Rain 2026-12-08): 02:00 / 07:00 / 10:12 ET, Mon–Fri (Monday 02:00 ET
         # is the Sunday-night session). Registered whenever the sleeve is; the job itself checks the flag.
         for _t in (getattr(_gs_idx().index_puts, "gth_log_times_et", None) or []):
