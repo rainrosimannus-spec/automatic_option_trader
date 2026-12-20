@@ -82,6 +82,14 @@ def _page_data() -> dict:
         all_fills = list(s.scalars(select(sdb.Order).where(sdb.Order.status.in_(("filled", "partial")))).all())
         all_decisions = list(s.execute(select(sdb.Decision.id, sdb.Decision.tactic)).all())
         all_snaps = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv, sdb.Snapshot.spy).order_by(sdb.Snapshot.id.asc())).all())
+        # 2026-12-20 feedback loop + heartbeat
+        reviews = list(s.scalars(select(sdb.Review).order_by(sdb.Review.id.desc()).limit(30)).all())
+        all_reviews = list(s.scalars(select(sdb.Review)).all())
+        principles = sdb.active_principles(s)
+        hb_state = {k: sdb.get_state(s, k, "") for k in ("last_heartbeat", "gateway_down_since", "gateway_alert_at")}
+        review_theses = {d.id: d for d in s.query(sdb.Decision).filter(sdb.Decision.id.in_([r.decision_id for r in reviews])).all()} if reviews else {}
+    from src.scottish import heartbeat as hb
+    from src.scottish.review import calibration, account_curve
     series = [{"t": sn.ts.strftime("%m-%d %H:%M"), "nlv": sn.nlv} for sn in reversed(snaps)]
     dec_rows = []
     for d in decisions:
@@ -107,6 +115,9 @@ def _page_data() -> dict:
         "per_pos_cap": nlv * cfg.rails.per_position_max_loss_pct, "commissions": realized_comm,
         "tokens_in": sum(d.input_tokens for d in decisions), "tokens_out": sum(d.output_tokens for d in decisions),
         "scorecard": sorted(scorecard.items(), key=lambda kv: -kv[1]["pnl"]), "bench": bench,
+        "reviews": [(r, review_theses.get(r.decision_id)) for r in reviews], "calibration": calibration(all_reviews),
+        "principles": principles, "heartbeat": hb.status(hb_state, datetime.utcnow()),
+        "curve": account_curve([_NS(ts=t, nlv=n) for t, n, _sp in all_snaps]),
         "now": datetime.utcnow(),
     }
 
@@ -121,7 +132,9 @@ async def scottish_page(request: Request):
                 "perf": {"labels": [], "actual": [], "target": [], "halt": None},
                 "decisions": [], "orders": [], "rules": [], "journal": [], "state": {}, "nlv": 0, "peak": 0, "day0": 0,
                 "start_nlv": 0, "ret_total": 0, "dd_peak": 0, "dd_day": 0, "halt_line": 0, "day_halt_line": 0,
-                "per_pos_cap": 0, "commissions": 0, "tokens_in": 0, "tokens_out": 0, "now": datetime.utcnow()}
+                "per_pos_cap": 0, "commissions": 0, "tokens_in": 0, "tokens_out": 0, "now": datetime.utcnow(),
+                "reviews": [], "calibration": {"n": 0}, "principles": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0},
+                "curve": None}
     return templates.TemplateResponse("scottish.html", {"request": request, **data})
 
 
@@ -130,6 +143,7 @@ async def scottish_status():
     try:
         d = _page_data()
         return JSONResponse({"armed": d["armed"], "nlv": d["nlv"], "peak": d["peak"], "dd_peak": d["dd_peak"], "dd_day": d["dd_day"],
+                             "heartbeat": {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in d["heartbeat"].items()},
                              "state": d["last"].account_state if d["last"] else "n/a", "halted": d["state"].get("halted") == "1",
                              "paused": d["state"].get("paused") == "1", "last_snapshot": d["last"].ts.isoformat() if d["last"] else None})
     except Exception as e:

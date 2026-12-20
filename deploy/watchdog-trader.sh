@@ -203,6 +203,12 @@ if sed -n '/^scottish:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/
     tmux kill-session -t =scottish 2>/dev/null
     tmux new-session -d -s scottish 'cd ~/automatic_option_trader && source .venv/bin/activate && python -m src.scottish.main'
     tmux pipe-pane -t =scottish 'cat >> /home/rain/automatic_option_trader/logs/scottish-console.log'
+    # 2026-12-20 heartbeat: a dead process cannot alert for itself — push the relaunch to the phone (ntfy topic from settings.yaml)
+    NTFY_TOPIC=$(sed -n '/^alerts:/,/^[a-z_]*:/p' /home/rain/automatic_option_trader/config/settings.yaml 2>/dev/null | grep -E '^\s+ntfy_topic:' | head -1 | sed -E 's/^[^:]+:\s*"?([^" ]+)"?.*/\1/')
+    if [ -n "$NTFY_TOPIC" ]; then
+      curl -s -m 10 -H "Title: Scottish Looser" -H "Priority: high" -H "Tags: warning" \
+           -d "process was not running — watchdog relaunched it $(date -u '+%H:%M UTC'); check /scottish" "https://ntfy.sh/${NTFY_TOPIC}" > /dev/null 2>&1 || true
+    fi
   fi
 fi
 

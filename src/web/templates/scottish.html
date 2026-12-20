@@ -8,7 +8,8 @@
     <div>
       <h1 class="text-2xl font-bold">🥃 Scottish Looser</h1>
       <div class="text-xs text-gray-400">Own IBKR account {{ cfg.account or "— not set —" }} · client id {{ cfg.client_id }} · model {{ cfg.model }} · {{ "DRY RUN" if cfg.dry_run else "LIVE" }}
-        · {% if armed %}<span class="text-emerald-400">armed</span>{% else %}<span class="text-amber-400">disarmed (scottish.enabled / account in settings.yaml)</span>{% endif %}</div>
+        · {% if armed %}<span class="text-emerald-400">armed</span>{% else %}<span class="text-amber-400">disarmed (scottish.enabled / account in settings.yaml)</span>{% endif %}
+        · {% if heartbeat and heartbeat.alive and heartbeat.gateway_connected %}<span class="text-emerald-400">gateway connected</span> <span class="text-gray-600">(heartbeat {{ heartbeat.heartbeat_age_min }} min ago)</span>{% elif heartbeat and heartbeat.alive %}<span class="text-red-400 font-semibold">GATEWAY DOWN {{ heartbeat.down_min }} min</span> <span class="text-gray-500">— exit rules cannot run; IB Key tap + deploy/restart-gateway-scottish.sh</span>{% else %}<span class="text-red-400 font-semibold">PROCESS SILENT</span> <span class="text-gray-500">{% if heartbeat and heartbeat.last_heartbeat %}last heartbeat {{ heartbeat.last_heartbeat.strftime("%m-%d %H:%M") }} UTC{% else %}no heartbeat yet{% endif %} — the watchdog relaunches it within 5 min</span>{% endif %}</div>
     </div>
     <div class="flex gap-2 text-sm">
       {% if state.get("halted") == "1" %}
@@ -91,6 +92,27 @@
       {% for tac, r in scorecard %}<tr class="border-t border-gray-700"><td>{{ tac }}</td><td class="text-right">{{ r.trades }}</td><td class="text-right text-emerald-400">{{ r.wins }}</td><td class="text-right text-red-400">{{ r.losses }}</td><td class="text-right {{ 'text-emerald-400' if r.pnl > 0 else ('text-red-400' if r.pnl < 0 else '') }}">${{ "%.2f"|format(r.pnl) }}</td><td class="text-right">{{ r.open_lots }}</td></tr>{% endfor %}
     </table>
     {% else %}<div class="text-sm text-gray-500">no fills yet — the table fills as positions are opened and closed</div>{% endif %}
+  </div>
+
+  <!-- 2026-12-20 (Rain): the feedback loop — forecast vs outcome per decision, the trader's lessons and standing principles -->
+  <div class="bg-gray-800 rounded p-3">
+    <h2 class="font-semibold mb-2">Reviews <span class="text-xs text-gray-500">— each plan's forecast scored by code at its horizon; the lesson is the trader's own, written in its next session
+      {% if calibration and calibration.n %} · {{ calibration.n }} scored · thesis right {{ calibration.thesis_right_pct }}% vs stated {{ calibration.avg_confidence_pct }}% ({{ "%+.0f"|format(calibration.overconfidence_pp) }} pp) · Brier {{ calibration.brier }} · P&L ${{ "%.0f"|format(calibration.pnl_total) }} vs expected ${{ "%.0f"|format(calibration.pnl_expected) }}{% endif %}
+      {% if curve and curve.annualised_pct is not none %} · account {{ "%+.1f"|format(curve.total_pct) }}% in {{ curve.days|int }} d ({{ "%+.0f"|format(curve.annualised_pct) }}%/yr, max DD {{ "%.1f"|format(curve.max_drawdown_pct) }}%){% endif %}</span></h2>
+    {% if reviews %}
+    <div class="max-h-96 overflow-y-auto"><table class="w-full text-xs"><tr class="text-gray-400"><th class="text-left">decision</th><th class="text-left">forecast</th><th class="text-left">outcome</th><th class="text-right">P&L / expected</th><th class="text-center">grade</th><th class="text-left">lesson</th></tr>
+      {% for r, d in reviews %}<tr class="border-t border-gray-700 align-top">
+        <td class="whitespace-nowrap">#{{ r.decision_id }} {% if d %}<span class="text-gray-500">{{ d.ts.strftime("%m-%d") }}</span>{% endif %}<div class="text-gray-500">{{ r.tactic }}</div></td>
+        <td>{{ r.underlying }} {{ r.direction }}{% if r.range_high %} {{ "%.0f"|format(r.range_low) }}–{{ "%.0f"|format(r.range_high) }}{% endif %} · {{ (r.confidence*100)|int }}% · to {{ r.horizon_end }}</td>
+        <td>{{ "%+.2f"|format(r.move_pct*100) }}% (path {{ "%+.1f"|format(r.path_low_pct*100) }}…{{ "%+.1f"|format(r.path_high_pct*100) }}%){% if r.range_high %} · band {{ "held" if r.range_held else "broken" }}{% endif %}</td>
+        <td class="text-right whitespace-nowrap {{ 'text-emerald-400' if r.pnl_total > 0 else ('text-red-400' if r.pnl_total < 0 else '') }}">${{ "%.0f"|format(r.pnl_total) }} / ${{ "%.0f"|format(r.expected_pnl) }}{% if r.pnl_open %}<div class="text-gray-500">open ${{ "%.0f"|format(r.pnl_open) }}</div>{% endif %}</td>
+        <td class="text-center font-semibold {% if r.grade == 'A' %}text-emerald-400{% elif r.grade == 'B' %}text-amber-300{% elif r.grade == 'C' %}text-sky-300{% else %}text-red-400{% endif %}">{{ r.grade }}</td>
+        <td class="text-gray-300">{% if r.lesson %}{{ r.lesson }}{% else %}<span class="text-amber-400">due — written next session</span>{% endif %}</td></tr>{% endfor %}
+    </table></div>
+    {% else %}<div class="text-sm text-gray-500">nothing scored yet — a plan is scored once its forecast horizon has passed (plans before 2026-12-20 carried no forecast)</div>{% endif %}
+    <h3 class="font-semibold mt-3 mb-1 text-sm">Principles <span class="text-xs text-gray-500">— standing rules the trader wrote for itself out of its reviews (max 12; it adds and retires them)</span></h3>
+    {% if principles %}<ol class="text-xs list-decimal list-inside space-y-0.5">{% for p in principles %}<li><span class="text-gray-500">#{{ p.id }} {{ p.created_at.strftime("%m-%d") }}</span> {{ p.text }}</li>{% endfor %}</ol>
+    {% else %}<div class="text-xs text-gray-500">none yet</div>{% endif %}
   </div>
 
   <div class="grid md:grid-cols-2 gap-4">

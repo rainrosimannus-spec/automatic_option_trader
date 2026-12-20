@@ -20,6 +20,7 @@ import pytz
 from src.core.logger import get_logger
 from src.scottish import db as sdb
 from src.scottish.brain import Plan, PlanOrder, run_brain
+from src.scottish import review as rv
 from src.scottish.broker import ScottishBroker
 from src.scottish.config import ScottishConfig
 from src.scottish.rails import AccountCtx, Holding, ProposedOrder, Quote, Verdict, account_state, check_plan
@@ -158,7 +159,85 @@ class ScottishSession:
             log.warning("scottish_earnings_calendar_failed", error=str(e))
             return []
 
+    # ── feedback loop (2026-12-20) ─────────────────────────────────────────────────────────
+    def _closes_for(self, underlying: str, since: date, spy_at: float, level_at: float) -> tuple[list[tuple[str, float]], str]:
+        """Dated closes of the forecast's underlying from the decision day on. Index underlyings have no bar
+        history on this login: SPY (QQQ, IWM) stands in, scaled by the level ratio at decision time — the
+        basis between XSP and SPY is a few tenths of a percent and stable over days."""
+        proxy = rv.INDEX_PROXY.get(underlying.upper())
+        sym = proxy or underlying.upper()
+        try:
+            hist = self.broker.history(sym, 90) or []
+        except Exception as e:
+            log.warning("scottish_review_history_failed", symbol=sym, error=str(e))
+            return [], ""
+        rows = [(d, c) for d, c in hist if str(d)[:10].replace("-", "") >= since.strftime("%Y%m%d") and c]
+        if proxy and spy_at and level_at and proxy == "SPY":
+            k = level_at / spy_at
+            rows = [(d, c * k) for d, c in rows]
+            return rows, "proxy"
+        return rows, "history"
+
+    def score_due(self, today: Optional[date] = None) -> list[int]:
+        """Score every executed decision whose forecast horizon has passed and has no review yet. Returns the
+        decision ids scored. Needs the broker for closes and marks; a decision it cannot price stays due."""
+        today = today or now_et().date()
+        scored: list[int] = []
+        with sdb.scot_session() as s:
+            done = {r.decision_id for r in s.query(sdb.Review).all()}
+            due = [d for d in s.query(sdb.Decision).filter(sdb.Decision.status.in_(("executed", "partial"))).all()
+                   if d.id not in done and rv.is_due(d, today)]
+            if not due:
+                return []
+            marks = {h.key: h.mark for h in (self.broker.holdings() or []) if h.mark}
+            for d in due:
+                fc = json.loads(d.forecast_json or "{}") if d.forecast_json else {}
+                if not fc.get("underlying") or not fc.get("level_at"):
+                    fc = {**fc, "underlying": fc.get("underlying") or "SPY", "level_at": fc.get("level_at") or d.spy_at or 0.0}
+                closes, source = self._closes_for(fc["underlying"], d.ts.date(), d.spy_at or 0.0, float(fc.get("level_at") or 0.0))
+                if not closes:
+                    log.warning("scottish_review_no_closes", decision=d.id, underlying=fc.get("underlying"))
+                    continue
+                fills = s.query(sdb.Order).filter(sdb.Order.decision_id == d.id).all()
+                r = rv.score(d, fc, closes, fills, marks, source=source)
+                s.add(sdb.Review(**r))
+                sdb.journal(s, "review", f"decision {d.id} scored {r['grade']}: {fc.get('underlying')} {r['move_pct']:+.2%} "
+                                         f"({'band held' if r['range_held'] else 'band broken' if r['range_high'] else 'no band'}), "
+                                         f"P&L {r['pnl_total']:+.2f} vs expected {r['expected_pnl']:+.2f}, confidence {r['confidence']:.0%}", d.id)
+                scored.append(d.id)
+        if scored:
+            log.info("scottish_reviews_scored", decisions=scored)
+        return scored
+
+    def _reviews_block(self, s) -> tuple[dict, list[int]]:
+        """The briefing's `reviews`: due (no lesson yet, with the original thesis), recent lessons, calibration."""
+        due_rows = sdb.reviews_without_lesson(s)
+        theses = {d.id: d for d in s.query(sdb.Decision).filter(sdb.Decision.id.in_([r.decision_id for r in due_rows])).all()} if due_rows else {}
+        def row(r, with_thesis: bool):
+            d = theses.get(r.decision_id)
+            out = {"decision_id": r.decision_id, "decided": d.ts.strftime("%Y-%m-%d %H:%M UTC") if d else "", "tactic": r.tactic,
+                   "forecast": {"underlying": r.underlying, "direction": r.direction, "range": [r.range_low, r.range_high] if r.range_high else None,
+                                "expected_pnl": r.expected_pnl, "confidence": r.confidence, "horizon_end": r.horizon_end},
+                   "outcome": {"move_pct": round(100 * r.move_pct, 2), "path_low_pct": round(100 * r.path_low_pct, 2),
+                               "path_high_pct": round(100 * r.path_high_pct, 2), "range_held": r.range_held, "thesis_right": r.thesis_right,
+                               "pnl_realized": r.pnl_realized, "pnl_open": r.pnl_open, "pnl_total": r.pnl_total, "grade": r.grade}}
+            if with_thesis and d is not None:
+                out["thesis_then"] = d.thesis[:600]
+            if r.lesson:
+                out["lesson"] = r.lesson
+            return out
+        due = [row(r, True) for r in due_rows]
+        recent = [row(r, False) for r in sdb.recent_reviews(s, 8) if r.lesson]
+        cal = rv.calibration(s.query(sdb.Review).all())
+        return {"due": due, "recent_lessons": recent, "calibration": cal,
+                "how_to_read": "due: write a lesson for each in `lessons` (compulsory). grade A right+paid, B right+unpaid, C wrong+defended, D wrong+paid. "
+                               "overconfidence_pp > 0 means you say you are right more often than you are."}, [r.decision_id for r in due_rows]
+
     def build_briefing(self, trigger: str) -> tuple[str, AccountCtx, dict]:
+        try:
+            self.score_due()
+        except Exception as e:
+            log.warning("scottish_score_due_failed", error=str(e))
         nums = self.broker.account_numbers()
         holdings = self.broker.holdings()
         open_orders = self.broker.open_orders()
@@ -172,6 +251,9 @@ class ScottishSession:
             menu = self.menu_review(sdb.recent_decisions(s, 12))
             fills = [{"when": o.updated_at.strftime("%m-%d %H:%M"), "what": f"{o.action} {o.quantity} {o.symbol} {o.sec_type} {o.right} {o.strike:g} {o.expiry}".replace("  ", " ").strip(),
                       "fill": o.fill_price, "status": o.status, "why": (o.message or "")[:160]} for o in s.query(sdb.Order).order_by(sdb.Order.id.desc()).limit(12).all()]
+            reviews, must_review = self._reviews_block(s)
+            principles = [{"id": p.id, "text": p.text, "since": p.created_at.strftime("%Y-%m-%d")} for p in sdb.active_principles(s)]
+            curve = rv.account_curve(s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.asc()).all())
         ctx = self._ctx(nums, holdings)
         ctx.peak_nlv, ctx.day_start_nlv = peak, day_start
         rails = self.cfg.rails
@@ -199,11 +281,17 @@ class ScottishSession:
             "open_orders": open_orders, "active_rules": rules, "recent_fills": fills, "market": market,
             "earnings_next_7d": earnings,
             "track_record": self.track_record(),
+            "account_curve": curve,
             "menu_review": menu,
+            "reviews": reviews,
+            "principles": principles,
             "previous_sessions": past,
         }
         text = "BRIEFING (JSON):\n" + json.dumps(brief, default=str, indent=1) + \
                "\n\nTools: get_quotes, get_history, get_option_chain. Then submit_plan or no_action once."
+        if must_review:
+            text += f"\nReviews due: write a lesson for decision(s) {must_review} in `lessons` before ending the session."
+        brief["_must_review"] = must_review
         return text, ctx, brief
 
     @staticmethod
@@ -274,16 +362,26 @@ class ScottishSession:
             d = sdb.Decision(trigger="dry" if dry else trigger, model=cfg.model, briefing=briefing, nlv_at=ctx.nlv)
             s.add(d); s.flush(); did = d.id
             sdb.journal(s, "decision", f"session started ({trigger}, {cfg.model})", did)
-        res = run_brain(cfg, briefing, self.tools_impl())
+        must_review = list(brief.get("_must_review") or [])
+        extra = {"must_review": must_review} if must_review else {}
+        res = run_brain(cfg, briefing, self.tools_impl(), **extra)
+        spy_now = (brief.get("market", {}).get("SPY") or {}).get("last") or 0.0
         with sdb.scot_session() as s:
             d = s.get(sdb.Decision, did)
             d.served_by, d.input_tokens, d.output_tokens = res.served_by, res.input_tokens, res.output_tokens
             d.seconds, d.tool_calls, d.transcript_json = res.seconds, res.tool_calls, sdb.dumps(res.transcript)
+            d.spy_at = float(spy_now or 0.0)
             if res.error:
                 d.status, d.error = "error", res.error
                 sdb.journal(s, "error", res.error, did)
                 self.alert(f"brain error: {res.error[:160]}", priority="high")
                 return did
+            self._record_reflection(s, did, res)
+            if res.plan is not None and res.plan.forecast is not None:
+                fc = res.plan.forecast.model_dump()
+                fc["level_at"] = self._level_now(fc["underlying"], brief)
+                d.forecast_json = sdb.dumps(fc)
+                d.horizon_end = rv.horizon_end(d.ts or datetime.utcnow(), fc["horizon_days"])
             if res.plan is None:
                 d.status, d.thesis = "no_action", res.no_action_reason
                 d.tactic = ",".join(res.tactics_priced or [])[:32]
@@ -298,6 +396,45 @@ class ScottishSession:
         state = brief["rails"]["state"]
         self._execute(did, plan, ctx, state, dry=dry or self.cfg.dry_run)
         return did
+
+    def _level_now(self, underlying: str, brief: dict) -> float:
+        """The forecast underlying's level at decision time: the briefing's market snapshot when it has it
+        (SPY/QQQ/IWM/TLT/GLD/XSP), else one quote (index level for CBOE indices)."""
+        u = (underlying or "").upper()
+        m = brief.get("market", {}) or {}
+        if u in m:
+            v = m[u]
+            return float((v.get("last") if isinstance(v, dict) else v) or 0.0)
+        try:
+            if u in rv.INDEX_PROXY:
+                return float(self.broker.index_level(u) or 0.0)
+            q = self.broker.quotes([u]).get(u) or {}
+            return float(q.get("last") or q.get("mid") or 0.0)
+        except Exception as e:
+            log.warning("scottish_level_now_failed", underlying=u, error=str(e))
+            return 0.0
+
+    def _record_reflection(self, s, did: int, res) -> None:
+        """Write the trader's lessons onto their reviews and apply its principle edits (bounded list)."""
+        for item in getattr(res, "lessons", None) or []:
+            r = s.query(sdb.Review).filter(sdb.Review.decision_id == int(item["decision_id"])).order_by(sdb.Review.id.desc()).first()
+            if r is None or r.lesson:
+                continue
+            r.lesson, r.lesson_decision_id = item["lesson"], did
+            sdb.journal(s, "lesson", f"decision {r.decision_id} ({r.grade}): {item['lesson'][:300]}", did)
+        for pid in getattr(res, "principles_drop", None) or []:
+            p = s.get(sdb.Principle, int(pid))
+            if p is not None and p.active:
+                p.active, p.retired_at, p.retired_by = False, datetime.utcnow(), did
+                sdb.journal(s, "principle", f"retired #{p.id}: {p.text[:200]}", did)
+        active = sdb.active_principles(s)
+        for text in getattr(res, "principles_add", None) or []:
+            if len(active) >= sdb.MAX_PRINCIPLES:
+                sdb.journal(s, "principle", f"NOT added (list full at {sdb.MAX_PRINCIPLES}): {text[:200]}", did)
+                continue
+            p = sdb.Principle(decision_id=did, text=text)
+            s.add(p); s.flush(); active.append(p)
+            sdb.journal(s, "principle", f"added #{p.id}: {text[:200]}", did)
 
     def _apply_rules(self, did: int, plan: Plan) -> None:
         with sdb.scot_session() as s:

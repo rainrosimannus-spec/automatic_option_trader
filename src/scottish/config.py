@@ -62,6 +62,11 @@ class ScottishConfig(BaseModel):
     reprice_every_secs: int = 15
     rails: ScottishRails = ScottishRails()
     alert_prefix: str = "🥃 Scottish"
+    # Heartbeat (2026-12-20): urgent push after this many minutes without the gateway, repeated hourly, recovery announced
+    heartbeat_alert_after_min: int = 10
+    heartbeat_repeat_min: int = 60
+    # Feedback loop (2026-12-20): default forecast horizon when the trader gives none; reviews scored after the close
+    review_time_et: str = "16:35"
 
     @property
     def armed(self) -> bool:

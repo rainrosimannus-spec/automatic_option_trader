@@ -125,10 +125,43 @@ def main() -> int:
             log.warning("scottish_control_poll_failed", error=str(e))
     sched.add_job(control_poll, "interval", seconds=30, id="control", name="Control poll", max_instances=1)
 
+    from src.scottish import heartbeat as hb
+    from datetime import datetime as _dt
+    import json as _json
+
+    def _heartbeat(connected: bool):
+        """2026-12-20: stamp last_heartbeat, track the outage, push an urgent alert after N minutes down."""
+        alert = None
+        try:
+            with sdb.scot_session() as s:
+                st = {k: sdb.get_state(s, k, "") for k in (hb.KEY_LAST, hb.KEY_DOWN_SINCE, hb.KEY_LAST_ALERT)}
+                ctx = ""
+                if not connected:
+                    try:
+                        from sqlalchemy import select as _sel
+                        last = s.scalars(_sel(sdb.Snapshot).order_by(sdb.Snapshot.id.desc()).limit(1)).first()
+                        n_pos = len(_json.loads(last.positions_json or "[]")) if last else 0
+                        ctx = f"{n_pos} open position(s) on the last snapshot; next session {cfg.decision_times_et[0]} ET on a trading day"
+                    except Exception:
+                        ctx = ""
+                new, alert = hb.tick(st, connected, _dt.utcnow(), alert_after_min=cfg.heartbeat_alert_after_min,
+                                     repeat_min=cfg.heartbeat_repeat_min, context=ctx)
+                for k, v in new.items():
+                    if st.get(k, "") != v:
+                        sdb.set_state(s, k, v)
+                if alert:
+                    sdb.journal(s, "alert", alert[0])
+        except Exception as e:
+            log.warning("scottish_heartbeat_failed", error=str(e))
+            return
+        if alert:
+            session.alert(alert[0], priority=alert[1])
+
     def health():
         broker.ensure_quotes()
         # 2026-12-11: ping, not isConnected() — a peer reset is invisible until the loop is pumped
         if broker.ping():
+            _heartbeat(True)
             return
         log.warning("scottish_reconnecting")
         if broker.reconnect(max_retries=1):
@@ -138,7 +171,17 @@ def main() -> int:
                 session.reconcile_stale_orders()
             except Exception as e:
                 log.warning("scottish_reconcile_failed", error=str(e))
+            _heartbeat(True)
+        else:
+            _heartbeat(False)
     sched.add_job(health, "interval", seconds=60, id="health", name="Health check", max_instances=1)
+    _heartbeat(ib is not None)
+
+    # 2026-12-20 feedback loop: score the decisions whose forecast horizon passed, after the close (the briefing
+    # also scores on demand, so a lesson is never more than one session late)
+    rh, rm = cfg.review_time_et.split(":")
+    sched.add_job(guarded(session.score_due, "review"), CronTrigger(hour=int(rh), minute=int(rm), day_of_week="mon-fri", timezone=et),
+                  id="review", name=f"Review scoring {cfg.review_time_et} ET", max_instances=1, coalesce=True, misfire_grace_time=3600)
     sched.start()
     log.info("scottish_scheduler_started", jobs=[j.name for j in sched.get_jobs()])
 

@@ -65,6 +65,62 @@ class Decision(ScotBase):
     status: Mapped[str] = mapped_column(String(16), default="proposed")  # proposed|executed|partial|vetoed|no_action|error|dry
     error: Mapped[str] = mapped_column(Text, default="")
     nlv_at: Mapped[float] = mapped_column(Float, default=0.0)
+    # 2026-12-20 feedback loop: the trader's own forecast for this plan (underlying, horizon, direction, range,
+    # expected P&L, confidence, level_at) — scored by review.py when the horizon passes; SPY at decision time
+    forecast_json: Mapped[str] = mapped_column(Text, default="{}")
+    spy_at: Mapped[float] = mapped_column(Float, default=0.0)
+    horizon_end: Mapped[str] = mapped_column(String(10), default="")     # ISO date the forecast is judged on
+
+
+class Review(ScotBase):
+    """2026-12-20: one scored decision — what the trader predicted, what happened, what it took from it.
+    Written by code (review.score) when the forecast horizon has passed; `lesson` is written by the trader
+    in its next session (compulsory: the brain bounces a plan that leaves a due review without a lesson)."""
+    __tablename__ = "scot_reviews"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    decision_id: Mapped[int] = mapped_column(Integer, index=True)
+    scored_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    horizon_end: Mapped[str] = mapped_column(String(10), default="")
+    tactic: Mapped[str] = mapped_column(String(32), default="")
+    underlying: Mapped[str] = mapped_column(String(16), default="")
+    level_at: Mapped[float] = mapped_column(Float, default=0.0)
+    level_end: Mapped[float] = mapped_column(Float, default=0.0)
+    move_pct: Mapped[float] = mapped_column(Float, default=0.0)           # level_end / level_at − 1
+    path_low_pct: Mapped[float] = mapped_column(Float, default=0.0)       # worst close on the way, vs level_at
+    path_high_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    direction: Mapped[str] = mapped_column(String(8), default="")
+    direction_hit: Mapped[bool] = mapped_column(Boolean, default=False)
+    range_low: Mapped[float] = mapped_column(Float, default=0.0)
+    range_high: Mapped[float] = mapped_column(Float, default=0.0)
+    range_held: Mapped[bool] = mapped_column(Boolean, default=False)
+    thesis_right: Mapped[bool] = mapped_column(Boolean, default=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    brier: Mapped[float] = mapped_column(Float, default=0.0)              # (confidence − thesis_right)²
+    expected_pnl: Mapped[float] = mapped_column(Float, default=0.0)
+    pnl_realized: Mapped[float] = mapped_column(Float, default=0.0)
+    pnl_open: Mapped[float] = mapped_column(Float, default=0.0)           # mark-to-market of lots still open at scoring
+    pnl_total: Mapped[float] = mapped_column(Float, default=0.0)
+    pnl_pct_nlv: Mapped[float] = mapped_column(Float, default=0.0)
+    grade: Mapped[str] = mapped_column(String(2), default="")             # A right+paid · B right+unpaid · C wrong+defended · D wrong+paid for it
+    source: Mapped[str] = mapped_column(String(16), default="")           # history | proxy | quote
+    lesson: Mapped[str] = mapped_column(Text, default="")
+    lesson_decision_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+class Principle(ScotBase):
+    """2026-12-20: standing rules the trader writes for itself out of its reviews ("no 1-DTE credit into a Fed
+    day"), shown in every briefing until the trader retires them. Bounded (see MAX_PRINCIPLES)."""
+    __tablename__ = "scot_principles"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    decision_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    retired_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    retired_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+MAX_PRINCIPLES = 12
 
 
 class Order(ScotBase):
@@ -139,7 +195,8 @@ def get_scot_engine(path: str | None = None):
 
 def _ensure_columns(engine) -> None:
     """Additive migration: columns added to a model after the table existed are created with ALTER TABLE
-    (SQLite has no create_all upgrade). 2026-12-10: Decision.tactic, Snapshot.spy."""
+    (SQLite has no create_all upgrade). 2026-12-10: Decision.tactic, Snapshot.spy. 2026-12-20: Decision.forecast_json /
+    spy_at / horizon_end (new tables scot_reviews, scot_principles come from create_all)."""
     from sqlalchemy import text as _text
     with engine.begin() as conn:
         for table in ScotBase.metadata.sorted_tables:
@@ -209,6 +266,18 @@ def active_rules(s: Session) -> list[Rule]:
 
 def recent_decisions(s: Session, n: int = 6) -> list[Decision]:
     return list(s.scalars(select(Decision).order_by(Decision.id.desc()).limit(n)).all())
+
+
+def active_principles(s: Session) -> list[Principle]:
+    return list(s.scalars(select(Principle).where(Principle.active.is_(True)).order_by(Principle.id)).all())
+
+
+def reviews_without_lesson(s: Session) -> list[Review]:
+    return list(s.scalars(select(Review).where(Review.lesson == "").order_by(Review.id)).all())
+
+
+def recent_reviews(s: Session, n: int = 8) -> list[Review]:
+    return list(s.scalars(select(Review).order_by(Review.id.desc()).limit(n)).all())
 
 
 def dumps(obj) -> str:

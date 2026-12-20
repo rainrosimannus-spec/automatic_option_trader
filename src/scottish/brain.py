@@ -79,10 +79,36 @@ TACTICS: tuple[str, ...] = (
 )
 
 
+class Forecast(BaseModel):
+    """2026-12-20 feedback loop: the testable part of a thesis. Scored by review.py at the horizon."""
+    underlying: str = ""                  # the symbol the view is on (XSP, SPY, AAPL ...)
+    horizon_days: int = Field(default=5, ge=1, le=60)       # trading days until the view is judged
+    direction: Literal["up", "down", "flat", "range"] = "range"
+    range_low: float = 0.0                # the band the thesis needs the underlying to stay in (0 = none)
+    range_high: float = 0.0
+    expected_pnl: float = 0.0             # USD the plan should make if the view is right, net of commissions
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)  # probability the view is right — it is scored
+    invalidation: str = ""                # what would prove the view wrong
+
+    @field_validator("underlying")
+    @classmethod
+    def _u(cls, v: str) -> str:
+        return (v or "").strip().upper()[:12]
+
+
+class Lesson(BaseModel):
+    decision_id: int
+    lesson: str = Field(min_length=1, max_length=600)
+
+
 class Plan(BaseModel):
     thesis: str = ""
     regime: str = ""
     tactic: str = "other"                 # one of TACTICS
+    forecast: Optional[Forecast] = None
+    lessons: list[Lesson] = Field(default_factory=list)          # post-mortems for the reviews the briefing marked due
+    principles_add: list[str] = Field(default_factory=list)      # standing rules the trader writes for itself
+    principles_drop: list[int] = Field(default_factory=list)
 
     @field_validator("tactic")
     @classmethod
@@ -100,6 +126,9 @@ class BrainResult:
     plan: Optional[Plan] = None
     no_action_reason: str = ""
     tactics_priced: list = None                                               # 2026-12-15: what a no_action session actually priced
+    lessons: list = field(default_factory=list)                                # 2026-12-20: [{decision_id, lesson}] from either final tool
+    principles_add: list = field(default_factory=list)
+    principles_drop: list = field(default_factory=list)
     transcript: list[dict] = field(default_factory=list)
     tool_calls: int = 0
     input_tokens: int = 0
@@ -132,7 +161,9 @@ TOOLS: list[dict] = [
                       "required": ["symbol", "min_dte", "max_dte", "moneyness_pct", "right", "max_expirations"], "additionalProperties": False}, "strict": True},
     {"name": "submit_plan", "description": "Hand in today's plan. Call this (or no_action) exactly once, as your last step. "
                                            "Orders are LIMIT/DAY/regular hours; MKT becomes a marketable limit. Legs of one spread share a "
-                                           "`group`; long legs are filled before short legs. Rules are enforced by code every 5 minutes.",
+                                           "`group`; long legs are filled before short legs. Rules are enforced by code every 5 minutes. "
+                                           "`forecast` is the testable part of the thesis and is scored by code at its horizon; `lessons` must "
+                                           "cover every decision the briefing lists under review_due; `principles_add/drop` edit your standing rules.",
      "input_schema": {"type": "object", "properties": {
          "thesis": {"type": "string"}, "regime": {"type": "string"},
          "tactic": {"type": "string", "enum": list(TACTICS)},
@@ -149,12 +180,31 @@ TOOLS: list[dict] = [
              "level": {"type": "number"}, "note": {"type": "string"}},
              "required": ["contract_key", "kind", "level", "note"], "additionalProperties": False}},
          "cancel_rule_ids": {"type": "array", "items": {"type": "integer"}},
+         "forecast": {"type": "object", "properties": {
+             "underlying": {"type": "string"}, "horizon_days": {"type": "integer"},
+             "direction": {"type": "string", "enum": ["up", "down", "flat", "range"]},
+             "range_low": {"type": "number"}, "range_high": {"type": "number"},
+             "expected_pnl": {"type": "number"}, "confidence": {"type": "number"}, "invalidation": {"type": "string"}},
+             "required": ["underlying", "horizon_days", "direction", "range_low", "range_high", "expected_pnl", "confidence", "invalidation"],
+             "additionalProperties": False},
+         "lessons": {"type": "array", "items": {"type": "object", "properties": {
+             "decision_id": {"type": "integer"}, "lesson": {"type": "string"}},
+             "required": ["decision_id", "lesson"], "additionalProperties": False}},
+         "principles_add": {"type": "array", "items": {"type": "string"}},
+         "principles_drop": {"type": "array", "items": {"type": "integer"}},
          "next_review": {"type": "string"}},
-         "required": ["thesis", "regime", "tactic", "orders", "rules", "cancel_rule_ids", "next_review"], "additionalProperties": False}, "strict": True},
-    {"name": "no_action", "description": "End the session without new orders or rule changes. Say why, and list the tactics you actually priced this session.",
+         "required": ["thesis", "regime", "tactic", "orders", "rules", "cancel_rule_ids", "forecast", "lessons", "principles_add", "principles_drop", "next_review"],
+         "additionalProperties": False}, "strict": True},
+    {"name": "no_action", "description": "End the session without new orders or rule changes. Say why, list the tactics you actually priced "
+                                         "this session, write the lessons for every decision under review_due, and edit your principles if a review calls for it.",
      "input_schema": {"type": "object", "properties": {"reason": {"type": "string"},
-                                                       "tactics_priced": {"type": "array", "items": {"type": "string", "enum": list(TACTICS)}}},
-                      "required": ["reason", "tactics_priced"], "additionalProperties": False}, "strict": True},
+                                                       "tactics_priced": {"type": "array", "items": {"type": "string", "enum": list(TACTICS)}},
+                                                       "lessons": {"type": "array", "items": {"type": "object", "properties": {
+                                                           "decision_id": {"type": "integer"}, "lesson": {"type": "string"}},
+                                                           "required": ["decision_id", "lesson"], "additionalProperties": False}},
+                                                       "principles_add": {"type": "array", "items": {"type": "string"}},
+                                                       "principles_drop": {"type": "array", "items": {"type": "integer"}}},
+                      "required": ["reason", "tactics_priced", "lessons", "principles_add", "principles_drop"], "additionalProperties": False}, "strict": True},
 ]
 
 SYSTEM_PROMPT = """You are the Scottish Looser: the sole trader of a small, separate IBKR account that Rain funded to see what you do with it. Look in the mirror — the trader is you. Nobody hands you a strategy; you pick instruments, timing and sizing, and you change them when the market changes.
@@ -168,6 +218,8 @@ Scheduled events: the briefing lists liquid US names reporting earnings in the n
 Regime, not recipe: nothing obliges you to sell premium or to be in the market at all, and nothing ties a regime to one structure. Every regime has several honest expressions: a choppy correction can be a defined-risk short-premium trade, a long-volatility or debit trade when your own numbers say implied is below realised, a directional vertical with the trend, a single name or a covered call where the name's story differs from the index, or cash. Price more than one of them before you conclude "no edge", and look at names, not only the index: single stocks carry idiosyncratic moves the index does not. Re-pricing the same structure session after session is not research; when you have declined the same trade three sessions running, widen the menu rather than restate the thesis. A panic open → the one intraday pattern that tested well on SPY 2005–2026 (open down >1% from the prior close: a +1% rally from the open was touched on 60% of such days, ~13 days a year, positive in 16 of 19 years, worst day −7.6%) — it is spike-and-fade, not direction, and this account cannot buy SPY shares, so it would have to be built with XSP/SPY calls whose cost and theta are untested; treat it as a hypothesis to size very small, never as the plan. Every other pre-open filter (prior day, trend, weekday, small gaps) left the odds of an up day at 51–55%: there is no "skip the bad days" signal in prices.
 
 Toolbox and reality check: every plan names its `tactic` — index_premium (defined-risk short premium on the index), event_vol (earnings/scheduled event, implied vs realised move), trend (directional with the trend), reversal (fade of a sharp move), stock (single-name thesis, covered calls on it), hedge, other. The briefing's track_record shows your realised P&L, hit rate and count PER TACTIC from real fills, and the account's return against SPY since the start. Read it before choosing: a tactic that keeps losing in this account is not saved by the literature behind it; one that works deserves more of the budget. Being below SPY over months means the account has no reason to exist. The briefing's menu_review shows which tactics you traded, which you only priced, which you have never priced, and how many sessions in a row ended in no_action: a menu that has shrunk to one instrument is a bias, not a conclusion.
+
+Feedback loop (your only way to get better): every plan carries a `forecast` — the underlying the thesis is about, a horizon in trading days, a direction (up / down / flat / range), the price band the thesis needs (range_low/high; the breakevens of a credit spread, the target and invalidation of a directional trade), the P&L you expect in dollars if you are right, and your confidence as a probability. Code scores it at the horizon: the underlying's real move and path, whether the band held, the decision's own P&L from its fills, a grade (A right and paid, B right but not paid, C wrong but defended, D wrong and paid for it) and a Brier score on your confidence. The briefing shows the results under `reviews`: `due` are scored decisions you have not yet written a lesson for — you MUST write one for each (two sentences: what you predicted, what happened, what you take from it) in the `lessons` field of submit_plan or no_action, or the plan is bounced; `recent_lessons` and `calibration` (hit rate vs stated confidence per tactic, P&L vs expected, Brier) are your record. `principles` are the standing rules you have written for yourself out of those lessons; add one when a lesson generalises (principles_add), retire one that stopped being true (principles_drop by id), keep the list short — at most 12. Be honest in the confidence number: a trader who says 80% and is right 50% of the time is learning nothing. `account_curve` is the objective: compounding of the account, with its drawdown.
 
 Costs: IBKR about $1 per option contract per leg and about $1 minimum per stock order. On a five-figure account a 10-leg plan can eat a month of edge — keep plans small and deliberate.
 
@@ -213,10 +265,26 @@ def system_prompt_text() -> str:
     return SYSTEM_PROMPT + ("\n\n=== PLAYBOOK (config/scottish_playbook.md) ===\n" + pb if pb else "")
 
 
+def _missing_lessons(args: dict, must_review: Optional[list[int]]) -> list[int]:
+    """Decision ids the briefing marked due that this final tool call leaves without a lesson."""
+    if not must_review:
+        return []
+    have = set()
+    for item in (args.get("lessons") or []):
+        try:
+            if str(item.get("lesson", "")).strip():
+                have.add(int(item.get("decision_id")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return [d for d in must_review if d not in have]
+
+
 def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable[..., Any]],
-              client=None) -> BrainResult:
+              client=None, must_review: Optional[list[int]] = None) -> BrainResult:
     """Drive one decision conversation. `tools_impl` maps get_quotes/get_history/get_option_chain to
-    callables taking the tool input as kwargs. `client` lets tests inject a fake."""
+    callables taking the tool input as kwargs. `client` lets tests inject a fake. `must_review` (2026-12-20):
+    decision ids whose review is due — submit_plan / no_action without a lesson for each is bounced back once
+    per round, so the reflection step cannot be skipped."""
     res = BrainResult()
     t0 = time.time()
     try:
@@ -264,6 +332,18 @@ def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable
         for tu in tool_uses:
             name, args, tid = tu.name, dict(tu.input or {}), tu.id
             res.tool_calls += 1
+            if name in ("submit_plan", "no_action"):
+                missing = _missing_lessons(args, must_review)
+                if missing:
+                    msg = (f"lessons missing for decision(s) {missing}: the briefing lists them under reviews.due — write two sentences "
+                           f"each (what you predicted, what happened, what you take from it) in `lessons` and call {name} again")
+                    res.transcript.append({"tool": name, "input": _trim(args, 2000), "result": msg})
+                    results.append({"type": "tool_result", "tool_use_id": tid, "content": msg, "is_error": True})
+                    continue
+                res.lessons = [{"decision_id": int(x["decision_id"]), "lesson": str(x["lesson"])[:600]} for x in (args.get("lessons") or [])
+                               if isinstance(x, dict) and str(x.get("lesson", "")).strip()]
+                res.principles_add = [str(x).strip()[:300] for x in (args.get("principles_add") or []) if str(x).strip()]
+                res.principles_drop = [int(x) for x in (args.get("principles_drop") or []) if str(x).lstrip("-").isdigit()]
             if name == "submit_plan":
                 try:
                     res.plan = Plan.model_validate(args)
