@@ -182,6 +182,137 @@ def spread_settlement_pnl(net_credit: float, short_strike: float, wing: Optional
     return round(intrinsic, 2), round(wing_pay, 2), round(realized, 2)
 
 
+_SETTLEMENT_NOTE = "index_put settlement"
+
+
+def _avg_fill(trade) -> Optional[float]:
+    """ib_insync Trade → average fill price, None when nothing filled (or no broker object at all)."""
+    try:
+        v = float(trade.orderStatus.avgFillPrice or 0.0)
+        return v if v > 0 else None
+    except Exception:
+        return None
+
+
+def _fill_window(db, pos: Position) -> tuple[Optional[datetime], Optional[datetime]]:
+    """The fills that belong to one ledger row: from a minute before it opened until the earlier of
+    the next row on the same contract (two spreads can land on one strike) and the end of its expiry
+    day — IBKR's expiry processing ($0 fills, or a cash settlement) arrives the next morning and is
+    booked by the settlement path itself, never read back as an entry."""
+    since = (pos.opened_at - timedelta(seconds=60)) if pos.opened_at else None
+    until = None
+    if pos.expiry:
+        try:
+            until = datetime.strptime(str(pos.expiry), "%Y%m%d") + timedelta(days=1)
+        except ValueError:
+            until = None
+    if pos.opened_at:
+        nxt = db.query(Position).filter(
+            Position.symbol == pos.symbol, Position.position_type == pos.position_type,
+            Position.strike == pos.strike, Position.expiry == pos.expiry,
+            Position.id != pos.id, Position.opened_at > pos.opened_at,
+        ).order_by(Position.opened_at.asc()).first()
+        if nxt is not None and nxt.opened_at:
+            cut = nxt.opened_at - timedelta(seconds=60)
+            until = cut if until is None else min(until, cut)
+    return since, until
+
+
+def leg_fills(db, symbol: str, strike: float, expiry: str, since=None, until=None) -> dict:
+    """What IBKR actually did on one leg: FILLED Trade rows at (symbol, strike, expiry) inside
+    [since, until), settlement bookings excluded. Dollars — credit: puts sold × 100 × qty, debit: puts
+    bought, commission: signed as IBKR reports it; n: fill rows with a price (IBKR's $0 expiry fills
+    count for nothing). trade_sync rewrites the scan's own SUBMITTED row with the fill, so this is the
+    same ledger the dashboard's sleeve row and the fill-closed shorts already use."""
+    q = db.query(Trade).filter(Trade.symbol == symbol, Trade.strike == strike, Trade.expiry == expiry,
+                               Trade.order_status == OrderStatus.FILLED)
+    if since is not None:
+        q = q.filter(Trade.created_at >= since)
+    if until is not None:
+        q = q.filter(Trade.created_at < until)
+    credit = debit = commission = 0.0
+    n = 0
+    for t in q.all():
+        if (t.notes or "").startswith(_SETTLEMENT_NOTE):
+            continue
+        if t.trade_type not in (TradeType.SELL_PUT, TradeType.BUY_PUT):
+            continue
+        qty = int(t.quantity or 0)
+        px = float(t.fill_price if t.fill_price is not None else (t.premium or 0.0))
+        dollars = px * 100.0 * qty
+        if t.trade_type == TradeType.SELL_PUT:
+            credit += dollars
+        else:
+            debit += dollars
+        commission += float(t.commission or 0.0)
+        if px > 0 and qty > 0:
+            n += 1
+    return {"credit": round(credit, 2), "debit": round(debit, 2), "commission": round(commission, 2), "n": n}
+
+
+def settle_wing_row(db, wp: Position, settle_px: float, trade_note: Optional[str] = None) -> tuple[float, float]:
+    """Close one long-wing row at settlement: payoff max(0, wing − settle) × 100 × qty; realized = payoff −
+    what IBKR's fills say the wing cost (the quoted ask only when no fill row exists) − commissions.
+    With `trade_note` a payoff Trade row is written when the payoff is positive. Returns (payoff, realized)."""
+    qty = max(int(wp.quantity or 1), 1)
+    wing_pay = round(max(0.0, float(wp.strike or 0.0) - float(settle_px)) * 100.0 * qty, 2)
+    fills = leg_fills(db, wp.symbol, wp.strike, wp.expiry, *_fill_window(db, wp))
+    paid = (fills["debit"] - fills["credit"]) if fills["n"] else float(wp.entry_premium or 0.0) * 100.0 * qty
+    if trade_note is not None and wing_pay > 0:
+        db.add(Trade(position_id=wp.id, symbol=wp.symbol, trade_type=TradeType.SELL_PUT, strike=wp.strike,
+                     expiry=wp.expiry, premium=wing_pay / (100 * qty), quantity=qty, fill_price=wing_pay / (100 * qty),
+                     commission=0.0, order_status=OrderStatus.FILLED,
+                     notes=f"{_SETTLEMENT_NOTE} wing payoff at {settle_px:.2f} (${wing_pay:,.0f}){trade_note}"))
+    wp.status = PositionStatus.CLOSED if wing_pay > 0 else PositionStatus.EXPIRED
+    wp.closed_at = datetime.utcnow()
+    wp.realized_pnl = round(wing_pay - paid - fills["commission"], 2)
+    return wing_pay, wp.realized_pnl
+
+
+def settle_spread(db, pos: Position, wing: Optional[float], settle_px: float, log_fn=None) -> tuple[float, float, float]:
+    """Book the cash settlement of one short index put and its wing. Every Position row carries ITS OWN
+    leg's P&L, read from IBKR's fills (`leg_fills`; the quoted entry premium only when no fill row exists,
+    e.g. a dry-run ledger): short = premium received − intrinsic − commissions; wing = payoff − premium
+    paid − commissions. Returns (intrinsic, wing payoff, realized of the whole spread).
+
+    Until 2026-12-18 the short row held the spread's NET credit while the wing row still charged its own
+    debit, so a wing bought for $21 cost the ledger $42; spreads trade_sync had already CLOSED from IBKR's
+    $0 expiry fill were booked gross from the fills and escaped it. Quotes stood in for fills and no
+    commission was ever booked. Eight settled spreads: fills +$666, ledger +$574."""
+    qty = max(int(pos.quantity or 1), 1)
+    intrinsic = round(max(0.0, float(pos.strike or 0.0) - float(settle_px)) * 100.0 * qty, 2)
+    fills = leg_fills(db, pos.symbol, pos.strike, pos.expiry, *_fill_window(db, pos))
+    gross = (fills["credit"] - fills["debit"]) if fills["n"] else float(pos.entry_premium or 0.0) * 100.0 * qty
+    short_realized = round(gross - intrinsic - fills["commission"], 2)
+    db.add(Trade(position_id=pos.id, symbol=pos.symbol, trade_type=TradeType.BUY_PUT,
+                 strike=pos.strike, expiry=pos.expiry, premium=intrinsic / (100 * qty), quantity=pos.quantity,
+                 fill_price=intrinsic / (100 * qty), commission=0.0, order_status=OrderStatus.FILLED,
+                 notes=f"{_SETTLEMENT_NOTE} at {settle_px:.2f} (intrinsic ${intrinsic:,.0f})"))
+    wing_pay = 0.0
+    wing_realized = 0.0
+    if wing:
+        wing_pay = round(max(0.0, float(wing) - float(settle_px)) * 100.0 * qty, 2)
+        db.add(Trade(position_id=pos.id, symbol=pos.symbol, trade_type=TradeType.SELL_PUT,
+                     strike=wing, expiry=pos.expiry, premium=wing_pay / (100 * qty), quantity=pos.quantity,
+                     fill_price=wing_pay / (100 * qty), commission=0.0, order_status=OrderStatus.FILLED,
+                     notes=f"{_SETTLEMENT_NOTE} wing payoff at {settle_px:.2f} (${wing_pay:,.0f})"))
+        for wp in db.query(Position).filter(
+                Position.symbol == pos.symbol, Position.position_type == WING_TYPE,
+                Position.strike == wing, Position.expiry == pos.expiry,
+                Position.status == PositionStatus.OPEN).all():
+            wing_realized += settle_wing_row(db, wp, settle_px)[1]
+    pos.status = PositionStatus.CLOSED if intrinsic > 0 else PositionStatus.EXPIRED
+    pos.closed_at = datetime.utcnow()
+    pos.realized_pnl = short_realized
+    realized = round(short_realized + wing_realized, 2)
+    if log_fn:
+        log_fn("index_put_settled", symbol=pos.symbol, strike=pos.strike, wing=wing, expiry=pos.expiry,
+               settle=settle_px, intrinsic=intrinsic, wing_payoff=wing_pay, realized=realized,
+               short_realized=short_realized, wing_realized=round(wing_realized, 2),
+               commissions=fills["commission"], from_fills=bool(fills["n"]))
+    return intrinsic, wing_pay, realized
+
+
 def close_on_date(rows, expiry: str) -> Optional[float]:
     """The close of the row whose date is `expiry` (YYYYMMDD or YYYY-MM-DD); None when that day
     is not in `rows` (FMP historical-price-eod/full rows: {"date": "YYYY-MM-DD", "close": ...}).
@@ -270,7 +401,8 @@ def settle_orphan_wings(db, today_yyyymmdd: str, settle_px_for, log_fn=None) -> 
     knows the short leg's type and marked it CLOSED from that fill; it does not know WING_TYPE, and the
     settlement loop in manage() only reaches a wing THROUGH an OPEN/EXPIRED short. The 2026-12-04
     696P wing therefore sat OPEN with its cost unrealised. This sweep books every past-expiry OPEN wing
-    on its own: payoff max(0, wing − settle) × 100 × qty, realized = payoff − entry premium.
+    on its own: payoff max(0, wing − settle) × 100 × qty, realized = payoff − what the fills say it cost
+    − commissions (settle_wing_row).
     `settle_px_for(expiry) -> float | None`; a missing price leaves the wing for the next pass."""
     acted: list[str] = []
     wings = db.query(Position).filter(
@@ -292,17 +424,7 @@ def settle_orphan_wings(db, today_yyyymmdd: str, settle_px_for, log_fn=None) -> 
             if log_fn:
                 log_fn("index_put_orphan_wing_price_missing", symbol=wp.symbol, strike=wp.strike, expiry=wp.expiry)
             continue
-        qty = max(int(wp.quantity or 1), 1)
-        wing_pay = max(0.0, float(wp.strike or 0.0) - float(settle_px)) * 100.0 * qty
-        if wing_pay > 0:
-            db.add(Trade(position_id=wp.id, symbol=wp.symbol, trade_type=TradeType.SELL_PUT,
-                         strike=wp.strike, expiry=wp.expiry, premium=wing_pay / (100 * qty),
-                         quantity=qty, fill_price=wing_pay / (100 * qty), commission=0.0,
-                         order_status=OrderStatus.FILLED,
-                         notes=f"index_put settlement wing payoff at {settle_px:.2f} (${wing_pay:,.0f}) [orphan sweep]"))
-        wp.status = PositionStatus.CLOSED if wing_pay > 0 else PositionStatus.EXPIRED
-        wp.closed_at = datetime.utcnow()
-        wp.realized_pnl = wing_pay - float(wp.entry_premium or 0.0) * 100.0 * qty
+        wing_pay, _realized = settle_wing_row(db, wp, settle_px, trade_note=" [orphan sweep]")
         if log_fn:
             log_fn("index_put_orphan_wing_settled", symbol=wp.symbol, strike=wp.strike, expiry=wp.expiry,
                    settle=settle_px, wing_payoff=wing_pay, realized=wp.realized_pnl)
@@ -621,7 +743,7 @@ class IndexPutSeller:
                     return None
                 ml_pc = spread_max_loss_per_contract(strike, wing, net_credit)
                 in_use = sum(spread_max_loss_per_contract(p.strike, self._wing_of(db, p) or p.strike,
-                                                          p.entry_premium or 0.0) * p.quantity for p in open_puts)
+                                                          self._net_credit_of(db, p)) * p.quantity for p in open_puts)
                 # max_loss_pct is the SLEEVE total; each of the max_open overlapping spreads gets an equal
                 # share (Rain 2026-11-25: two open spreads at 10% = 5% each, daily cadence like the sim)
                 qty = min(contracts_for_max_loss(nlv, self.cfg.max_loss_pct, ml_pc, in_use, self.cfg.max_contracts),
@@ -697,12 +819,13 @@ class IndexPutSeller:
                 if status != "Filled":
                     log.warning("index_put_wing_not_filled_short_skipped", status=status, **decision)
                     # keep the wing: it is a cheap long; it is recorded so manage() settles it
+                wing_fill = _avg_fill(wtrade) or wing_ask      # the ledger carries what was paid, not the quote
                 db.add(Trade(position_id=None, symbol=self.cfg.symbol, trade_type=TradeType.BUY_PUT,
-                             strike=wing, expiry=expiry, premium=wing_ask, quantity=qty, fill_price=wing_ask,
+                             strike=wing, expiry=expiry, premium=wing_fill, quantity=qty, fill_price=wing_fill,
                              commission=0.0, order_id=wtrade.order.orderId, order_status=OrderStatus.SUBMITTED,
                              notes=f"index_put wing (long) under {strike}P"))
                 db.add(Position(symbol=self.cfg.symbol, status=PositionStatus.OPEN, position_type=WING_TYPE,
-                                strike=wing, expiry=expiry, entry_premium=wing_ask, cost_basis=None,
+                                strike=wing, expiry=expiry, entry_premium=wing_fill, cost_basis=None,
                                 wheel_exit_mode=False, quantity=qty, total_premium_collected=0.0,
                                 realized_pnl=0.0, unrealized_pnl=0.0, is_wheel=False, opened_at=now))
                 db.commit()
@@ -719,9 +842,12 @@ class IndexPutSeller:
                          bid_at_entry=bid, ask_at_entry=ask, mid_at_entry=(bid + ask) / 2 if ask else bid,
                          notes=f"index_put sleeve: spot {spot:.2f} σ {sigma:.4f} otm {decision['otm_pct']}%"
                                + (f" wing {wing}" if wing else "")))
+            # Each ledger row carries ITS OWN leg (2026-12-18): the short's premium here, the wing's debit on
+            # the wing row; the spread's net credit is _net_credit_of(). Booking the NET credit here while
+            # the wing row charged its debit again understated every settled spread by one wing.
             db.add(Position(symbol=self.cfg.symbol, status=PositionStatus.OPEN, position_type=POSITION_TYPE,
-                            strike=strike, expiry=expiry, entry_premium=net_credit, cost_basis=wing,
-                            wheel_exit_mode=False, quantity=qty, total_premium_collected=net_credit * 100 * qty,
+                            strike=strike, expiry=expiry, entry_premium=bid, cost_basis=wing,
+                            wheel_exit_mode=False, quantity=qty, total_premium_collected=bid * 100 * qty,
                             realized_pnl=0.0, unrealized_pnl=0.0, is_wheel=False, opened_at=now))
             db.commit()
             log.info("index_put_sold", order_id=trade.order.orderId, **decision)
@@ -799,6 +925,20 @@ class IndexPutSeller:
         """The wing strike paired with a short index put: stored in cost_basis at entry."""
         return short_pos.cost_basis if short_pos.cost_basis else None
 
+    def _net_credit_of(self, db, short_pos: Position) -> float:
+        """Spread credit per contract = the short's own premium less its wing's (each row has carried its
+        own leg since 2026-12-18). A short without a wing row is its own credit."""
+        credit = float(short_pos.entry_premium or 0.0)
+        wing = self._wing_of(db, short_pos)
+        if wing:
+            wp = db.query(Position).filter(
+                Position.symbol == short_pos.symbol, Position.position_type == WING_TYPE,
+                Position.strike == wing, Position.expiry == short_pos.expiry,
+            ).order_by(Position.id.desc()).first()
+            if wp is not None:
+                credit -= float(wp.entry_premium or 0.0)
+        return max(credit, 0.0)
+
     # -- manage: stop + settlement
     def manage(self) -> list[str]:
         if not self.cfg.enabled:
@@ -830,32 +970,8 @@ class IndexPutSeller:
                         log.warning("index_put_settlement_price_missing", symbol=pos.symbol, expiry=pos.expiry)
                         continue
                     wing = self._wing_of(db, pos)
-                    intrinsic, wing_pay, realized = spread_settlement_pnl(
-                        pos.entry_premium or 0.0, pos.strike or 0.0, wing, settle_px, pos.quantity)
-                    db.add(Trade(position_id=pos.id, symbol=pos.symbol, trade_type=TradeType.BUY_PUT,
-                                 strike=pos.strike, expiry=pos.expiry, premium=intrinsic / (100 * max(pos.quantity, 1)),
-                                 quantity=pos.quantity, fill_price=intrinsic / (100 * max(pos.quantity, 1)),
-                                 commission=0.0, order_status=OrderStatus.FILLED,
-                                 notes=f"index_put settlement at {settle_px:.2f} (intrinsic ${intrinsic:,.0f})"))
-                    if wing:
-                        db.add(Trade(position_id=pos.id, symbol=pos.symbol, trade_type=TradeType.SELL_PUT,
-                                     strike=wing, expiry=pos.expiry, premium=wing_pay / (100 * max(pos.quantity, 1)),
-                                     quantity=pos.quantity, fill_price=wing_pay / (100 * max(pos.quantity, 1)),
-                                     commission=0.0, order_status=OrderStatus.FILLED,
-                                     notes=f"index_put settlement wing payoff at {settle_px:.2f} (${wing_pay:,.0f})"))
-                        for wp in db.query(Position).filter(
-                                Position.symbol == pos.symbol, Position.position_type == WING_TYPE,
-                                Position.strike == wing, Position.expiry == pos.expiry,
-                                Position.status == PositionStatus.OPEN).all():
-                            wp.status = PositionStatus.CLOSED if wing_pay > 0 else PositionStatus.EXPIRED
-                            wp.closed_at = datetime.utcnow()
-                            wp.realized_pnl = wing_pay - (wp.entry_premium or 0.0) * 100 * wp.quantity
-                    pos.status = PositionStatus.CLOSED if intrinsic > 0 else PositionStatus.EXPIRED
-                    pos.closed_at = datetime.utcnow()
-                    pos.realized_pnl = realized
+                    settle_spread(db, pos, wing, settle_px, log.info)
                     db.commit()
-                    log.info("index_put_settled", symbol=pos.symbol, strike=pos.strike, wing=wing, expiry=pos.expiry,
-                             settle=settle_px, intrinsic=intrinsic, wing_payoff=wing_pay, realized=realized)
                     acted.append(f"settle {pos.strike}")
                     continue
                 if pos.status != PositionStatus.OPEN or self.cfg.stop_mult <= 0:
@@ -870,10 +986,11 @@ class IndexPutSeller:
                     wing_bid, _wa, _wc = get_index_option_quote(pos.symbol, pos.expiry, wing, "P",
                                                                 self.cfg.exchange, self.cfg.trading_class)
                 spread_mark = (ask - (wing_bid or 0.0)) if ask else None
-                if stop_triggered(spread_mark, pos.entry_premium or 0.0, self.cfg.stop_mult):
+                credit = self._net_credit_of(db, pos)
+                if stop_triggered(spread_mark, credit, self.cfg.stop_mult):
                     limit = round(ask * 1.02 + 0.05, 2)
                     log.warning("index_put_stop_triggered", symbol=pos.symbol, strike=pos.strike, wing=wing,
-                                expiry=pos.expiry, credit=pos.entry_premium, ask=ask, wing_bid=wing_bid, limit=limit)
+                                expiry=pos.expiry, credit=credit, ask=ask, wing_bid=wing_bid, limit=limit)
                     if self.cfg.dry_run:
                         continue
                     trade = buy_to_close_index_put(pos.symbol, pos.expiry, pos.strike, pos.quantity, limit,
