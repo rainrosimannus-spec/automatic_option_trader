@@ -27,6 +27,7 @@ from src.rumor.riskdata import vol_beta
 from src.rumor.sizing import equal_slot, size_notional
 from src.rumor.review import class_factor, score_bet
 from src.rumor.bookrisk import exposure, noise_bp, would_breach
+from src.rumor.earned import earned_risk
 from src.rumor.sources import Item, poll_all
 from src.rumor.strategies import Strategy, exit_due, hold_until, in_open_entry_window, resolve, trade_day
 from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_text
@@ -458,10 +459,16 @@ class RumorEngine:
         risk = vol_beta(sig.symbol, r.hedge_symbol)
         edge = st.edge_bp if st.edge_bp > 0 else max(0.0, expected_edge_bp(sig.klass, 1.0, self.stats(s), 0.0))
         stop = st.stop_pct if st.hold_days > 0 else r.disaster_stop_pct
+        risk_pct, er = r.risk_per_bet_pct, None
+        if self.cfg.earned_rails:                                              # stage 3: the risk budget is earned block by block
+            er = earned_risk(s.scalars(select(rdb.Review)).all(), r.risk_per_bet_pct)
+            risk_pct = er["risk_pct"]
         res = size_notional(nlv=nlv, cash=cash, sigma=float(risk.get("sigma", 0.025)), hold_days=st.hold_days, stop_pct=stop, edge_bp=edge, confidence=sig.confidence,
-                            risk_per_bet_pct=r.risk_per_bet_pct, max_notional_pct=r.max_notional_pct, vol_stop_mult=r.vol_stop_mult, edge_ref_bp=r.edge_ref_bp,
+                            risk_per_bet_pct=risk_pct, max_notional_pct=r.max_notional_pct, vol_stop_mult=r.vol_stop_mult, edge_ref_bp=r.edge_ref_bp,
                             dd_pct=self.drawdown(s, nlv), dd_soft=r.dd_throttle_pct, dd_hard=r.dd_throttle_hard_pct, stop_cap=r.max_stop_pct)
         notional, why = res.notional, res.why
+        if er is not None and abs(er["mult"] - 1.0) > 1e-9:
+            why += f" [earned risk ×{er['mult']:.2f}: {er['steps']:+d} step(s)]"
         if self.cfg.credibility_sizing:                                        # 2026-12-20: the class earns its budget from its closed-bet record
             cf = class_factor(s.scalars(select(rdb.Review).where(rdb.Review.klass == sig.klass)).all())
             notional = round(notional * cf["factor"], 2)

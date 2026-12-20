@@ -57,6 +57,7 @@ class RumorConfig(BaseModel):
     heartbeat_alert_after_min: int = 10
     heartbeat_repeat_min: int = 60
     credibility_sizing: bool = True          # vol sizing × the class's factor from its closed-bet reviews (unproven 0.75, floor 0.5)
+    earned_rails: bool = True                # stage 3: risk per bet × an earned multiplier from reviewed-bet blocks (src/rumor/earned.py)
     weekly_digest_day: str = "sun"
     weekly_digest_time_et: str = "17:00"
     # detection
