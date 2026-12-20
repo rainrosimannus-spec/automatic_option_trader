@@ -228,6 +228,9 @@ def main() -> int:
             revs = s.scalars(select(rdb.Review)).all()
             curve = account_curve(s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc())).all())
             text = digest(calibration(revs), factors(revs))
+            col = colleague_line()
+            if col:
+                text += " | " + col
             if curve:
                 text = (f"account {curve['total_pct']:+.1f}% in {curve['days']:.0f} d" + (f" ({curve['annualised_pct']:+.0f}%/yr)" if curve['annualised_pct'] is not None else "")
                         + f", max DD {curve['max_drawdown_pct']:.1f}%; " + text)
@@ -262,8 +265,47 @@ def main() -> int:
         sched.add_job(safe(exec_health, "exec_health"), "interval", minutes=5, id="exec_health", name="Execution link health + reconcile", max_instances=1)
 
     from src.rumor import heartbeat as hb
+    from src.rumor import exchange as xchg
+    from pathlib import Path as _Path
+    _xchg_at = {"t": 0.0}
+
+    def write_exchange():
+        """Stage 4: what Rumor tells Scottish about itself — calibration, book, strategy modes. File-based, no imports across."""
+        from src.rumor.review import account_curve as _curve, calibration as _cal, factors as _fx
+        import json as _json
+        try:
+            with rdb.rum_session() as s:
+                revs = s.scalars(select(rdb.Review)).all()
+                cal = _cal(revs)
+                book = rdb.get_state(s, "book_exposure", "")
+                modes = {k: st.mode for k, st in engine.strategies(s).items()}
+                payload = {"trader": "rumor", "what": "rule-based day trader on public catalysts in single names (paper, dry run)" if cfg.dry_run
+                           else "rule-based day trader on public catalysts in single names (live)",
+                           "calibration": {k: cal.get(k) for k in ("n", "hit_pct", "brier", "pnl_total")},
+                           "by_class": {k: {"n": v.get("n"), "hit_pct": v.get("hit_pct"), "pnl": v.get("pnl")} for k, v in (cal.get("by_class") or {}).items()},
+                           "class_factors": {k: v.get("factor") for k, v in _fx(revs).items()},
+                           "book_exposure": _json.loads(book) if book else None,
+                           "account_curve": _curve(s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc())).all()),
+                           "strategy_modes": modes, "open_bets": len(engine.open_bets(s))}
+            xchg.write(str(_Path(cfg.exchange_dir) / xchg.RUMOR_FILE), payload)
+        except Exception as e:
+            log.warning("rumor_exchange_write_failed", error=str(e)[:160])
+
+    def colleague_line() -> str:
+        d = xchg.read(str(_Path(cfg.exchange_dir) / xchg.SCOTTISH_FILE))
+        if not d:
+            return ""
+        c, v = d.get("calibration") or {}, d.get("latest_view") or {}
+        s = f"colleague Scottish: {c.get('n') or 0} reviews, thesis right {c.get('thesis_right_pct')}%"
+        if v:
+            s += f"; latest view {v.get('underlying')} {v.get('direction')} over {v.get('horizon_days')} d at {v.get('confidence')} ({d.get('view_at')})"
+        return s + " — information, not a signal"
 
     def heartbeat():
+        import time as _time
+        if _time.time() - _xchg_at["t"] >= 600:
+            _xchg_at["t"] = _time.time()
+            write_exchange()
         """2026-12-20: process liveness stamped every minute; the EXECUTION link is watched only when live (dry run runs on paper
         fills and FMP quotes, so a dark :4004 is expected there). Urgent push after N minutes down, hourly repeat, recovery announced.
         The quotes link state is recorded for the page (IBKR vs FMP fallback), never alerted — FMP carries the stock quotes."""

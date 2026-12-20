@@ -91,6 +91,9 @@ def _page_data() -> dict:
         curve = account_curve(s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc())).all())
         from src.rumor.earned import earned_risk
         earned = earned_risk(all_reviews, cfg.rails.risk_per_bet_pct)
+        from pathlib import Path as _Path
+        from src.rumor import exchange as _xchg
+        colleague = _xchg.read(str(_Path(cfg.exchange_dir) / _xchg.SCOTTISH_FILE))
     nlv = last.nlv if last else float(state.get("cash") or cfg.paper_capital)
     start_nlv = first.nlv if first else cfg.paper_capital
     day0 = float(state.get("day_start_nlv") or 0) or nlv
@@ -108,7 +111,7 @@ def _page_data() -> dict:
         "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,
         "by_class": class_table(closed), "stats": stats, "journal": journal, "state": state, "strategies": strategies,
         "halted_today": state.get("halt_day") == today_et, "now": datetime.utcnow(),
-        "reviews": reviews, "calibration": calib, "sizing": sizing, "heartbeat": heartbeat, "curve": curve, "book": book, "earned": earned,
+        "reviews": reviews, "calibration": calib, "sizing": sizing, "heartbeat": heartbeat, "curve": curve, "book": book, "earned": earned, "colleague": colleague,
     }
 
 
@@ -123,7 +126,7 @@ async def rumor_page(request: Request):
                 "perf": {"labels": [], "actual": []}, "open_bets": [], "closed": [], "n_closed": 0, "pnl_total": 0, "fees_total": 0, "wins": 0,
                 "pnl_today": 0, "n_today": 0, "signals": [], "n_signals_total": 0, "n_signals_24h": 0, "by_class": [], "stats": [], "journal": [], "strategies": [],
                 "state": {}, "halted_today": False, "now": datetime.utcnow(),
-                "reviews": [], "calibration": {"n": 0}, "sizing": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0, "heartbeat_age_min": None, "last_heartbeat": None}, "curve": None, "book": None, "earned": None}
+                "reviews": [], "calibration": {"n": 0}, "sizing": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0, "heartbeat_age_min": None, "last_heartbeat": None}, "curve": None, "book": None, "earned": None, "colleague": None}
     return templates.TemplateResponse("rumor.html", {"request": request, **data})
 
 
