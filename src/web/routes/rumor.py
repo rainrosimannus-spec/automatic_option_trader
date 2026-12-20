@@ -72,8 +72,18 @@ def _page_data() -> dict:
         stats = list(s.scalars(select(rdb.ClassStat).order_by(rdb.ClassStat.mean_signed_30m.desc())).all())
         journal = list(s.scalars(select(rdb.Journal).order_by(rdb.Journal.id.desc()).limit(80)).all())
         strategies = list(s.scalars(select(rdb.StrategyRow).order_by(rdb.StrategyRow.edge_bp.desc(), rdb.StrategyRow.klass.asc())).all())
-        state = {k: rdb.get_state(s, k) for k in ("paused", "day", "day_start_nlv", "cash", "halt_day", "request_flatten")}
+        state = {k: rdb.get_state(s, k) for k in ("paused", "day", "day_start_nlv", "cash", "halt_day", "request_flatten", "quotes_link", "exec_watched")}
         first = s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc()).limit(1)).first()
+        # 2026-12-20 feedback loop + heartbeat
+        from src.rumor import heartbeat as hb
+        from src.rumor.review import account_curve, calibration, factors
+        reviews = list(s.scalars(select(rdb.Review).order_by(rdb.Review.id.desc()).limit(40)).all())
+        all_reviews = list(s.scalars(select(rdb.Review)).all())
+        hb_state = {k: rdb.get_state(s, k, "") for k in (hb.KEY_LAST, hb.KEY_DOWN_SINCE, hb.KEY_LAST_ALERT)}
+        heartbeat = hb.status(hb_state, datetime.utcnow())
+        calib = calibration(all_reviews)
+        sizing = sorted(factors(all_reviews).items(), key=lambda kv: (-kv[1]["factor"], kv[0]))
+        curve = account_curve(s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc())).all())
     nlv = last.nlv if last else float(state.get("cash") or cfg.paper_capital)
     start_nlv = first.nlv if first else cfg.paper_capital
     day0 = float(state.get("day_start_nlv") or 0) or nlv
@@ -91,6 +101,7 @@ def _page_data() -> dict:
         "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,
         "by_class": class_table(closed), "stats": stats, "journal": journal, "state": state, "strategies": strategies,
         "halted_today": state.get("halt_day") == today_et, "now": datetime.utcnow(),
+        "reviews": reviews, "calibration": calib, "sizing": sizing, "heartbeat": heartbeat, "curve": curve,
     }
 
 
@@ -104,7 +115,8 @@ async def rumor_page(request: Request):
         data = {"error": str(e), "cfg": cfg, "armed": cfg.armed, "last": None, "nlv": 0, "start_nlv": 0, "day0": 0, "ret_total": 0, "ret_day": 0,
                 "perf": {"labels": [], "actual": []}, "open_bets": [], "closed": [], "n_closed": 0, "pnl_total": 0, "fees_total": 0, "wins": 0,
                 "pnl_today": 0, "n_today": 0, "signals": [], "n_signals_total": 0, "n_signals_24h": 0, "by_class": [], "stats": [], "journal": [], "strategies": [],
-                "state": {}, "halted_today": False, "now": datetime.utcnow()}
+                "state": {}, "halted_today": False, "now": datetime.utcnow(),
+                "reviews": [], "calibration": {"n": 0}, "sizing": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0, "heartbeat_age_min": None, "last_heartbeat": None}, "curve": None}
     return templates.TemplateResponse("rumor.html", {"request": request, **data})
 
 

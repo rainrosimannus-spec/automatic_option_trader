@@ -9,6 +9,7 @@ from __future__ import annotations
 import signal
 import sys
 import threading
+from datetime import datetime
 import time
 
 import pytz
@@ -17,6 +18,8 @@ from apscheduler.triggers.cron import CronTrigger
 
 from src.core.config import get_settings
 from src.core.logger import get_logger, setup_logging
+from sqlalchemy import select
+
 from src.rumor import db as rdb
 from src.rumor.quotes import Quotes
 from src.rumor.sources import SLOW_POLLERS
@@ -88,6 +91,13 @@ def main() -> int:
             engine.reconcile()
         except Exception as e:
             log.warning("rumor_reconcile_failed", error=str(e)[:160])
+    try:                                                   # 2026-12-20 feedback loop: every closed bet carries a review
+        with rdb.rum_session() as s:
+            nb = engine.backfill_reviews(s)
+            if nb:
+                rdb.journal(s, "review", f"backfilled {nb} review(s) for closed bets without one")
+    except Exception as e:
+        log.warning("rumor_review_backfill_failed", error=str(e)[:160])
     engine.alert(f"started — {engine.exec_mode().upper()}, capital {cfg.paper_capital:.0f}, {cfg.rails.max_concurrent} slots, target +{cfg.target_net_pct:.1%} net")
 
     sched = BackgroundScheduler(timezone=pytz.UTC)
@@ -204,9 +214,28 @@ def main() -> int:
             rdb.journal(s, "stats", f"5-day scores filled for {n5} signals" + (f"; STRATEGY CHANGES: {'; '.join(changed)}" if changed else "; strategies unchanged"))
             if changed:
                 engine.alert("strategy table changed by live evidence: " + "; ".join(changed)[:300], priority="high")
+            from src.rumor.review import calibration as _cal, factors as _fx, digest as _digest
+            revs = s.scalars(select(rdb.Review)).all()
+            rdb.journal(s, "review", "nightly: " + _digest(_cal(revs), _fx(revs))[:3000])
         engine._stats_at = 0.0
         engine._strategies_at = 0.0
     sched.add_job(safe(nightly, "nightly"), CronTrigger(hour=20, minute=30, day_of_week="mon-fri", timezone=et), id="nightly", name="Score signals + refit", misfire_grace_time=3600)
+
+    def weekly_digest():
+        """2026-12-20: the Sunday self-review, Rumor style — deterministic: calibration per class, sizing factors, account curve → journal + phone."""
+        from src.rumor.review import account_curve, calibration, digest, factors
+        with rdb.rum_session() as s:
+            revs = s.scalars(select(rdb.Review)).all()
+            curve = account_curve(s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc())).all())
+            text = digest(calibration(revs), factors(revs))
+            if curve:
+                text = (f"account {curve['total_pct']:+.1f}% in {curve['days']:.0f} d" + (f" ({curve['annualised_pct']:+.0f}%/yr)" if curve['annualised_pct'] is not None else "")
+                        + f", max DD {curve['max_drawdown_pct']:.1f}%; " + text)
+            rdb.journal(s, "weekly", text[:4000])
+        engine.alert("weekly review — " + text[:700])
+    wh, wm = cfg.weekly_digest_time_et.split(":")
+    sched.add_job(safe(weekly_digest, "weekly"), CronTrigger(hour=int(wh), minute=int(wm), day_of_week=cfg.weekly_digest_day, timezone=et),
+                  id="weekly", name=f"Weekly review digest {cfg.weekly_digest_day} {cfg.weekly_digest_time_et} ET", misfire_grace_time=3600)
 
     def control():
         with rdb.rum_session() as s:
@@ -231,6 +260,38 @@ def main() -> int:
         engine.reconcile()
     if broker is not None:
         sched.add_job(safe(exec_health, "exec_health"), "interval", minutes=5, id="exec_health", name="Execution link health + reconcile", max_instances=1)
+
+    from src.rumor import heartbeat as hb
+
+    def heartbeat():
+        """2026-12-20: process liveness stamped every minute; the EXECUTION link is watched only when live (dry run runs on paper
+        fills and FMP quotes, so a dark :4004 is expected there). Urgent push after N minutes down, hourly repeat, recovery announced.
+        The quotes link state is recorded for the page (IBKR vs FMP fallback), never alerted — FMP carries the stock quotes."""
+        exec_expected = broker is not None and not cfg.dry_run
+        connected = True if not exec_expected else bool(broker.is_connected())
+        alert = None
+        try:
+            with rdb.rum_session() as s:
+                st = {k: rdb.get_state(s, k, "") for k in (hb.KEY_LAST, hb.KEY_DOWN_SINCE, hb.KEY_LAST_ALERT)}
+                ctx = ""
+                if not connected:
+                    ctx = f"{len(engine.open_bets(s))} open bet(s); exits retry each pass, entries skipped until the link is back"
+                new, alert = hb.tick(st, connected, datetime.utcnow(), alert_after_min=cfg.heartbeat_alert_after_min,
+                                     repeat_min=cfg.heartbeat_repeat_min, context=ctx)
+                for k, v in new.items():
+                    if st.get(k, "") != v:
+                        rdb.set_state(s, k, v)
+                rdb.set_state(s, "quotes_link", "ibkr" if quotes.connected() else "fmp")
+                rdb.set_state(s, "exec_watched", "1" if exec_expected else "0")
+                if alert:
+                    rdb.journal(s, "alert", alert[0])
+        except Exception as e:
+            log.warning("rumor_heartbeat_failed", error=str(e)[:160])
+            return
+        if alert:
+            engine.alert(alert[0], priority=alert[1])
+    sched.add_job(safe(heartbeat, "heartbeat"), "interval", seconds=60, id="heartbeat", name="Heartbeat", max_instances=1)
+    heartbeat()
     sched.start()
     log.info("rumor_scheduler_started", jobs=[j.name for j in sched.get_jobs()])
 

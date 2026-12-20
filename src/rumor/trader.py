@@ -25,6 +25,7 @@ from src.rumor.impact import PRIORS, expected_edge_bp, refit_class_stats
 from src.rumor.quotes import Q, Quotes
 from src.rumor.riskdata import vol_beta
 from src.rumor.sizing import equal_slot, size_notional
+from src.rumor.review import class_factor, score_bet
 from src.rumor.sources import Item, poll_all
 from src.rumor.strategies import Strategy, exit_due, hold_until, in_open_entry_window, resolve, trade_day
 from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_text
@@ -459,7 +460,12 @@ class RumorEngine:
         res = size_notional(nlv=nlv, cash=cash, sigma=float(risk.get("sigma", 0.025)), hold_days=st.hold_days, stop_pct=stop, edge_bp=edge, confidence=sig.confidence,
                             risk_per_bet_pct=r.risk_per_bet_pct, max_notional_pct=r.max_notional_pct, vol_stop_mult=r.vol_stop_mult, edge_ref_bp=r.edge_ref_bp,
                             dd_pct=self.drawdown(s, nlv), dd_soft=r.dd_throttle_pct, dd_hard=r.dd_throttle_hard_pct, stop_cap=r.max_stop_pct)
-        return res.notional, res.why, res.eff_stop
+        notional, why = res.notional, res.why
+        if self.cfg.credibility_sizing:                                        # 2026-12-20: the class earns its budget from its closed-bet record
+            cf = class_factor(s.scalars(select(rdb.Review).where(rdb.Review.klass == sig.klass)).all())
+            notional = round(notional * cf["factor"], 2)
+            why += f" × credibility {cf['factor']:.2f} ({cf['why']}) → ${notional:,.0f}"
+        return notional, why, res.eff_stop
 
     def nlv(self, s, marks: Optional[dict[str, float]] = None) -> float:
         if self.is_live():
@@ -500,7 +506,8 @@ class RumorEngine:
         b = rdb.Bet(signal_id=sig.id, symbol=sig.symbol, side=side, klass=sig.klass, quantity=qty, entry_time=datetime.utcnow(),
                     entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
                     strategy=(st.mode if multi else "intraday"), hold_until=until, stop_price=round(stop, 4), last_mark=round(fill, 4),
-                    dry=(self.exec_mode() != "live"), ibkr_order_ids=rdb.dumps(oids), note=f"{sig.source}: {sig.title[:140]}")
+                    dry=(self.exec_mode() != "live"), ibkr_order_ids=rdb.dumps(oids), note=f"{sig.source}: {sig.title[:140]}",
+                    expected_bp=float(st.edge_bp if st.edge_bp > 0 else max(0.0, sig.score or 0.0)), confidence=float(sig.confidence or 0.0))
         if size_why:
             b.note = (b.note + f" | size: {size_why}")[:1000]
         s.add(b)
@@ -514,6 +521,33 @@ class RumorEngine:
         if multi and self.cfg.rails.hedge_multiday:
             self._open_hedge(s, b, until)
         return b
+
+    def review_bet(self, s, b: rdb.Bet) -> Optional[rdb.Review]:
+        """2026-12-20 feedback loop: score a closed bet against the edge and confidence it was entered on (idempotent)."""
+        try:
+            if s.scalar(select(rdb.Review.id).where(rdb.Review.bet_id == b.id)) is not None:
+                return None
+            st = self.strategies(s).get(b.klass)
+            stop = (st.stop_pct if st and st.hold_days > 0 else self.cfg.rails.disaster_stop_pct) if st else self.cfg.rails.disaster_stop_pct
+            row = score_bet(b, stop)
+            if row is None:
+                return None
+            r = rdb.Review(**row)
+            s.add(r)
+            rdb.journal(s, "review", f"bet {b.id} {b.klass} {b.side} {b.symbol}: grade {row['grade']}, {row['realised_bp']:+.0f} bp vs {row['expected_bp']:+.0f} expected, "
+                                     f"confidence {row['confidence']:.2f}, {row['exit_reason']}", b.id)
+            return r
+        except Exception as e:
+            log.warning("rumor_review_failed", bet=b.id, error=str(e)[:160])
+            return None
+
+    def backfill_reviews(self, s) -> int:
+        """Score every closed bet that has no review yet (process start; old bets carry expected_bp 0 → B/C by direction)."""
+        n = 0
+        for b in s.scalars(select(rdb.Bet).where(rdb.Bet.status == "closed").order_by(rdb.Bet.id.asc())).all():
+            if self.review_bet(s, b) is not None:
+                n += 1
+        return n
 
     def _open_hedge(self, s, b: rdb.Bet, until: Optional[str]) -> Optional[rdb.Bet]:
         """Beta-matched opposite leg in the hedge ETF so the multi-day bet carries the event, not the market (the 5-day edge
@@ -589,6 +623,7 @@ class RumorEngine:
         b.status = "closed"
         rdb.set_state(s, "cash", self.cash(s) + (b.quantity * fill if b.side == "LONG" else -b.quantity * fill) - fee)
         rdb.journal(s, "exit", f"{reason}: {b.side} {b.quantity} {b.symbol} {b.entry_price:.2f} → {fill:.2f} net {b.pnl:+.2f}", b.id)
+        self.review_bet(s, b)
         self.quotes.release(b.symbol)
         self.alert(f"exit {reason} {b.symbol} {b.pnl:+.2f}", priority="default" if b.pnl >= 0 else "high")
         if b.strategy != "hedge":

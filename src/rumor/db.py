@@ -78,6 +78,30 @@ class Bet(RumBase):
     ibkr_order_ids: Mapped[str] = mapped_column(Text, default="[]")
     note: Mapped[str] = mapped_column(Text, default="")
     hedge_of: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)   # id of the parent bet this leg hedges (strategy "hedge")
+    expected_bp: Mapped[float] = mapped_column(Float, default=0.0)            # 2026-12-20 feedback loop: the edge (bp) this bet was sized on
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)             # classifier confidence at entry — scored against the outcome
+
+
+class Review(RumBase):
+    """2026-12-20 feedback loop: one row per closed bet — what was expected, what happened, a grade (see review.py)."""
+    __tablename__ = "rum_reviews"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    bet_id: Mapped[int] = mapped_column(Integer, index=True)
+    scored_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    klass: Mapped[str] = mapped_column(String(32), default="", index=True)
+    strategy: Mapped[str] = mapped_column(String(24), default="")
+    side: Mapped[str] = mapped_column(String(5), default="")
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    expected_bp: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    realised_bp: Mapped[float] = mapped_column(Float, default=0.0)
+    pnl: Mapped[float] = mapped_column(Float, default=0.0)
+    fees: Mapped[float] = mapped_column(Float, default=0.0)
+    direction_hit: Mapped[bool] = mapped_column(Boolean, default=False)
+    grade: Mapped[str] = mapped_column(String(1), default="")
+    brier: Mapped[float] = mapped_column(Float, default=0.0)
+    exit_reason: Mapped[str] = mapped_column(String(24), default="")
+    hold_min: Mapped[float] = mapped_column(Float, default=0.0)
 
 
 class Snapshot(RumBase):

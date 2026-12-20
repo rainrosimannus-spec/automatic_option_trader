@@ -53,7 +53,7 @@ def test_risk_from_closes_sigma_beta_fallback():
 def test_multiday_entry_sizes_by_risk_and_opens_a_beta_hedge(fresh_db, monkeypatch):
     import src.rumor.trader as tr
     monkeypatch.setattr(tr, "vol_beta", lambda sym, bench="SPY", **kw: {"sigma": 0.02, "beta": 1.5, "ret20": 0.0, "n": 60, "source": "test"})
-    eng = _engine(RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 3, "min_market_cap": 1e9, "hedge_multiday": True}), intraday_all=False)
+    eng = _engine(RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 3, "min_market_cap": 1e9, "hedge_multiday": True}, credibility_sizing=False), intraday_all=False)   # pins the pure risk-sizing number; the credibility factor has its own test
     with rdb.rum_session() as s:                                                        # hedge leg ON here (default off since 2026-12-14: paper mirrors live)
         s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 22, 0), published_at=datetime(2026, 12, 10, 21, 30), source="dod", symbol="LMT", klass="gov_contract",
                          direction=1, confidence=0.8, in_universe=True, dedupe_key="a"))
@@ -87,7 +87,7 @@ def test_multiday_entry_sizes_by_risk_and_opens_a_beta_hedge(fresh_db, monkeypat
 
 def test_drawdown_throttle_and_equal_mode(fresh_db, monkeypatch):
     import src.rumor.trader as tr
-    eng = _engine(RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 3, "min_market_cap": 1e9, "hedge_multiday": False}), intraday_all=False)
+    eng = _engine(RumorConfig(dry_run=True, paper_capital=10000.0, rails={"max_concurrent": 3, "min_market_cap": 1e9, "hedge_multiday": False}, credibility_sizing=False), intraday_all=False)
     with rdb.rum_session() as s:
         rdb.set_state(s, "peak_nlv", 11500.0)                                                       # 13% under the peak → ×0.25
         s.add(rdb.Signal(seen_at=datetime(2026, 12, 10, 22, 0), published_at=datetime(2026, 12, 10, 21, 30), source="dod", symbol="LMT", klass="gov_contract",

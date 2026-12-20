@@ -51,6 +51,12 @@ class RumorConfig(BaseModel):
     log_file: str = "rumor.log"
     dry_run: bool = True
     paper_capital: float = 10000.0           # dry-run starting cash (USD)
+    # 2026-12-20 (Rain: "apply all the same to the Rumor"): heartbeat on the execution link when live, bet reviews, class credibility sizing
+    heartbeat_alert_after_min: int = 10
+    heartbeat_repeat_min: int = 60
+    credibility_sizing: bool = True          # vol sizing × the class's factor from its closed-bet reviews (unproven 0.75, floor 0.5)
+    weekly_digest_day: str = "sun"
+    weekly_digest_time_et: str = "17:00"
     # detection
     poll_secs: int = 60
     classifier_model: str = "claude-haiku-5-5"
