@@ -76,6 +76,9 @@ class ScottishConfig(BaseModel):
     # Stage 3 (2026-12-20): the per-position rail earns its level from scored reviews (src/scottish/earned.py); off = constant 20%
     earned_rails: bool = True
     playbook_path: str = "data/scottish_playbook.md"
+    # Stage 4 (2026-12-20): the trader's own A/B experiments (src/scottish/experiments.py) and the file exchange with Rumor
+    experiments: bool = True
+    exchange_dir: str = "data"
 
     @property
     def armed(self) -> bool:

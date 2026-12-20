@@ -71,7 +71,7 @@ def test_own_tables_and_own_file():
     from src.scottish import db as sdb
     names = set(sdb.ScotBase.metadata.tables)
     assert names == {"scot_state", "scot_snapshots", "scot_decisions", "scot_orders", "scot_rules", "scot_journal",
-                     "scot_reviews", "scot_principles", "scot_playbook"}   # 2026-12-20 feedback loop + stage 3 playbook
+                     "scot_reviews", "scot_principles", "scot_playbook", "scot_experiments"}   # 2026-12-20 feedback loop + stages 3–4
     from src.core.models import Base
     assert not (names & set(Base.metadata.tables))
     from src.scottish.config import ScottishConfig

@@ -118,6 +118,11 @@
     <h3 class="font-semibold mt-3 mb-1 text-sm">Playbook <span class="text-xs text-gray-500">— the trader's own document, edited only in the Sunday self-review; ★ principles are promoted into it after three confirmations</span></h3>
     {% if playbook %}<div class="text-xs text-gray-500 mb-1">version {{ playbook.version }} · {{ playbook.ts.strftime("%Y-%m-%d") }}</div><pre class="text-xs whitespace-pre-wrap text-gray-200 bg-gray-900 rounded p-2 max-h-72 overflow-y-auto">{{ playbook.text }}</pre>
     {% else %}<div class="text-xs text-gray-500">not written yet — the first Sunday review may write it</div>{% endif %}
+    <h3 class="font-semibold mt-3 mb-1 text-sm">Experiments <span class="text-xs text-gray-500">— the trader's own A/B tests, proposed on Sundays; arms by calendar day, verdict by code (adopt when B beats A on P&L per decision with hit rate within 5 pp)</span></h3>
+    {% if experiments %}<table class="text-xs w-full"><thead class="text-gray-500"><tr><th class="text-left">#</th><th class="text-left">name</th><th class="text-left">kind</th><th class="text-left">what</th><th class="text-left">since</th><th class="text-left">status</th><th class="text-left">verdict</th></tr></thead><tbody>
+    {% for e in experiments %}<tr class="border-t border-gray-700"><td>{{ e.id }}</td><td>{{ e.name }}</td><td>{{ e.kind }}</td><td class="max-w-md truncate" title="{{ e.hypothesis }}">{% if e.kind == 'knob' %}{{ e.knob }} = {{ "%g"|format(e.value) }}{% else %}{{ e.rule }}{% endif %}</td><td>{{ e.started }}</td><td class="{% if e.status == 'active' %}text-amber-300{% elif e.status == 'adopted' %}text-emerald-300{% elif e.status == 'rejected' %}text-red-300{% else %}text-gray-400{% endif %}">{{ e.status }}</td><td class="text-gray-400">{{ e.verdict[:160] }}</td></tr>{% endfor %}</tbody></table>
+    {% else %}<div class="text-xs text-gray-500">none proposed yet</div>{% endif %}
+    {% if knob_over %}<div class="text-xs text-gray-500 mt-1">adopted knobs: {% for k, v in knob_over.items() %}{{ k }} = {{ "%g"|format(v) }}{{ ", " if not loop.last }}{% endfor %}</div>{% endif %}
   </div>
 
   <div class="grid md:grid-cols-2 gap-4">

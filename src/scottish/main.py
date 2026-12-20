@@ -157,7 +157,16 @@ def main() -> int:
         if alert:
             session.alert(alert[0], priority=alert[1])
 
+    _xchg_at = {"t": 0.0}
+
+    def _exchange():
+        import time as _time
+        if _time.time() - _xchg_at["t"] >= 600:
+            _xchg_at["t"] = _time.time()
+            session.write_exchange()
+
     def health():
+        _exchange()
         broker.ensure_quotes()
         # 2026-12-11: ping, not isConnected() — a peer reset is invisible until the loop is pumped
         if broker.ping():

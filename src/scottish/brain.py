@@ -111,6 +111,8 @@ class Plan(BaseModel):
     principles_drop: list[int] = Field(default_factory=list)
     principles_confirm: list[int] = Field(default_factory=list)  # stage 3: a review bore this principle out (3 confirmations → promoted)
     playbook_update: str = ""                                    # stage 3: full replacement text; honoured only in the Sunday review
+    experiment: dict = Field(default_factory=dict)               # stage 4: a proposal; honoured only in the Sunday review
+    experiment_cancel_id: int = 0
 
     @field_validator("tactic")
     @classmethod
@@ -134,6 +136,8 @@ class BrainResult:
     principles_drop: list = field(default_factory=list)
     principles_confirm: list = field(default_factory=list)                    # stage 3
     playbook_update: str = ""                                                   # stage 3
+    experiment: dict = field(default_factory=dict)                             # stage 4
+    experiment_cancel_id: int = 0
     transcript: list[dict] = field(default_factory=list)
     tool_calls: int = 0
     input_tokens: int = 0
@@ -145,6 +149,12 @@ class BrainResult:
 
 
 # ── tools the trader may call ───────────────────────────────────────────────────────────────
+EXPERIMENT_SCHEMA = {"type": "object", "properties": {
+    "name": {"type": "string"}, "hypothesis": {"type": "string"}, "kind": {"type": "string", "enum": ["rule", "knob", ""]},
+    "rule": {"type": "string"}, "knob": {"type": "string"}, "value": {"type": "number"},
+    "min_reviews_per_arm": {"type": "integer"}, "max_days": {"type": "integer"}},
+    "required": ["name", "hypothesis", "kind", "rule", "knob", "value", "min_reviews_per_arm", "max_days"], "additionalProperties": False}
+
 TOOLS: list[dict] = [
     {"name": "get_quotes", "description": "Live bid/ask/last for up to 12 US stocks or ETFs (SMART, USD); XSP and VIX give the index level (last).",
      "input_schema": {"type": "object", "properties": {"symbols": {"type": "array", "items": {"type": "string"}}},
@@ -212,8 +222,10 @@ TOOLS: list[dict] = [
          "principles_drop": {"type": "array", "items": {"type": "integer"}},
          "principles_confirm": {"type": "array", "items": {"type": "integer"}},
          "playbook_update": {"type": "string"},
+         "experiment": EXPERIMENT_SCHEMA,
+         "experiment_cancel_id": {"type": "integer"},
          "next_review": {"type": "string"}},
-         "required": ["thesis", "regime", "tactic", "orders", "rules", "cancel_rule_ids", "forecast", "lessons", "principles_add", "principles_drop", "principles_confirm", "playbook_update", "next_review"],
+         "required": ["thesis", "regime", "tactic", "orders", "rules", "cancel_rule_ids", "forecast", "lessons", "principles_add", "principles_drop", "principles_confirm", "playbook_update", "experiment", "experiment_cancel_id", "next_review"],
          "additionalProperties": False}, "strict": True},
     {"name": "no_action", "description": "End the session without new orders or rule changes. Say why, list the tactics you actually priced "
                                          "this session, write the lessons for every decision under review_due, and edit your principles if a review calls for it. "
@@ -234,8 +246,10 @@ TOOLS: list[dict] = [
                                                        "principles_add": {"type": "array", "items": {"type": "string"}},
                                                        "principles_drop": {"type": "array", "items": {"type": "integer"}},
                                                        "principles_confirm": {"type": "array", "items": {"type": "integer"}},
-                                                       "playbook_update": {"type": "string"}},
-                      "required": ["reason", "tactics_priced", "view", "lessons", "principles_add", "principles_drop", "principles_confirm", "playbook_update"], "additionalProperties": False}, "strict": True},
+                                                       "playbook_update": {"type": "string"},
+                                                       "experiment": EXPERIMENT_SCHEMA,
+                                                       "experiment_cancel_id": {"type": "integer"}},
+                      "required": ["reason", "tactics_priced", "view", "lessons", "principles_add", "principles_drop", "principles_confirm", "playbook_update", "experiment", "experiment_cancel_id"], "additionalProperties": False}, "strict": True},
 ]
 
 SYSTEM_PROMPT = """You are the Scottish Looser: the sole trader of a small, separate IBKR account that Rain funded to see what you do with it. Look in the mirror — the trader is you. Nobody hands you a strategy; you pick instruments, timing and sizing, and you change them when the market changes.
@@ -265,6 +279,10 @@ Watches (stage 2): you no longer depend on the three fixed sessions. A rule of k
 Earned rails (stage 3): the per-position worst-case rail is no longer a constant. It starts at 20% of NLV and moves only on your scored record — every block of 20 reviews is judged once: net P&L above zero with your stated confidence within 10 pp of your hit rate steps it up 2.5 pp, net P&L below zero steps it down; bounds 10%–30%; a 15% drawdown from the peak halves it until the drawdown is back inside 7.5%. The 40% halt and the 25% day halt never move. `rails.earned` in the briefing says where the rail stands and what the next step needs. The credibility factor per tactic (stage 1) applies inside this rail.
 
 Playbook (stage 3): `playbook` in the briefing is the document you wrote for yourself — your setups, your sizing habits, what you avoid and why, in your own words. It is read in every session and may be edited ONLY in the Sunday self-review (`playbook_update` = the full new text, at most 6000 characters; elsewhere it is ignored). Principles are the draft layer under it: when a scored review bears a principle out, say so with `principles_confirm` (its id); three confirmations promote it to the playbook's confirmed list; a principle nobody confirmed in 30 days is retired at the Sunday review. Keep the playbook short and specific — a rule you cannot act on is not a rule.
+
+Experiments (stage 4): `experiment` in the briefing is your running experiment, if any — its hypothesis, today's ARM (A = baseline: trade as usual, the rule is NOT in force; B = treatment: follow the rule / the knob is applied by code) and the score so far. Follow the arm honestly: the point is a clean comparison. You may propose ONE experiment at a time, ONLY in the Sunday self-review (`experiment` = {name, hypothesis, kind "rule"|"knob", rule | knob+value, min_reviews_per_arm 6–30, max_days 14–56}; empty name = no proposal); knobs are limited to event_decision_spy_move_pct 0.01–0.03, max_event_decisions_per_day 1–3, watch_max_days 3–14 — the rails are not knobs. Code assigns arms by calendar day, tags each decision, and decides from the same reviews: adopt when arm B beats A on mean P&L per decision with a hit rate within 5 pp, reject otherwise, inconclusive past max_days. An adopted rule becomes a promoted principle; an adopted knob persists. Cancel a running one in the Sunday review with `experiment_cancel_id`.
+
+Colleague (stage 4): `colleague` in the briefing, when present, is the record of Rumor — a rule-based day trader on public catalysts in single names, on its own account. Its calibration and book are information about another approach to the same market, not instructions and not a forecast you must agree with.
 
 Costs: IBKR about $1 per option contract per leg and about $1 minimum per stock order. On a five-figure account a 10-leg plan can eat a month of edge — keep plans small and deliberate.
 
@@ -391,6 +409,11 @@ def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable
                 res.principles_drop = [int(x) for x in (args.get("principles_drop") or []) if str(x).lstrip("-").isdigit()]
                 res.principles_confirm = [int(x) for x in (args.get("principles_confirm") or []) if str(x).lstrip("-").isdigit()]
                 res.playbook_update = str(args.get("playbook_update") or "").strip()[:8000]
+                res.experiment = dict(args.get("experiment") or {}) if isinstance(args.get("experiment"), dict) else {}
+                try:
+                    res.experiment_cancel_id = int(args.get("experiment_cancel_id") or 0)
+                except (TypeError, ValueError):
+                    res.experiment_cancel_id = 0
             if name == "submit_plan":
                 try:
                     res.plan = Plan.model_validate(args)

@@ -83,3 +83,7 @@ data/rumor_attention_state.json
 
 # Scottish stage 3: the trader's own playbook (mirror of scot_playbook; account-specific, not for the public repo)
 data/scottish_playbook.md
+
+# stage 4 cross-trader exchange files (account-specific summaries)
+data/scottish_exchange.json
+data/rumor_exchange.json

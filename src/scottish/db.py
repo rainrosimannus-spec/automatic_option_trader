@@ -72,6 +72,8 @@ class Decision(ScotBase):
     horizon_end: Mapped[str] = mapped_column(String(10), default="")     # ISO date the forecast is judged on
     cap_factor: Mapped[float] = mapped_column(Float, default=1.0)        # 2026-12-20 stage 1: the tactic's credibility share of the rail used for this plan
     rail_pct: Mapped[float] = mapped_column(Float, default=0.20)         # stage 3: the earned per-position rail (share of NLV) in force for this plan
+    experiment_id: Mapped[int] = mapped_column(Integer, default=0)      # stage 4: the experiment this decision ran under (0 = none)
+    arm: Mapped[str] = mapped_column(String(1), default="")              # "A" baseline / "B" treatment
 
 
 class Review(ScotBase):
@@ -127,6 +129,27 @@ class Principle(ScotBase):
 PROMOTE_AFTER = 3            # confirmations before a principle is promoted
 PRUNE_AFTER_DAYS = 30        # an unconfirmed principle this old is retired at the Sunday review
 PLAYBOOK_MAX_CHARS = 6000
+
+
+class Experiment(ScotBase):
+    """Stage 4: one experiment the trader proposed in a Sunday review; arms assigned and scored by code."""
+    __tablename__ = "scot_experiments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    decision_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    name: Mapped[str] = mapped_column(String(80), default="")
+    hypothesis: Mapped[str] = mapped_column(Text, default="")
+    kind: Mapped[str] = mapped_column(String(8), default="rule")        # rule | knob
+    rule: Mapped[str] = mapped_column(Text, default="")
+    knob: Mapped[str] = mapped_column(String(48), default="")
+    value: Mapped[float] = mapped_column(Float, default=0.0)
+    min_reviews_per_arm: Mapped[int] = mapped_column(Integer, default=10)
+    max_days: Mapped[int] = mapped_column(Integer, default=28)
+    started: Mapped[str] = mapped_column(String(10), default="")       # ISO date the arms begin (the Monday after the review)
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active | adopted | rejected | inconclusive | cancelled
+    concluded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    verdict: Mapped[str] = mapped_column(Text, default="")
+    stats_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
 class Playbook(ScotBase):
@@ -305,3 +328,18 @@ def dumps(obj) -> str:
 
 def current_playbook(s):
     return s.query(Playbook).order_by(Playbook.version.desc()).first()
+
+
+def active_experiment(s):
+    return s.query(Experiment).filter(Experiment.status == "active").order_by(Experiment.id.desc()).first()
+
+
+def knob_overrides(s) -> dict:
+    """Stage 4: adopted knob values live in state as knob_<name>; the session reads them over the config."""
+    out = {}
+    for row in s.query(State).filter(State.key.like("knob_%")).all():
+        try:
+            out[row.key[5:]] = float(row.value)
+        except (TypeError, ValueError):
+            continue
+    return out
