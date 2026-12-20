@@ -67,6 +67,10 @@ class ScottishConfig(BaseModel):
     heartbeat_repeat_min: int = 60
     # Feedback loop (2026-12-20): default forecast horizon when the trader gives none; reviews scored after the close
     review_time_et: str = "16:35"
+    # Stage 1 (2026-12-20): Sunday self-review session — no orders, lessons + principles + weekly note
+    weekly_review_day: str = "sun"
+    weekly_review_time_et: str = "17:00"
+    credibility_sizing: bool = True              # per-tactic share of the per-position rail from the review record
 
     @property
     def armed(self) -> bool:

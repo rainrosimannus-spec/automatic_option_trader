@@ -12,7 +12,7 @@ from dataclasses import replace
 import json
 import math
 from dataclasses import asdict
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Optional
 
 import pytz
@@ -21,6 +21,8 @@ from src.core.logger import get_logger
 from src.scottish import db as sdb
 from src.scottish.brain import Plan, PlanOrder, run_brain
 from src.scottish import review as rv
+from src.scottish import credibility as cred
+from src.scottish.brain import TACTICS
 from src.scottish.broker import ScottishBroker
 from src.scottish.config import ScottishConfig
 from src.scottish.rails import AccountCtx, Holding, ProposedOrder, Quote, Verdict, account_state, check_plan
@@ -185,7 +187,7 @@ class ScottishSession:
         scored: list[int] = []
         with sdb.scot_session() as s:
             done = {r.decision_id for r in s.query(sdb.Review).all()}
-            due = [d for d in s.query(sdb.Decision).filter(sdb.Decision.status.in_(("executed", "partial"))).all()
+            due = [d for d in s.query(sdb.Decision).filter(sdb.Decision.status.in_(("executed", "partial", "no_action", "weekly_review"))).all()
                    if d.id not in done and rv.is_due(d, today)]
             if not due:
                 return []
@@ -198,8 +200,9 @@ class ScottishSession:
                 if not closes:
                     log.warning("scottish_review_no_closes", decision=d.id, underlying=fc.get("underlying"))
                     continue
-                fills = s.query(sdb.Order).filter(sdb.Order.decision_id == d.id).all()
-                r = rv.score(d, fc, closes, fills, marks, source=source)
+                sat_out = d.status in ("no_action", "weekly_review")
+                fills = [] if sat_out else s.query(sdb.Order).filter(sdb.Order.decision_id == d.id).all()
+                r = rv.score(d, fc, closes, fills, marks, source=source, sat_out=sat_out)
                 s.add(sdb.Review(**r))
                 sdb.journal(s, "review", f"decision {d.id} scored {r['grade']}: {fc.get('underlying')} {r['move_pct']:+.2%} "
                                          f"({'band held' if r['range_held'] else 'band broken' if r['range_high'] else 'no band'}), "
@@ -233,6 +236,36 @@ class ScottishSession:
                 "how_to_read": "due: write a lesson for each in `lessons` (compulsory). grade A right+paid, B right+unpaid, C wrong+defended, D wrong+paid. "
                                "overconfidence_pp > 0 means you say you are right more often than you are."}, [r.decision_id for r in due_rows]
 
+    def _sizing_block(self, s, nlv: float) -> dict:
+        """Stage 1: the effective per-position cap per tactic = rail × credibility factor from the scored record."""
+        rail = nlv * self.cfg.rails.per_position_max_loss_pct
+        if not self.cfg.credibility_sizing:
+            return {"hard_rail_max_loss": round(rail, 2), "credibility_sizing": False}
+        fx = cred.factors(s.query(sdb.Review).all(), TACTICS)
+        return {"hard_rail_max_loss": round(rail, 2), "credibility_sizing": True,
+                "by_tactic": {t: {"max_loss": round(rail * f["factor"], 2), "factor": f["factor"], "why": f["why"]} for t, f in fx.items()},
+                "how_to_read": f"a plan's worst case must fit by_tactic[tactic].max_loss; unproven = {cred.UNPROVEN:.0%} of the rail, "
+                               f"+{cred.A_STEP:.0%} per A / −{cred.D_STEP:.0%} per D over the last {cred.WINDOW}, ×{cred.OVERCONFIDENCE_CUT} when "
+                               f"overconfident by >{cred.OVERCONFIDENCE_PP:.0f} pp, floor {cred.FLOOR:.0%}, ceiling 100%"}
+
+    def _weekly_block(self, s) -> dict:
+        """Stage 1 Sunday self-review: the whole week in one block — reviews with lessons, the journal, sessions."""
+        since = datetime.utcnow() - timedelta(days=7)
+        revs = [r for r in s.query(sdb.Review).order_by(sdb.Review.id.asc()).all() if r.scored_at and r.scored_at >= since]
+        jour = s.query(sdb.Journal).filter(sdb.Journal.ts >= since).order_by(sdb.Journal.id.asc()).all()
+        decs = s.query(sdb.Decision).filter(sdb.Decision.ts >= since).order_by(sdb.Decision.id.asc()).all()
+        return {
+            "week": {"from": since.strftime("%Y-%m-%d"), "to": datetime.utcnow().strftime("%Y-%m-%d")},
+            "sessions": [{"id": d.id, "when": d.ts.strftime("%a %m-%d %H:%M UTC"), "trigger": d.trigger, "status": d.status, "tactic": d.tactic,
+                          "thesis": (d.thesis or "")[:300]} for d in decs],
+            "reviews": [{"decision_id": r.decision_id, "tactic": r.tactic, "underlying": r.underlying, "direction": r.direction,
+                         "confidence": r.confidence, "move_pct": round(100 * r.move_pct, 2), "range_held": r.range_held, "thesis_right": r.thesis_right,
+                         "pnl_total": r.pnl_total, "expected_pnl": r.expected_pnl, "grade": r.grade, "lesson": r.lesson or None} for r in revs],
+            "journal": [{"when": j.ts.strftime("%a %m-%d %H:%M"), "kind": j.kind, "text": (j.text or "")[:220]} for j in jour
+                        if j.kind in ("veto", "rule", "alert", "fill", "order", "lesson", "principle", "review", "halt", "error")][-60:],
+            "calibration": rv.calibration(s.query(sdb.Review).all()),
+        }
+
     def build_briefing(self, trigger: str) -> tuple[str, AccountCtx, dict]:
         try:
             self.score_due()
@@ -254,6 +287,8 @@ class ScottishSession:
             reviews, must_review = self._reviews_block(s)
             principles = [{"id": p.id, "text": p.text, "since": p.created_at.strftime("%Y-%m-%d")} for p in sdb.active_principles(s)]
             curve = rv.account_curve(s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.asc()).all())
+            sizing = self._sizing_block(s, nums.nlv)
+            weekly = self._weekly_block(s) if trigger == "weekly_review" else None
         ctx = self._ctx(nums, holdings)
         ctx.peak_nlv, ctx.day_start_nlv = peak, day_start
         rails = self.cfg.rails
@@ -283,12 +318,19 @@ class ScottishSession:
             "track_record": self.track_record(),
             "account_curve": curve,
             "menu_review": menu,
+            "sizing": sizing,
             "reviews": reviews,
             "principles": principles,
             "previous_sessions": past,
         }
+        if weekly is not None:
+            brief["weekly_review"] = weekly
         text = "BRIEFING (JSON):\n" + json.dumps(brief, default=str, indent=1) + \
                "\n\nTools: get_quotes, get_history, get_option_chain. Then submit_plan or no_action once."
+        if trigger == "weekly_review":
+            text += ("\n\nWEEKLY SELF-REVIEW — the market is shut and NO orders are accepted in this session (a submitted plan's orders are "
+                     "discarded). Read `weekly_review`, write every lesson still due, add or retire principles, and end with no_action whose "
+                     "`reason` is your weekly note: what worked, what did not, what you will do differently from Monday; `view` is your read for the week.")
         if must_review:
             text += f"\nReviews due: write a lesson for decision(s) {must_review} in `lessons` before ending the session."
         brief["_must_review"] = must_review
@@ -377,24 +419,39 @@ class ScottishSession:
                 self.alert(f"brain error: {res.error[:160]}", priority="high")
                 return did
             self._record_reflection(s, did, res)
+            weekly = trigger == "weekly_review"
+            fc = None
             if res.plan is not None and res.plan.forecast is not None:
                 fc = res.plan.forecast.model_dump()
+            elif res.plan is None and getattr(res, "view", None):
+                fc = dict(res.view)
+            if fc:
                 fc["level_at"] = self._level_now(fc["underlying"], brief)
                 d.forecast_json = sdb.dumps(fc)
                 d.horizon_end = rv.horizon_end(d.ts or datetime.utcnow(), fc["horizon_days"])
-            if res.plan is None:
-                d.status, d.thesis = "no_action", res.no_action_reason
-                d.tactic = ",".join(res.tactics_priced or [])[:32]
-                sdb.journal(s, "decision", f"no action: {res.no_action_reason[:300]}", did)
+            if res.plan is None or weekly:
+                d.status = "weekly_review" if weekly else "no_action"
+                d.thesis = res.no_action_reason if res.plan is None else f"[weekly review submitted a plan — orders discarded] {res.plan.thesis}"
+                d.tactic = ",".join(res.tactics_priced or [])[:32] if res.plan is None else res.plan.tactic
+                if weekly:
+                    n_orders = len(res.plan.orders) if res.plan is not None else 0
+                    sdb.journal(s, "decision", f"weekly review: {(d.thesis or '')[:400]}" + (f" ({n_orders} order(s) discarded — no trading on the Sunday review)" if n_orders else ""), did)
+                    note = d.thesis or ""
+                else:
+                    sdb.journal(s, "decision", f"no action: {res.no_action_reason[:300]}", did)
                 self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
+                if weekly:
+                    self.alert(f"weekly review — {note[:600]}")
                 return did
             plan = res.plan
             d.thesis, d.regime, d.plan_json = plan.thesis, plan.regime[:128], plan.model_dump_json()
             d.tactic = plan.tactic
+            cf = (brief.get("sizing", {}).get("by_tactic", {}).get(plan.tactic) or {}).get("factor", 1.0) if self.cfg.credibility_sizing else 1.0
+            d.cap_factor = float(cf or 1.0)
         self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
         self._apply_rules(did, plan)
         state = brief["rails"]["state"]
-        self._execute(did, plan, ctx, state, dry=dry or self.cfg.dry_run)
+        self._execute(did, plan, ctx, state, dry=dry or self.cfg.dry_run, cap_factor=float(cf or 1.0))
         return did
 
     def _level_now(self, underlying: str, brief: dict) -> float:
@@ -461,7 +518,7 @@ class ScottishSession:
             px = q.bid or (q.mid * 0.998 if q.mid else 0.0)
         return q, round(px, 2)
 
-    def _execute(self, did: int, plan: Plan, ctx: AccountCtx, state: str, dry: bool) -> None:
+    def _execute(self, did: int, plan: Plan, ctx: AccountCtx, state: str, dry: bool, cap_factor: float = 1.0) -> None:
         proposed: list[ProposedOrder] = []
         for po in plan.orders:
             proposed.append(ProposedOrder(symbol=po.symbol, action=po.action, quantity=po.quantity, sec_type=po.sec_type,
@@ -476,7 +533,8 @@ class ScottishSession:
             prices.append(px)
             if o.limit_price <= 0:
                 o.limit_price = px
-        verdicts = check_plan(proposed, ctx, self.cfg.rails, state)
+        self._cap_factor = cap_factor
+        verdicts = check_plan(proposed, ctx, self.cfg.rails, state, cap_factor=cap_factor)
         with sdb.scot_session() as s:
             d = s.get(sdb.Decision, did)
             d.rails_json = sdb.dumps([{"order": o.key, "action": o.action, "qty": o.quantity, "ok": v.ok, "reason": v.reason, "worst_case": v.worst_case}
@@ -684,7 +742,8 @@ class ScottishSession:
         with sdb.scot_session() as s:
             snap = s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.desc()).first()
             nlv = float(snap.nlv) if snap and snap.nlv else 0.0
-        cap = nlv * self.cfg.rails.per_position_max_loss_pct if nlv > 0 else float("inf")
+        cf = float(getattr(self, "_cap_factor", 1.0) or 1.0)      # set by _execute for the plan being worked
+        cap = nlv * self.cfg.rails.per_position_max_loss_pct * min(1.0, cf) if nlv > 0 else float("inf")
         return credit > 0 and worst <= cap
 
     def _clone_order_row(self, oid: int, limit_price: float, note: str) -> int:

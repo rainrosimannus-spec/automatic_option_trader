@@ -62,7 +62,7 @@ def test_dry_decision_records_verdicts_and_sends_nothing(scot_db, monkeypatch):
     cfg = ScottishConfig(account="U_SCOT", enabled=True, dry_run=True)
     b = FakeBroker()
     s = sess_mod.ScottishSession(cfg, b)
-    p = plan(orders=[{"symbol": "SPY", "action": "BUY", "quantity": 6, "limit_price": 600.1},                 # 6×600×50% = 1,800 ok
+    p = plan(orders=[{"symbol": "SPY", "action": "BUY", "quantity": 4, "limit_price": 600.1},                 # 4×600×50% = 1,200 ≤ 1,500 (75% of the rail: unproven tactic, stage 1)
                      {"symbol": "AAPL", "action": "SELL", "quantity": 10, "limit_price": 200.0}],              # short stock → veto
              rules=[{"contract_key": "SPY", "kind": "stop_below", "level": 570, "note": "wrong"}])
     monkeypatch.setattr(sess_mod, "run_brain", lambda cfg, brief, tools: BrainResult(plan=p, tool_calls=1, served_by="m"))
@@ -73,7 +73,7 @@ def test_dry_decision_records_verdicts_and_sends_nothing(scot_db, monkeypatch):
         assert d.status == "dry" and "BRIEFING" in d.briefing and d.nlv_at == 10_000
         rows = db.query(sdb.Order).order_by(sdb.Order.id).all()
         assert [r.status for r in rows] == ["dry", "vetoed"]
-        assert rows[0].worst_case == pytest.approx(1800.3, abs=0.1) and "undefined" in rows[1].rail_verdict
+        assert rows[0].worst_case == pytest.approx(1200.2, abs=0.1) and "undefined" in rows[1].rail_verdict
         assert [r.kind for r in sdb.active_rules(db)] == ["stop_below"]
 
 

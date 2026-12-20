@@ -179,6 +179,12 @@ def main() -> int:
 
     # 2026-12-20 feedback loop: score the decisions whose forecast horizon passed, after the close (the briefing
     # also scores on demand, so a lesson is never more than one session late)
+    # Stage 1 (2026-12-20): Sunday self-review — no orders, the week's lessons and principles, a weekly note pushed to the phone
+    wh, wm = cfg.weekly_review_time_et.split(":")
+    sched.add_job(guarded(lambda: session.decide("weekly_review"), "weekly review"),
+                  CronTrigger(hour=int(wh), minute=int(wm), day_of_week=cfg.weekly_review_day, timezone=et),
+                  id="weekly_review", name=f"Weekly self-review {cfg.weekly_review_day} {cfg.weekly_review_time_et} ET",
+                  max_instances=1, coalesce=True, misfire_grace_time=3600)
     rh, rm = cfg.review_time_et.split(":")
     sched.add_job(guarded(session.score_due, "review"), CronTrigger(hour=int(rh), minute=int(rm), day_of_week="mon-fri", timezone=et),
                   id="review", name=f"Review scoring {cfg.review_time_et} ET", max_instances=1, coalesce=True, misfire_grace_time=3600)

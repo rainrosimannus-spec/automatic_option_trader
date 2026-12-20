@@ -70,6 +70,7 @@ class Decision(ScotBase):
     forecast_json: Mapped[str] = mapped_column(Text, default="{}")
     spy_at: Mapped[float] = mapped_column(Float, default=0.0)
     horizon_end: Mapped[str] = mapped_column(String(10), default="")     # ISO date the forecast is judged on
+    cap_factor: Mapped[float] = mapped_column(Float, default=1.0)        # 2026-12-20 stage 1: the tactic's credibility share of the rail used for this plan
 
 
 class Review(ScotBase):

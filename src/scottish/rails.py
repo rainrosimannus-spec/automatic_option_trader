@@ -193,7 +193,9 @@ def position_risk_in_book(symbol: str, ctx: AccountCtx, rails: ScottishRails) ->
 
 
 def check_order(o: ProposedOrder, ctx: AccountCtx, rails: ScottishRails,
-                group: Iterable[ProposedOrder] = ()) -> Verdict:
+                group: Iterable[ProposedOrder] = (), cap_factor: float = 1.0) -> Verdict:
+    """`cap_factor` (2026-12-20 stage 1): the tactic's credibility share of the per-position rail, 0.5–1.0 —
+    the rail itself never grows."""
     if o.quantity <= 0:
         return Verdict(False, "quantity must be positive")
     if o.action not in ("BUY", "SELL"):
@@ -217,10 +219,13 @@ def check_order(o: ProposedOrder, ctx: AccountCtx, rails: ScottishRails,
     wc, why = worst_case_loss(o, ctx, rails, group)
     if wc is None:
         return Verdict(False, f"VETO: {why}")
-    cap = ctx.nlv * rails.per_position_max_loss_pct
+    cap_factor = min(1.0, max(0.0, cap_factor or 1.0))
+    cap = ctx.nlv * rails.per_position_max_loss_pct * cap_factor
+    cap_txt = (f"{rails.per_position_max_loss_pct:.0%} of NLV × credibility {cap_factor:.2f} = {cap:,.0f}" if cap_factor < 1.0
+               else f"{rails.per_position_max_loss_pct:.0%} of NLV = {cap:,.0f}")
     already = position_risk_in_book(o.symbol, ctx, rails)
     if wc > 0 and wc + already > cap + 1e-6:      # a zero-risk add (covered call) never fails on what the stock already carries
-        return Verdict(False, f"VETO: worst case {wc:,.0f} + {already:,.0f} already in {o.symbol} > {rails.per_position_max_loss_pct:.0%} of NLV = {cap:,.0f} ({why})", wc)
+        return Verdict(False, f"VETO: worst case {wc:,.0f} + {already:,.0f} already in {o.symbol} > {cap_txt} ({why})", wc)
     if o.sec_type == "STK" and o.action == "BUY":
         px = o.limit_price or ref or 0.0
         if ctx.gross_stock_notional + o.quantity * px > ctx.nlv * rails.max_gross_stock_notional_pct + 1e-6:
@@ -229,7 +234,7 @@ def check_order(o: ProposedOrder, ctx: AccountCtx, rails: ScottishRails,
 
 
 def check_plan(orders: list[ProposedOrder], ctx: AccountCtx, rails: ScottishRails,
-               state: str) -> list[Verdict]:
+               state: str, cap_factor: float = 1.0) -> list[Verdict]:
     """Verdict per order, in order. Group members see each other (spread legs). Account state
     'day_halt' and 'halt' veto every opening order; closing orders pass in 'day_halt' only."""
     out: list[Verdict] = []
@@ -239,7 +244,7 @@ def check_plan(orders: list[ProposedOrder], ctx: AccountCtx, rails: ScottishRail
     for o in orders:
         groups.setdefault(o.group or f"__{id(o)}", []).append(o)
     for o in orders:
-        v = check_order(o, ctx, rails, groups[o.group or f"__{id(o)}"])
+        v = check_order(o, ctx, rails, groups[o.group or f"__{id(o)}"], cap_factor=cap_factor)
         if state == "halt":
             v = Verdict(False, "HALT: 40% drawdown rail — nothing trades until Rain re-arms", v.worst_case, v.is_closing)
         elif state == "day_halt" and v.ok and not v.is_closing:

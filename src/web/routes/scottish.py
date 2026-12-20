@@ -90,6 +90,8 @@ def _page_data() -> dict:
         review_theses = {d.id: d for d in s.query(sdb.Decision).filter(sdb.Decision.id.in_([r.decision_id for r in reviews])).all()} if reviews else {}
     from src.scottish import heartbeat as hb
     from src.scottish.review import calibration, account_curve
+    from src.scottish import credibility as cred
+    from src.scottish.brain import TACTICS
     series = [{"t": sn.ts.strftime("%m-%d %H:%M"), "nlv": sn.nlv} for sn in reversed(snaps)]
     dec_rows = []
     for d in decisions:
@@ -117,6 +119,7 @@ def _page_data() -> dict:
         "scorecard": sorted(scorecard.items(), key=lambda kv: -kv[1]["pnl"]), "bench": bench,
         "reviews": [(r, review_theses.get(r.decision_id)) for r in reviews], "calibration": calibration(all_reviews),
         "principles": principles, "heartbeat": hb.status(hb_state, datetime.utcnow()),
+        "sizing": sorted(((t, f) for t, f in cred.factors(all_reviews, TACTICS).items()), key=lambda kv: (-kv[1]["factor"], kv[0])),
         "curve": account_curve([_NS(ts=t, nlv=n) for t, n, _sp in all_snaps]),
         "now": datetime.utcnow(),
     }
@@ -133,7 +136,7 @@ async def scottish_page(request: Request):
                 "decisions": [], "orders": [], "rules": [], "journal": [], "state": {}, "nlv": 0, "peak": 0, "day0": 0,
                 "start_nlv": 0, "ret_total": 0, "dd_peak": 0, "dd_day": 0, "halt_line": 0, "day_halt_line": 0,
                 "per_pos_cap": 0, "commissions": 0, "tokens_in": 0, "tokens_out": 0, "now": datetime.utcnow(),
-                "reviews": [], "calibration": {"n": 0}, "principles": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0},
+                "reviews": [], "calibration": {"n": 0}, "principles": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0}, "sizing": [],
                 "curve": None}
     return templates.TemplateResponse("scottish.html", {"request": request, **data})
 

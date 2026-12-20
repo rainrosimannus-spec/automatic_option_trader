@@ -36,10 +36,14 @@ def horizon_end(decided_at: datetime, horizon_days: int) -> str:
     return trading_days_after(decided_at.date(), horizon_days).isoformat()
 
 
+SAT_OUT_TACTIC = "no_action"   # the tactic key under which a no_action session's market view is scored
+
+
 def is_due(decision, today: date) -> bool:
     """A decision is due for review once its horizon date has passed (the close of that day is in)."""
     he = getattr(decision, "horizon_end", "") or ""
-    if not he or getattr(decision, "status", "") not in ("executed", "partial"):
+    # no_action sessions carry a market `view` (stage 1): scored like a forecast, with no fills
+    if not he or getattr(decision, "status", "") not in ("executed", "partial", "no_action", "weekly_review"):
         return False
     try:
         return date.fromisoformat(he) < today
@@ -76,10 +80,11 @@ def _fifo(fills: Iterable) -> tuple[float, list[tuple[str, int, float, str]]]:
 
 
 def score(decision, forecast: dict, closes: list[tuple[str, float]], fills: Iterable, marks: dict[str, float],
-          source: str = "history") -> dict:
+          source: str = "history", sat_out: bool = False) -> dict:
     """Measure one decision against its forecast.
     closes: dated closes of the underlying (or its proxy, already scaled) from the decision day to the horizon;
-    fills: this decision's Order rows; marks: current marks by contract key for lots still open."""
+    fills: this decision's Order rows; marks: current marks by contract key for lots still open.
+    sat_out (stage 1): a no_action session's view — right → B (right but unpaid), wrong → C (wrong, cost nothing)."""
     level_at = float(forecast.get("level_at") or 0.0)
     path = [float(c) for _, c in closes if c] if closes else []
     level_end = path[-1] if path else level_at
@@ -112,13 +117,15 @@ def score(decision, forecast: dict, closes: list[tuple[str, float]], fills: Iter
     nlv_at = float(getattr(decision, "nlv_at", 0.0) or 0.0)
     conf = min(max(float(forecast.get("confidence") or 0.0), 0.0), 1.0)
     expected = float(forecast.get("expected_pnl") or 0.0)
-    if thesis_right:
+    if sat_out:
+        grade = "B" if thesis_right else "C"
+    elif thesis_right:
         grade = "A" if pnl_total >= 0.5 * expected and pnl_total >= 0 else "B"
     else:
         grade = "C" if pnl_total >= 0 else "D"
     return {
         "decision_id": decision.id, "horizon_end": getattr(decision, "horizon_end", "") or "",
-        "tactic": getattr(decision, "tactic", "") or "", "underlying": str(forecast.get("underlying") or ""),
+        "tactic": SAT_OUT_TACTIC if sat_out else (getattr(decision, "tactic", "") or ""), "underlying": str(forecast.get("underlying") or ""),
         "level_at": round(level_at, 4), "level_end": round(level_end, 4), "move_pct": round(move, 4),
         "path_low_pct": round(lo, 4), "path_high_pct": round(hi, 4),
         "direction": direction, "direction_hit": bool(direction_hit), "range_low": r_lo, "range_high": r_hi,

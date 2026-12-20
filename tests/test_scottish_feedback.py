@@ -30,7 +30,8 @@ def test_horizon_counts_trading_days_and_due_means_the_horizon_day_has_passed():
     assert rv.horizon_end(datetime(2026, 12, 18, 17, 30), 5) == "2026-12-25"
     d = NS(horizon_end="2026-12-22", status="executed")
     assert not rv.is_due(d, date(2026, 12, 22)) and rv.is_due(d, date(2026, 12, 23))
-    assert not rv.is_due(NS(horizon_end="2026-12-22", status="no_action"), date(2027, 1, 1))
+    assert rv.is_due(NS(horizon_end="2026-12-22", status="no_action"), date(2027, 1, 1))        # stage 1: a no_action view is scored too
+    assert not rv.is_due(NS(horizon_end="2026-12-22", status="vetoed"), date(2027, 1, 1))
     assert not rv.is_due(NS(horizon_end="", status="executed"), date(2027, 1, 1))
 
 

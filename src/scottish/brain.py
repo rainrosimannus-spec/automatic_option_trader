@@ -126,6 +126,7 @@ class BrainResult:
     plan: Optional[Plan] = None
     no_action_reason: str = ""
     tactics_priced: list = None                                               # 2026-12-15: what a no_action session actually priced
+    view: dict = None                                                          # 2026-12-20 stage 1: no_action's market view {underlying, horizon_days, direction, confidence}
     lessons: list = field(default_factory=list)                                # 2026-12-20: [{decision_id, lesson}] from either final tool
     principles_add: list = field(default_factory=list)
     principles_drop: list = field(default_factory=list)
@@ -196,15 +197,24 @@ TOOLS: list[dict] = [
          "required": ["thesis", "regime", "tactic", "orders", "rules", "cancel_rule_ids", "forecast", "lessons", "principles_add", "principles_drop", "next_review"],
          "additionalProperties": False}, "strict": True},
     {"name": "no_action", "description": "End the session without new orders or rule changes. Say why, list the tactics you actually priced "
-                                         "this session, write the lessons for every decision under review_due, and edit your principles if a review calls for it.",
+                                         "this session, write the lessons for every decision under review_due, and edit your principles if a review calls for it. "
+                                         "`view` is your market read anyway (SPY unless you name another underlying, horizon in trading days, direction, "
+                                         "confidence): it is scored at the horizon exactly like a plan's forecast — right = B (right but unpaid), wrong = C.",
      "input_schema": {"type": "object", "properties": {"reason": {"type": "string"},
                                                        "tactics_priced": {"type": "array", "items": {"type": "string", "enum": list(TACTICS)}},
+                                                       "view": {"type": "object", "properties": {
+                                                           "underlying": {"type": "string"}, "horizon_days": {"type": "integer"},
+                                                           "direction": {"type": "string", "enum": ["up", "down", "flat", "range"]},
+                                                           "range_low": {"type": "number"}, "range_high": {"type": "number"},
+                                                           "confidence": {"type": "number"}},
+                                                           "required": ["underlying", "horizon_days", "direction", "range_low", "range_high", "confidence"],
+                                                           "additionalProperties": False},
                                                        "lessons": {"type": "array", "items": {"type": "object", "properties": {
                                                            "decision_id": {"type": "integer"}, "lesson": {"type": "string"}},
                                                            "required": ["decision_id", "lesson"], "additionalProperties": False}},
                                                        "principles_add": {"type": "array", "items": {"type": "string"}},
                                                        "principles_drop": {"type": "array", "items": {"type": "integer"}}},
-                      "required": ["reason", "tactics_priced", "lessons", "principles_add", "principles_drop"], "additionalProperties": False}, "strict": True},
+                      "required": ["reason", "tactics_priced", "view", "lessons", "principles_add", "principles_drop"], "additionalProperties": False}, "strict": True},
 ]
 
 SYSTEM_PROMPT = """You are the Scottish Looser: the sole trader of a small, separate IBKR account that Rain funded to see what you do with it. Look in the mirror — the trader is you. Nobody hands you a strategy; you pick instruments, timing and sizing, and you change them when the market changes.
@@ -220,6 +230,12 @@ Regime, not recipe: nothing obliges you to sell premium or to be in the market a
 Toolbox and reality check: every plan names its `tactic` — index_premium (defined-risk short premium on the index), event_vol (earnings/scheduled event, implied vs realised move), trend (directional with the trend), reversal (fade of a sharp move), stock (single-name thesis, covered calls on it), hedge, other. The briefing's track_record shows your realised P&L, hit rate and count PER TACTIC from real fills, and the account's return against SPY since the start. Read it before choosing: a tactic that keeps losing in this account is not saved by the literature behind it; one that works deserves more of the budget. Being below SPY over months means the account has no reason to exist. The briefing's menu_review shows which tactics you traded, which you only priced, which you have never priced, and how many sessions in a row ended in no_action: a menu that has shrunk to one instrument is a bias, not a conclusion.
 
 Feedback loop (your only way to get better): every plan carries a `forecast` — the underlying the thesis is about, a horizon in trading days, a direction (up / down / flat / range), the price band the thesis needs (range_low/high; the breakevens of a credit spread, the target and invalidation of a directional trade), the P&L you expect in dollars if you are right, and your confidence as a probability. Code scores it at the horizon: the underlying's real move and path, whether the band held, the decision's own P&L from its fills, a grade (A right and paid, B right but not paid, C wrong but defended, D wrong and paid for it) and a Brier score on your confidence. The briefing shows the results under `reviews`: `due` are scored decisions you have not yet written a lesson for — you MUST write one for each (two sentences: what you predicted, what happened, what you take from it) in the `lessons` field of submit_plan or no_action, or the plan is bounced; `recent_lessons` and `calibration` (hit rate vs stated confidence per tactic, P&L vs expected, Brier) are your record. `principles` are the standing rules you have written for yourself out of those lessons; add one when a lesson generalises (principles_add), retire one that stopped being true (principles_drop by id), keep the list short — at most 12. Be honest in the confidence number: a trader who says 80% and is right 50% of the time is learning nothing. `account_curve` is the objective: compounding of the account, with its drawdown.
+
+Sizing by credibility (stage 1): the hard rail (worst case per position ≤ 20% of NLV) never moves, but inside it each TACTIC earns its size from your scored record — `sizing` in the briefing gives the effective cap per tactic: three quarters of the rail until a tactic has 3 scored reviews, +5 pp per A and −10 pp per D over its last 10 reviews, a fifth off while your stated confidence runs 15 pp above your hit rate, floor half the rail, ceiling the rail. A plan whose worst case exceeds the tactic's cap is vetoed — size to the `sizing` number, not to the rail.
+
+Sitting out is scored too: no_action carries a `view` (SPY unless you name another underlying; horizon; direction; confidence). It is judged like a forecast: right = B (right but unpaid), wrong = C. A run of B's on no_action is conviction you did not get paid for; a run of C's means your read is off even when you do not trade. Both feed `calibration` under the tactic `no_action`.
+
+Sunday self-review: once a week a session runs with the market shut and NO orders accepted (trigger `weekly_review`). Its briefing carries the whole week — every review and lesson, the journal, your principles, the account curve. Use it to write the lessons still due, prune and sharpen the principles, and put the week's verdict in `reason`: what worked, what did not, what you will do differently from Monday. End it with no_action.
 
 Costs: IBKR about $1 per option contract per leg and about $1 minimum per stock order. On a five-figure account a 10-leg plan can eat a month of edge — keep plans small and deliberate.
 
@@ -358,6 +374,14 @@ def run_brain(cfg: ScottishConfig, briefing: str, tools_impl: dict[str, Callable
             if name == "no_action":
                 res.no_action_reason = str(args.get("reason", ""))[:2000]
                 res.tactics_priced = [str(x) for x in (args.get("tactics_priced") or []) if str(x) in TACTICS]
+                v = args.get("view") if isinstance(args.get("view"), dict) else None
+                if v and str(v.get("direction", "")) in ("up", "down", "flat", "range"):
+                    try:
+                        res.view = Forecast(underlying=str(v.get("underlying") or "SPY") or "SPY", horizon_days=int(v.get("horizon_days") or 5),
+                                            direction=v["direction"], range_low=float(v.get("range_low") or 0), range_high=float(v.get("range_high") or 0),
+                                            confidence=float(v.get("confidence") or 0.5), expected_pnl=0.0, invalidation="").model_dump()
+                    except (ValueError, TypeError) as e:
+                        res.transcript.append({"tool": name, "note": f"view ignored: {e}"})
                 res.transcript.append({"tool": name, "input": _trim(args)})
                 results.append({"type": "tool_result", "tool_use_id": tid, "content": "noted"})
                 done = True
