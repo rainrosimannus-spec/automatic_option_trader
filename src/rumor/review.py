@@ -47,7 +47,9 @@ def score_bet(bet, stop_pct: float) -> Optional[dict]:
         grade = "A" if (net >= 0 and realised_bp >= 0.5 * expected_bp) else "B"
     else:
         grade = "C" if -realised_bp <= 0.5 * stop_bp else "D"
+    noise = float(getattr(bet, "noise_bp", 0.0) or 0.0)
     return {"bet_id": bet.id, "klass": bet.klass or "other", "strategy": bet.strategy or "", "side": bet.side or "", "symbol": bet.symbol,
+            "noise_bp": round(noise, 1), "edge_to_noise": round(expected_bp / noise, 2) if noise > 0 else 0.0,
             "expected_bp": round(expected_bp, 1), "confidence": conf, "realised_bp": round(realised_bp, 1), "pnl": round(net, 2),
             "fees": round(float(bet.fees or 0.0), 2), "direction_hit": bool(hit), "grade": grade,
             "brier": round((conf - (1.0 if hit else 0.0)) ** 2, 4), "exit_reason": bet.exit_reason or "",
@@ -71,6 +73,12 @@ def calibration(reviews: Iterable) -> dict:
         by.setdefault(r.klass or "other", []).append(r)
     out = block(rows)
     out["by_class"] = {k: block(v) for k, v in sorted(by.items())}
+    # stage 2: does a bet below the name's own noise floor ever pay? buckets of expected edge / σ√hold
+    known = [r for r in rows if float(getattr(r, "edge_to_noise", 0.0) or 0.0) > 0]
+    if known:
+        buckets = {"<0.5": [r for r in known if r.edge_to_noise < 0.5], "0.5-1": [r for r in known if 0.5 <= r.edge_to_noise < 1.0],
+                   ">=1": [r for r in known if r.edge_to_noise >= 1.0]}
+        out["by_edge_to_noise"] = {k: block(v) for k, v in buckets.items() if v}
     return out
 
 
@@ -130,4 +138,8 @@ def digest(cal: dict, fx: dict) -> str:
         f = fx.get(k, {}).get("factor", UNPROVEN)
         parts.append(f"{k}: {b['n']} bets, hit {b['hit_pct']:.0f}% vs stated {b['avg_confidence_pct']:.0f}%, "
                      f"{b['realised_bp']:+.0f} bp vs {b['expected_bp']:+.0f} expected, ${b['pnl']:+.0f}, size ×{f:.2f}")
-    return f"{cal['n']} bets: hit {cal['hit_pct']:.0f}% vs stated {cal['avg_confidence_pct']:.0f}% (Brier {cal['brier']}); " + "; ".join(parts)
+    en = cal.get("by_edge_to_noise")
+    tail = ""
+    if en:
+        tail = " | edge/noise " + ", ".join(f"{k}: {v['n']} bets hit {v['hit_pct']:.0f}% ${v['pnl']:+.0f}" for k, v in en.items())
+    return f"{cal['n']} bets: hit {cal['hit_pct']:.0f}% vs stated {cal['avg_confidence_pct']:.0f}% (Brier {cal['brier']}); " + "; ".join(parts) + tail

@@ -26,6 +26,7 @@ from src.rumor.quotes import Q, Quotes
 from src.rumor.riskdata import vol_beta
 from src.rumor.sizing import equal_slot, size_notional
 from src.rumor.review import class_factor, score_bet
+from src.rumor.bookrisk import exposure, noise_bp, would_breach
 from src.rumor.sources import Item, poll_all
 from src.rumor.strategies import Strategy, exit_due, hold_until, in_open_entry_window, resolve, trade_day
 from src.rumor.universe import is_etf_like, passes, quote_facts, symbol_from_text
@@ -507,7 +508,8 @@ class RumorEngine:
                     entry_price=round(fill, 4), target_price=round(target, 4), high_water=round(fill, 4), fees=fee_in, status="open",
                     strategy=(st.mode if multi else "intraday"), hold_until=until, stop_price=round(stop, 4), last_mark=round(fill, 4),
                     dry=(self.exec_mode() != "live"), ibkr_order_ids=rdb.dumps(oids), note=f"{sig.source}: {sig.title[:140]}",
-                    expected_bp=float(st.edge_bp if st.edge_bp > 0 else max(0.0, sig.score or 0.0)), confidence=float(sig.confidence or 0.0))
+                    expected_bp=float(st.edge_bp if st.edge_bp > 0 else max(0.0, sig.score or 0.0)), confidence=float(sig.confidence or 0.0),
+                    noise_bp=self._noise_bp(sig.symbol, st.hold_days))
         if size_why:
             b.note = (b.note + f" | size: {size_why}")[:1000]
         s.add(b)
@@ -521,6 +523,18 @@ class RumorEngine:
         if multi and self.cfg.rails.hedge_multiday:
             self._open_hedge(s, b, until)
         return b
+
+    def _beta_of(self, symbol: str) -> float:
+        try:
+            return float(vol_beta(symbol, self.cfg.rails.hedge_symbol).get("beta", 1.0) or 1.0)
+        except Exception:
+            return 1.0
+
+    def _noise_bp(self, symbol: str, hold_days: int) -> float:
+        try:
+            return noise_bp(float(vol_beta(symbol, self.cfg.rails.hedge_symbol).get("sigma", 0.025) or 0.025), hold_days)
+        except Exception:
+            return 0.0
 
     def review_bet(self, s, b: rdb.Bet) -> Optional[rdb.Review]:
         """2026-12-20 feedback loop: score a closed bet against the edge and confidence it was entered on (idempotent)."""
@@ -711,6 +725,7 @@ class RumorEngine:
             r = self.cfg.rails
             if self.in_entry_window(t) and not halted and rdb.get_state(s, "paused") != "1" and len(open_now) < r.max_concurrent and day["bets_today"] < r.max_bets_per_day:
                 held = {b.symbol for b in open_now}
+                book = exposure(bets, nlv, self._beta_of)                      # stage 2: the whole open book incl. hedge legs
                 today_syms = [b.symbol for b in s.scalars(select(rdb.Bet).where(rdb.Bet.entry_time >= datetime.utcnow() - timedelta(hours=20))).all()]
                 slots = r.max_concurrent - len(open_now)
                 slot_cash = max(0.0, self.cash(s)) / slots if slots else 0.0
@@ -752,14 +767,25 @@ class RumorEngine:
                     if slot_cash < 200:
                         sig.note = (sig.note + f"; skipped: size ${slot_cash:,.0f} too small").strip()[:400]
                         continue
+                    side = st.side_for(sig.direction)
+                    breach, after_pct = would_breach(book["net_beta"], nlv, slot_cash, self._beta_of(sig.symbol), side, r.max_net_beta_exposure_pct)
+                    if breach:
+                        sig.note = (sig.note + f"; skipped: book net β exposure would be {after_pct:+.0f}% of NLV (rail {r.max_net_beta_exposure_pct:.0%}, now {book['net_beta_pct']:+.0f}%)").strip()[:400]
+                        rdb.journal(s, "gate", f"{sig.symbol} {sig.klass}: book net β exposure {book['net_beta_pct']:+.0f}% → {after_pct:+.0f}% of NLV would break the {r.max_net_beta_exposure_pct:.0%} rail", sig.id)
+                        continue
                     b = self._enter(s, sig, q, slot_cash, st, size_why, stop_pct=eff_stop if st.hold_days > 0 else 0.0)
                     if b is not None:
                         out["entries"] += 1
                         slots -= 1
                         held.add(sig.symbol)
                         open_by_class[sig.klass] = open_by_class.get(sig.klass, 0) + 1
+                        book = exposure(self.open_bets(s), nlv, self._beta_of)
                         rdb.set_state(s, "bets_today", day["bets_today"] + out["entries"])
             out["open"] = len(self.open_positions(s))
+            try:                                                               # stage 2: the book as it stands after this pass, for the page
+                rdb.set_state(s, "book_exposure", rdb.dumps(exposure(self.open_bets(s), nlv, self._beta_of)))
+            except Exception as e:
+                log.warning("rumor_book_exposure_failed", error=str(e)[:120])
             s.add(rdb.Snapshot(nlv=nlv, cash=self.cash(s), open_bets=out["open"], state="halt" if halted else ("paused" if rdb.get_state(s, "paused") == "1" else "ok")))
         return out
 

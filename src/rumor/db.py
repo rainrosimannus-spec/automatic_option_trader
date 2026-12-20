@@ -80,6 +80,7 @@ class Bet(RumBase):
     hedge_of: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)   # id of the parent bet this leg hedges (strategy "hedge")
     expected_bp: Mapped[float] = mapped_column(Float, default=0.0)            # 2026-12-20 feedback loop: the edge (bp) this bet was sized on
     confidence: Mapped[float] = mapped_column(Float, default=0.0)             # classifier confidence at entry — scored against the outcome
+    noise_bp: Mapped[float] = mapped_column(Float, default=0.0)               # stage 2: the name's own σ√hold in bp at entry (edge-to-noise in the review)
 
 
 class Review(RumBase):
@@ -102,6 +103,8 @@ class Review(RumBase):
     brier: Mapped[float] = mapped_column(Float, default=0.0)
     exit_reason: Mapped[str] = mapped_column(String(24), default="")
     hold_min: Mapped[float] = mapped_column(Float, default=0.0)
+    noise_bp: Mapped[float] = mapped_column(Float, default=0.0)               # stage 2
+    edge_to_noise: Mapped[float] = mapped_column(Float, default=0.0)          # expected_bp / noise_bp (0 when unknown)
 
 
 class Snapshot(RumBase):

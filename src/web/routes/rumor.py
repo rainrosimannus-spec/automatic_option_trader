@@ -2,6 +2,7 @@
 (pause / resume / flatten now). Nothing here touches the options, compounder or Scottish ledgers."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Request
@@ -73,6 +74,10 @@ def _page_data() -> dict:
         journal = list(s.scalars(select(rdb.Journal).order_by(rdb.Journal.id.desc()).limit(80)).all())
         strategies = list(s.scalars(select(rdb.StrategyRow).order_by(rdb.StrategyRow.edge_bp.desc(), rdb.StrategyRow.klass.asc())).all())
         state = {k: rdb.get_state(s, k) for k in ("paused", "day", "day_start_nlv", "cash", "halt_day", "request_flatten", "quotes_link", "exec_watched")}
+        try:
+            book = json.loads(rdb.get_state(s, "book_exposure", "") or "null")
+        except Exception:
+            book = None
         first = s.scalars(select(rdb.Snapshot).order_by(rdb.Snapshot.id.asc()).limit(1)).first()
         # 2026-12-20 feedback loop + heartbeat
         from src.rumor import heartbeat as hb
@@ -101,7 +106,7 @@ def _page_data() -> dict:
         "signals": signals, "n_signals_total": n_signals_total, "n_signals_24h": n_signals_24h,
         "by_class": class_table(closed), "stats": stats, "journal": journal, "state": state, "strategies": strategies,
         "halted_today": state.get("halt_day") == today_et, "now": datetime.utcnow(),
-        "reviews": reviews, "calibration": calib, "sizing": sizing, "heartbeat": heartbeat, "curve": curve,
+        "reviews": reviews, "calibration": calib, "sizing": sizing, "heartbeat": heartbeat, "curve": curve, "book": book,
     }
 
 
@@ -116,7 +121,7 @@ async def rumor_page(request: Request):
                 "perf": {"labels": [], "actual": []}, "open_bets": [], "closed": [], "n_closed": 0, "pnl_total": 0, "fees_total": 0, "wins": 0,
                 "pnl_today": 0, "n_today": 0, "signals": [], "n_signals_total": 0, "n_signals_24h": 0, "by_class": [], "stats": [], "journal": [], "strategies": [],
                 "state": {}, "halted_today": False, "now": datetime.utcnow(),
-                "reviews": [], "calibration": {"n": 0}, "sizing": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0, "heartbeat_age_min": None, "last_heartbeat": None}, "curve": None}
+                "reviews": [], "calibration": {"n": 0}, "sizing": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0, "heartbeat_age_min": None, "last_heartbeat": None}, "curve": None, "book": None}
     return templates.TemplateResponse("rumor.html", {"request": request, **data})
 
 

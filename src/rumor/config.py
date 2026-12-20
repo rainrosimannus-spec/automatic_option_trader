@@ -32,6 +32,8 @@ class RumorRails(BaseModel):
     hedge_multiday: bool = False             # 2026-12-14 off: SPY shares are not placeable live (PRIIPs), so paper mirrors live
     hedge_symbol: str = "SPY"
     hedge_min_notional: float = 300.0        # below this the hedge leg is skipped (commission floor)
+    # 2026-12-20 stage 2: the BOOK's β-weighted net exposure (long − short, × β, hedge legs included) may not exceed this share of NLV
+    max_net_beta_exposure_pct: float = 0.75
 
 
 class RumorConfig(BaseModel):
