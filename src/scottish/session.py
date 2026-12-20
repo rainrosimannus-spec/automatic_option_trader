@@ -22,6 +22,7 @@ from src.scottish import db as sdb
 from src.scottish.brain import Plan, PlanOrder, run_brain
 from src.scottish import review as rv
 from src.scottish import credibility as cred
+from src.scottish import senses
 from src.scottish.brain import TACTICS
 from src.scottish.broker import ScottishBroker
 from src.scottish.config import ScottishConfig
@@ -313,6 +314,7 @@ class ScottishSession:
             "positions": [{"key": h.key, "qty": h.quantity, "mark": round(h.mark, 2), "avg_cost": round(h.avg_cost, 2),
                            "unrl": round((h.mark - h.avg_cost) * h.quantity * (100 if h.sec_type == "OPT" else 1), 2) if h.mark and h.avg_cost else None}
                           for h in holdings],
+            "book_greeks": (self.book_greeks(holdings) if holdings else {"book": {"delta_usd": 0.0, "theta_usd_day": 0.0, "vega_usd_1pt": 0.0}, "positions": []}),
             "open_orders": open_orders, "active_rules": rules, "recent_fills": fills, "market": market,
             "earnings_next_7d": earnings,
             "track_record": self.track_record(),
@@ -388,11 +390,33 @@ class ScottishSession:
             out["closes_older_sampled"] = [(d, round(c, 2)) for d, c in older[::step]] if older else []
             out["note"] = f"{len(closes)} daily bars; stats above use all of them; closes_daily = last 60 sessions, closes_older_sampled every {step} sessions"
             return out
+        def chain(symbol, min_dte, max_dte, moneyness_pct=0.1, right="", max_expirations=3):
+            return self.broker.option_chain(symbol, int(min_dte), int(max_dte), float(moneyness_pct),
+                                            right=str(right or ""), max_expirations=int(max_expirations or 3))
         return {"get_quotes": lambda symbols: self.broker.quotes(list(symbols)),
                 "get_history": get_history,
-                "get_option_chain": lambda symbol, min_dte, max_dte, moneyness_pct=0.1, right="", max_expirations=3:
-                    self.broker.option_chain(symbol, int(min_dte), int(max_dte), float(moneyness_pct),
-                                             right=str(right or ""), max_expirations=int(max_expirations or 3))}
+                "get_option_chain": chain,
+                # stage 2 senses
+                "get_vol_surface": lambda symbol: senses.vol_surface(symbol, chain, self.broker.history),
+                "get_greeks": lambda: self.book_greeks(),
+                "get_news": lambda symbol, limit=8: senses.news(symbol, int(limit or 8)),
+                "get_filings": lambda symbol, days=30: senses.filings(symbol, int(days or 30))}
+
+    def _spot_of(self, symbol: str) -> float:
+        u = symbol.upper()
+        if u in rv.INDEX_PROXY or u == "VIX":
+            return float(self.broker.index_level(u) or 0.0)
+        q = self.broker.snapshot_quote(self.broker._contract(u))
+        return float(getattr(q, "mid", None) or getattr(q, "last", None) or 0.0)
+
+    def book_greeks(self, holdings=None) -> dict:
+        """Stage 2: Greeks of the held book from live quotes (fail-soft)."""
+        try:
+            hs = holdings if holdings is not None else self.broker.holdings()
+            return senses.holdings_greeks(hs, self.broker.option_quote, self._spot_of)
+        except Exception as e:
+            log.warning("scottish_greeks_failed", error=str(e))
+            return {"error": str(e)[:160]}
 
     # ── decision ───────────────────────────────────────────────────────────────────────────
     def decide(self, trigger: str = "scheduled", dry: bool = False, model: Optional[str] = None) -> int:
@@ -840,6 +864,8 @@ class ScottishSession:
         if want_decision and state != "halt":
             self.decide("manual")
             out["decision"] = "manual"
+        elif state == "ok" and _rth(now) and self._check_watches(rules, now):
+            out["decision"] = "watch"
         elif state == "ok" and _rth(now) and self._spy_at_last_decision and self.cfg.event_decision_spy_move_pct > 0:
             if self._event_day != now.date():
                 self._event_day, self._event_decisions_today = now.date(), 0
@@ -852,11 +878,56 @@ class ScottishSession:
                 out["decision"] = "event"
         return out
 
+    def _check_watches(self, rules, now) -> bool:
+        """Stage 2: the trader's watch_above / watch_below rules. A crossed level retires the watch and wakes an extra
+        session (shared daily budget with the SPY-move trigger); an unfired watch older than cfg.watch_max_days expires."""
+        watches = [r for r in rules if str(r.kind).startswith("watch_")]
+        if not watches:
+            return False
+        if self._event_day != now.date():
+            self._event_day, self._event_decisions_today = now.date(), 0
+        for r in watches:
+            age_days = (datetime.utcnow() - (r.created_at or datetime.utcnow())).days
+            if age_days >= self.cfg.watch_max_days:
+                with sdb.scot_session() as s:
+                    rr = s.get(sdb.Rule, r.id)
+                    if rr is not None and rr.active:
+                        rr.active = False
+                        sdb.journal(s, "rule", f"watch {r.id} expired unfired after {age_days} days: {r.kind} {r.level:g} on {r.contract_key}", r.decision_id or 0)
+                continue
+            try:
+                level = self._spot_of(r.contract_key)
+            except Exception as e:
+                log.warning("scottish_watch_quote_failed", key=r.contract_key, error=str(e))
+                continue
+            if not level:
+                continue
+            hit = level >= r.level if r.kind == "watch_above" else level <= r.level
+            if not hit:
+                continue
+            with sdb.scot_session() as s:
+                rr = s.get(sdb.Rule, r.id)
+                if rr is None or not rr.active:
+                    continue
+                rr.active, rr.fired_at = False, datetime.utcnow()
+                budget_ok = self._event_decisions_today < self.cfg.max_event_decisions_per_day
+                sdb.journal(s, "rule", f"watch {r.id} fired: {r.contract_key} {level:.2f} {'≥' if r.kind == 'watch_above' else '≤'} {r.level:g} ({r.note[:120]})"
+                                       + ("" if budget_ok else " — extra-session budget used up today, no session"), r.decision_id or 0)
+            if not budget_ok:
+                continue
+            self._event_decisions_today += 1
+            self.alert(f"watch hit: {r.contract_key} {level:.2f} {'above' if r.kind == 'watch_above' else 'below'} {r.level:g} — extra session ({r.note[:80]})")
+            self.decide("watch")
+            return True
+        return False
+
     def _enforce_rules(self, rules, holdings: list[Holding], state: str) -> list[int]:
         fired: list[int] = []
         now = now_et()
         by_key = {h.key: h for h in holdings}
         for r in rules:
+            if str(r.kind).startswith("watch_"):
+                continue                                                       # stage 2 watches wake a session; they never trade
             h = by_key.get(r.contract_key)
             if h is None or h.quantity == 0:
                 continue

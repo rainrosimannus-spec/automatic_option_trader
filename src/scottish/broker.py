@@ -511,7 +511,8 @@ class ScottishBroker:
                 for c, t in live:
                     try: ib.cancelMktData(c)
                     except Exception: pass
-                    row["strikes"].append({"strike": float(c.strike), "right": c.right, "bid": _num(t.bid), "ask": _num(t.ask)})
+                    row["strikes"].append({"strike": float(c.strike), "right": c.right, "bid": _num(t.bid), "ask": _num(t.ask),
+                                           "last": _num(t.last) or _num(t.close)})          # stage 2: outside RTH only last/close exist
             out["expirations"].append(row)
         return out
 

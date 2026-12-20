@@ -54,7 +54,7 @@ class ScottishConfig(BaseModel):
     # ~+$8/month ≈ 1%/yr on $10k). Event/manual sessions use `model`.
     decision_models: dict[str, str] = Field(default_factory=dict)
     effort: Literal["low", "medium", "high", "max"] = "high"
-    max_tool_calls: int = 14
+    max_tool_calls: int = 18                     # stage 2: four more senses (vol surface, greeks, news, filings)
     max_tokens: int = 16000
     api_timeout_secs: float = 240.0
     # Execution
@@ -71,6 +71,8 @@ class ScottishConfig(BaseModel):
     weekly_review_day: str = "sun"
     weekly_review_time_et: str = "17:00"
     credibility_sizing: bool = True              # per-tactic share of the per-position rail from the review record
+    # Stage 2 (2026-12-20): trader-set watch conditions wake an extra session; unfired watches expire after this many days
+    watch_max_days: int = 7
 
     @property
     def armed(self) -> bool:
