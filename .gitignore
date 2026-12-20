@@ -80,3 +80,6 @@ data/rumor_insider_cache.json
 data/rumor_earnings_state.json
 data/rumor_iv_state.json
 data/rumor_attention_state.json
+
+# Scottish stage 3: the trader's own playbook (mirror of scot_playbook; account-specific, not for the public repo)
+data/scottish_playbook.md

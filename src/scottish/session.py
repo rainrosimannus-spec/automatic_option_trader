@@ -23,6 +23,7 @@ from src.scottish.brain import Plan, PlanOrder, run_brain
 from src.scottish import review as rv
 from src.scottish import credibility as cred
 from src.scottish import senses
+from src.scottish import earned
 from src.scottish.brain import TACTICS
 from src.scottish.broker import ScottishBroker
 from src.scottish.config import ScottishConfig
@@ -237,9 +238,61 @@ class ScottishSession:
                 "how_to_read": "due: write a lesson for each in `lessons` (compulsory). grade A right+paid, B right+unpaid, C wrong+defended, D wrong+paid. "
                                "overconfidence_pp > 0 means you say you are right more often than you are."}, [r.decision_id for r in due_rows]
 
-    def _sizing_block(self, s, nlv: float) -> dict:
+    def effective_rails(self, s, nlv: float, peak: float):
+        """Stage 3: rails with the EARNED per-position pct (hysteresis flag in state); journals + alerts a change."""
+        base = self.cfg.rails
+        if not self.cfg.earned_rails:
+            return base, {"pct": base.per_position_max_loss_pct, "base": base.per_position_max_loss_pct, "why": "earned rails off", "steps": 0, "dd_cut": False}
+        info = earned.earned_rail(s.query(sdb.Review).all(), nlv, peak, sdb.get_state(s, "earned_dd_cut") == "1", base=base.per_position_max_loss_pct)
+        if (sdb.get_state(s, "earned_dd_cut") == "1") != info["dd_cut"]:
+            sdb.set_state(s, "earned_dd_cut", "1" if info["dd_cut"] else "0")
+        prev = sdb.get_state(s, "earned_rail_pct", "")
+        if prev != f"{info['pct']:.4f}":
+            sdb.set_state(s, "earned_rail_pct", f"{info['pct']:.4f}")
+            if prev:
+                sdb.journal(s, "rail", f"per-position rail {float(prev):.1%} → {info['pct']:.1%}: {info['why']}")
+                self.alert(f"per-position rail now {info['pct']:.1%} of NLV ({info['why'][:140]})")
+        return base.model_copy(update={"per_position_max_loss_pct": info["pct"]}), info
+
+    def _playbook_block(self, s) -> dict:
+        pb = sdb.current_playbook(s)
+        promoted = [p for p in sdb.active_principles(s) if p.promoted]
+        return {"version": pb.version if pb else 0, "updated": pb.ts.strftime("%Y-%m-%d") if pb else None,
+                "text": pb.text if pb else "(empty — write it in the Sunday self-review with playbook_update)",
+                "confirmed_principles": [{"id": p.id, "text": p.text, "confirmations": p.confirmations} for p in promoted],
+                "editable": "Sunday self-review only (playbook_update = full new text, ≤ 6000 chars)"}
+
+    def _apply_playbook(self, s, did: int, text: str, weekly: bool) -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        if not weekly:
+            sdb.journal(s, "playbook", "edit ignored outside the Sunday self-review", did)
+            return
+        text = text[:sdb.PLAYBOOK_MAX_CHARS]
+        cur = sdb.current_playbook(s)
+        if cur is not None and cur.text.strip() == text:
+            return
+        v = (cur.version + 1) if cur else 1
+        s.add(sdb.Playbook(decision_id=did, version=v, text=text))
+        sdb.journal(s, "playbook", f"version {v} ({len(text)} chars)", did)
+        try:
+            from pathlib import Path
+            Path(self.cfg.playbook_path).write_text(f"# Scottish Looser playbook — version {v} ({datetime.utcnow():%Y-%m-%d})\n\n{text}\n")
+        except Exception as e:
+            log.warning("scottish_playbook_write_failed", error=str(e))
+
+    def _prune_principles(self, s, did: int) -> None:
+        """Sunday review: an unpromoted principle with no confirmation after PRUNE_AFTER_DAYS is retired."""
+        cutoff = datetime.utcnow() - timedelta(days=sdb.PRUNE_AFTER_DAYS)
+        for p in sdb.active_principles(s):
+            if not p.promoted and (p.confirmations or 0) == 0 and p.created_at and p.created_at < cutoff:
+                p.active, p.retired_at, p.retired_by = False, datetime.utcnow(), did
+                sdb.journal(s, "principle", f"retired #{p.id} unconfirmed after {sdb.PRUNE_AFTER_DAYS} days: {p.text[:160]}", did)
+
+    def _sizing_block(self, s, nlv: float, rail_pct: Optional[float] = None) -> dict:
         """Stage 1: the effective per-position cap per tactic = rail × credibility factor from the scored record."""
-        rail = nlv * self.cfg.rails.per_position_max_loss_pct
+        rail = nlv * (rail_pct if rail_pct is not None else self.cfg.rails.per_position_max_loss_pct)
         if not self.cfg.credibility_sizing:
             return {"hard_rail_max_loss": round(rail, 2), "credibility_sizing": False}
         fx = cred.factors(s.query(sdb.Review).all(), TACTICS)
@@ -288,11 +341,12 @@ class ScottishSession:
             reviews, must_review = self._reviews_block(s)
             principles = [{"id": p.id, "text": p.text, "since": p.created_at.strftime("%Y-%m-%d")} for p in sdb.active_principles(s)]
             curve = rv.account_curve(s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.asc()).all())
-            sizing = self._sizing_block(s, nums.nlv)
+            rails, earned_info = self.effective_rails(s, nums.nlv, peak)         # stage 3
+            playbook = self._playbook_block(s)
+            sizing = self._sizing_block(s, nums.nlv, rails.per_position_max_loss_pct)
             weekly = self._weekly_block(s) if trigger == "weekly_review" else None
         ctx = self._ctx(nums, holdings)
         ctx.peak_nlv, ctx.day_start_nlv = peak, day_start
-        rails = self.cfg.rails
         market = self.market_snapshot()
         earnings = self._upcoming_earnings()
         now = now_et()
@@ -309,6 +363,8 @@ class ScottishSession:
                       "hard_halt_below_nlv": round(peak * (1 - rails.drawdown_halt_pct), 2) if peak else None,
                       "max_stock_notional": round(nums.nlv * rails.max_gross_stock_notional_pct, 2),
                       "max_orders_per_plan": rails.max_orders_per_decision,
+                      "earned": {"per_position_pct": earned_info["pct"], "base_pct": earned_info["base"], "steps": earned_info.get("steps", 0),
+                                 "drawdown_cut": earned_info.get("dd_cut", False), "why": earned_info["why"], "next_step_needs": earned_info.get("next_step_needs", "")},
                       "worst_case_pricing": {"long_stock": f"{rails.stock_crash_assumption:.0%} of notional", "long_option": "premium",
                                              "vertical": "width − credit", "covered_call": "0", "naked_short": "forbidden"}},
             "positions": [{"key": h.key, "qty": h.quantity, "mark": round(h.mark, 2), "avg_cost": round(h.avg_cost, 2),
@@ -321,6 +377,7 @@ class ScottishSession:
             "account_curve": curve,
             "menu_review": menu,
             "sizing": sizing,
+            "playbook": playbook,
             "reviews": reviews,
             "principles": principles,
             "previous_sessions": past,
@@ -336,6 +393,7 @@ class ScottishSession:
         if must_review:
             text += f"\nReviews due: write a lesson for decision(s) {must_review} in `lessons` before ending the session."
         brief["_must_review"] = must_review
+        brief["_rail_pct"] = rails.per_position_max_loss_pct
         return text, ctx, brief
 
     @staticmethod
@@ -444,6 +502,10 @@ class ScottishSession:
                 return did
             self._record_reflection(s, did, res)
             weekly = trigger == "weekly_review"
+            self._apply_playbook(s, did, getattr(res, "playbook_update", ""), weekly)
+            if weekly:
+                self._prune_principles(s, did)
+            d.rail_pct = float(brief.get("_rail_pct") or self.cfg.rails.per_position_max_loss_pct)
             fc = None
             if res.plan is not None and res.plan.forecast is not None:
                 fc = res.plan.forecast.model_dump()
@@ -475,7 +537,8 @@ class ScottishSession:
         self._spy_at_last_decision = (brief.get("market", {}).get("SPY") or {}).get("last")
         self._apply_rules(did, plan)
         state = brief["rails"]["state"]
-        self._execute(did, plan, ctx, state, dry=dry or self.cfg.dry_run, cap_factor=float(cf or 1.0))
+        self._execute(did, plan, ctx, state, dry=dry or self.cfg.dry_run, cap_factor=float(cf or 1.0),
+                      rail_pct=float(brief.get("_rail_pct") or self.cfg.rails.per_position_max_loss_pct))
         return did
 
     def _level_now(self, underlying: str, brief: dict) -> float:
@@ -508,6 +571,16 @@ class ScottishSession:
             if p is not None and p.active:
                 p.active, p.retired_at, p.retired_by = False, datetime.utcnow(), did
                 sdb.journal(s, "principle", f"retired #{p.id}: {p.text[:200]}", did)
+        for pid in getattr(res, "principles_confirm", None) or []:                  # stage 3
+            p = s.get(sdb.Principle, int(pid))
+            if p is None or not p.active:
+                continue
+            p.confirmations = (p.confirmations or 0) + 1
+            if not p.promoted and p.confirmations >= sdb.PROMOTE_AFTER:
+                p.promoted = True
+                sdb.journal(s, "principle", f"PROMOTED #{p.id} after {p.confirmations} confirmations: {p.text[:200]}", did)
+            else:
+                sdb.journal(s, "principle", f"confirmed #{p.id} ({p.confirmations}/{sdb.PROMOTE_AFTER}): {p.text[:120]}", did)
         active = sdb.active_principles(s)
         for text in getattr(res, "principles_add", None) or []:
             if len(active) >= sdb.MAX_PRINCIPLES:
@@ -542,7 +615,8 @@ class ScottishSession:
             px = q.bid or (q.mid * 0.998 if q.mid else 0.0)
         return q, round(px, 2)
 
-    def _execute(self, did: int, plan: Plan, ctx: AccountCtx, state: str, dry: bool, cap_factor: float = 1.0) -> None:
+    def _execute(self, did: int, plan: Plan, ctx: AccountCtx, state: str, dry: bool, cap_factor: float = 1.0,
+                 rail_pct: Optional[float] = None) -> None:
         proposed: list[ProposedOrder] = []
         for po in plan.orders:
             proposed.append(ProposedOrder(symbol=po.symbol, action=po.action, quantity=po.quantity, sec_type=po.sec_type,
@@ -558,7 +632,9 @@ class ScottishSession:
             if o.limit_price <= 0:
                 o.limit_price = px
         self._cap_factor = cap_factor
-        verdicts = check_plan(proposed, ctx, self.cfg.rails, state, cap_factor=cap_factor)
+        self._rail_pct = rail_pct if rail_pct is not None else self.cfg.rails.per_position_max_loss_pct
+        rails = self.cfg.rails.model_copy(update={"per_position_max_loss_pct": self._rail_pct})
+        verdicts = check_plan(proposed, ctx, rails, state, cap_factor=cap_factor)
         with sdb.scot_session() as s:
             d = s.get(sdb.Decision, did)
             d.rails_json = sdb.dumps([{"order": o.key, "action": o.action, "qty": o.quantity, "ok": v.ok, "reason": v.reason, "worst_case": v.worst_case}
@@ -767,7 +843,8 @@ class ScottishSession:
             snap = s.query(sdb.Snapshot).order_by(sdb.Snapshot.id.desc()).first()
             nlv = float(snap.nlv) if snap and snap.nlv else 0.0
         cf = float(getattr(self, "_cap_factor", 1.0) or 1.0)      # set by _execute for the plan being worked
-        cap = nlv * self.cfg.rails.per_position_max_loss_pct * min(1.0, cf) if nlv > 0 else float("inf")
+        rp = float(getattr(self, "_rail_pct", self.cfg.rails.per_position_max_loss_pct) or self.cfg.rails.per_position_max_loss_pct)
+        cap = nlv * rp * min(1.0, cf) if nlv > 0 else float("inf")
         return credit > 0 and worst <= cap
 
     def _clone_order_row(self, oid: int, limit_price: float, note: str) -> int:

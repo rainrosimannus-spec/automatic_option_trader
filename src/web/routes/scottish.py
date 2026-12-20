@@ -86,6 +86,8 @@ def _page_data() -> dict:
         reviews = list(s.scalars(select(sdb.Review).order_by(sdb.Review.id.desc()).limit(30)).all())
         all_reviews = list(s.scalars(select(sdb.Review)).all())
         principles = sdb.active_principles(s)
+        playbook = sdb.current_playbook(s)
+        earned_pct = float(sdb.get_state(s, "earned_rail_pct", "") or cfg.rails.per_position_max_loss_pct)
         hb_state = {k: sdb.get_state(s, k, "") for k in ("last_heartbeat", "gateway_down_since", "gateway_alert_at")}
         review_theses = {d.id: d for d in s.query(sdb.Decision).filter(sdb.Decision.id.in_([r.decision_id for r in reviews])).all()} if reviews else {}
     from src.scottish import heartbeat as hb
@@ -114,7 +116,7 @@ def _page_data() -> dict:
         "ret_total": (nlv / start_nlv - 1) if start_nlv else 0.0,
         "dd_peak": (nlv / peak - 1) if peak else 0.0, "dd_day": (nlv / day0 - 1) if day0 else 0.0,
         "halt_line": peak * (1 - cfg.rails.drawdown_halt_pct), "day_halt_line": day0 * (1 - cfg.rails.daily_loss_halt_pct),
-        "per_pos_cap": nlv * cfg.rails.per_position_max_loss_pct, "commissions": realized_comm,
+        "per_pos_cap": nlv * earned_pct, "earned_pct": earned_pct, "playbook": playbook, "commissions": realized_comm,
         "tokens_in": sum(d.input_tokens for d in decisions), "tokens_out": sum(d.output_tokens for d in decisions),
         "scorecard": sorted(scorecard.items(), key=lambda kv: -kv[1]["pnl"]), "bench": bench,
         "reviews": [(r, review_theses.get(r.decision_id)) for r in reviews], "calibration": calibration(all_reviews),
@@ -135,7 +137,7 @@ async def scottish_page(request: Request):
                 "perf": {"labels": [], "actual": [], "target": [], "halt": None},
                 "decisions": [], "orders": [], "rules": [], "journal": [], "state": {}, "nlv": 0, "peak": 0, "day0": 0,
                 "start_nlv": 0, "ret_total": 0, "dd_peak": 0, "dd_day": 0, "halt_line": 0, "day_halt_line": 0,
-                "per_pos_cap": 0, "commissions": 0, "tokens_in": 0, "tokens_out": 0, "now": datetime.utcnow(),
+                "per_pos_cap": 0, "earned_pct": 0.20, "playbook": None, "commissions": 0, "tokens_in": 0, "tokens_out": 0, "now": datetime.utcnow(),
                 "reviews": [], "calibration": {"n": 0}, "principles": [], "heartbeat": {"alive": False, "gateway_connected": False, "down_min": 0}, "sizing": [],
                 "curve": None}
     return templates.TemplateResponse("scottish.html", {"request": request, **data})

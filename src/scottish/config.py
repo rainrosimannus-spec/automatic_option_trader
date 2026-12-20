@@ -73,6 +73,9 @@ class ScottishConfig(BaseModel):
     credibility_sizing: bool = True              # per-tactic share of the per-position rail from the review record
     # Stage 2 (2026-12-20): trader-set watch conditions wake an extra session; unfired watches expire after this many days
     watch_max_days: int = 7
+    # Stage 3 (2026-12-20): the per-position rail earns its level from scored reviews (src/scottish/earned.py); off = constant 20%
+    earned_rails: bool = True
+    playbook_path: str = "data/scottish_playbook.md"
 
     @property
     def armed(self) -> bool:

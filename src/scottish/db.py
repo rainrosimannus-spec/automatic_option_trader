@@ -71,6 +71,7 @@ class Decision(ScotBase):
     spy_at: Mapped[float] = mapped_column(Float, default=0.0)
     horizon_end: Mapped[str] = mapped_column(String(10), default="")     # ISO date the forecast is judged on
     cap_factor: Mapped[float] = mapped_column(Float, default=1.0)        # 2026-12-20 stage 1: the tactic's credibility share of the rail used for this plan
+    rail_pct: Mapped[float] = mapped_column(Float, default=0.20)         # stage 3: the earned per-position rail (share of NLV) in force for this plan
 
 
 class Review(ScotBase):
@@ -119,6 +120,23 @@ class Principle(ScotBase):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     retired_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     retired_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    confirmations: Mapped[int] = mapped_column(Integer, default=0)       # stage 3: times a later review bore it out (the trader confirms, code promotes)
+    promoted: Mapped[bool] = mapped_column(Boolean, default=False)       # ≥ PROMOTE_AFTER confirmations → part of the playbook
+
+
+PROMOTE_AFTER = 3            # confirmations before a principle is promoted
+PRUNE_AFTER_DAYS = 30        # an unconfirmed principle this old is retired at the Sunday review
+PLAYBOOK_MAX_CHARS = 6000
+
+
+class Playbook(ScotBase):
+    """Stage 3: the trader's own playbook, versioned. Edited only in the Sunday self-review; read in every briefing."""
+    __tablename__ = "scot_playbook"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    decision_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    text: Mapped[str] = mapped_column(Text, default="")
 
 
 MAX_PRINCIPLES = 12
@@ -283,3 +301,7 @@ def recent_reviews(s: Session, n: int = 8) -> list[Review]:
 
 def dumps(obj) -> str:
     return json.dumps(obj, default=str, separators=(",", ":"))
+
+
+def current_playbook(s):
+    return s.query(Playbook).order_by(Playbook.version.desc()).first()
