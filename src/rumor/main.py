@@ -281,7 +281,7 @@ def main() -> int:
                 modes = {k: st.mode for k, st in engine.strategies(s).items()}
                 payload = {"trader": "rumor", "what": "rule-based day trader on public catalysts in single names (paper, dry run)" if cfg.dry_run
                            else "rule-based day trader on public catalysts in single names (live)",
-                           "calibration": {k: cal.get(k) for k in ("n", "hit_pct", "brier", "pnl_total")},
+                           "calibration": {k: cal.get(k) for k in ("n", "hit_pct", "brier", "pnl", "overconfidence_pp")},
                            "by_class": {k: {"n": v.get("n"), "hit_pct": v.get("hit_pct"), "pnl": v.get("pnl")} for k, v in (cal.get("by_class") or {}).items()},
                            "class_factors": {k: v.get("factor") for k, v in _fx(revs).items()},
                            "book_exposure": _json.loads(book) if book else None,
