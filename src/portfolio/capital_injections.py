@@ -39,14 +39,26 @@ FLEX_GET_URL = (
     "/Universal/servlet/FlexStatementService.GetStatement"
 )
 
-# IBKR Flex returns these when a statement is queued/throttled rather than failed — they mean
-# RETRY, not give up. 1019 = "Statement generation in progress"; the SendRequest throttle
-# ("Statement could not be generated at this time. Please try again shortly.") has no stable
-# code, so we also match the text. Keep retries BOUNDED + backed off — the Flex lockout is
-# IP-scoped and triggered by hammering.
+# IBKR Flex error handling (rewritten 2026-12-21 after the second self-inflicted lockout).
+#
+# Two different IBKR answers, two different meanings:
+#   * SendRequest "Statement could not be generated at this time. Please try again shortly."
+#     (code 1001) — in practice IBKR grants ONE generation per query per day; a second request the
+#     same day gets this. It is NOT a seconds-scale throttle: retrying within a minute never helps
+#     and every retry counts as a failed attempt.
+#   * "Too many failed attempts. Please review your configuration." (code 1025) — the IP/login-scoped
+#     LOCKOUT. Its timer RESETS on every new attempt (2026-11-10, 2026-12-21), so the only cure is
+#     silence.
+# Hence: exactly ONE SendRequest per call, never a rapid retry, and after any refusal a process-wide
+# cool-down so the next Flex caller in the same minute (deposits sync, then the accrued-interest
+# refresh) does not re-arm the lockout. The scheduled job simply tries again on its next run.
+# GetStatement polling still treats 1019 "generation in progress" as transient (see _flex_is_transient).
 _FLEX_TRANSIENT_CODES = {"1019"}
 _FLEX_TRANSIENT_MARKERS = ("try again shortly", "could not be generated", "generation in progress")
-_FLEX_SEND_RETRY_BACKOFF = (10, 30, 60)   # seconds before each SendRequest retry (≈4 attempts total)
+_FLEX_LOCKOUT_MARKERS = ("too many failed attempts",)
+_FLEX_COOLDOWN_SECONDS = 45 * 60
+_FLEX_POLL_ATTEMPTS = 40          # × 6 s ≈ 4 min; the options query needed > 2 min on 2026-12-21
+_flex_cooldown_until = 0.0        # epoch seconds; 0 = no cool-down
 
 
 def _flex_is_transient(error_code, error_msg) -> bool:
@@ -57,29 +69,48 @@ def _flex_is_transient(error_code, error_msg) -> bool:
     return any(m in low for m in _FLEX_TRANSIENT_MARKERS)
 
 
+def _flex_is_lockout(error_msg) -> bool:
+    low = (error_msg or "").lower()
+    return any(m in low for m in _FLEX_LOCKOUT_MARKERS)
+
+
+def flex_cooldown_remaining() -> float:
+    """Seconds until Flex SendRequest is allowed again in this process (0 when allowed)."""
+    return max(0.0, _flex_cooldown_until - time.time())
+
+
 def _flex_send_request(flex_token: str, query_id: str) -> str:
-    """SendRequest → reference code, retrying IBKR's transient 'try again shortly' throttle with
-    bounded backoff. Raises on a permanent error or once the backoff schedule is exhausted."""
-    last_msg = None
-    for i, backoff in enumerate((0,) + _FLEX_SEND_RETRY_BACKOFF):
-        if backoff:
-            time.sleep(backoff)
-        resp = requests.get(
-            FLEX_REQUEST_URL, params={"t": flex_token, "q": query_id, "v": 3}, timeout=30,
-        )
-        resp.raise_for_status()
-        root = ET.fromstring(resp.text)
-        if root.findtext("Status") == "Success":
-            ref = root.findtext("ReferenceCode")
-            log.info("flex_statement_requested", reference_code=ref, send_attempt=i + 1)
-            return ref
-        code = root.findtext("ErrorCode")
-        last_msg = root.findtext("ErrorMessage") or resp.text
-        if not _flex_is_transient(code, last_msg):
-            raise RuntimeError(f"Flex request failed: {last_msg}")
-        log.warning("flex_send_throttled_retry", code=code,
-                    msg=(last_msg or "")[:120], send_attempt=i + 1)
-    raise RuntimeError(f"Flex request failed after retries (still throttled): {last_msg}")
+    """ONE SendRequest → reference code. Raises on any refusal and arms the process-wide cool-down,
+    because a retry never helps and each attempt feeds IBKR's lockout counter."""
+    global _flex_cooldown_until
+    left = flex_cooldown_remaining()
+    if left > 0:
+        raise RuntimeError(
+            f"Flex cooling down for another {int(left // 60) + 1} min after an IBKR refusal — nothing "
+            f"sent (the lockout timer resets on every attempt; the next scheduled run will try again)")
+    resp = requests.get(
+        FLEX_REQUEST_URL, params={"t": flex_token, "q": query_id, "v": 3}, timeout=30,
+    )
+    resp.raise_for_status()
+    root = ET.fromstring(resp.text)
+    if root.findtext("Status") == "Success":
+        ref = root.findtext("ReferenceCode")
+        log.info("flex_statement_requested", reference_code=ref)
+        return ref
+    code = root.findtext("ErrorCode")
+    msg = root.findtext("ErrorMessage") or resp.text
+    _flex_cooldown_until = time.time() + _FLEX_COOLDOWN_SECONDS
+    if _flex_is_lockout(msg):
+        log.error("flex_locked_out", code=code, msg=msg[:120], cooldown_min=_FLEX_COOLDOWN_SECONDS // 60)
+        raise RuntimeError(f"Flex locked out by IBKR ({msg.strip()}) — all Flex calls paused "
+                           f"{_FLEX_COOLDOWN_SECONDS // 60} min; no retry")
+    if _flex_is_transient(code, msg):
+        log.warning("flex_declined_no_retry", code=code, msg=msg[:120],
+                    cooldown_min=_FLEX_COOLDOWN_SECONDS // 60)
+        raise RuntimeError(f"IBKR declined to generate the statement ({msg.strip()}) — usually one "
+                           f"generation per query per day; paused {_FLEX_COOLDOWN_SECONDS // 60} min, "
+                           f"the next scheduled run tries again")
+    raise RuntimeError(f"Flex request failed: {msg}")
 
 
 def fetch_flex_statement(flex_token: str, query_id: str) -> str:
@@ -91,7 +122,7 @@ def fetch_flex_statement(flex_token: str, query_id: str) -> str:
     deposit sync actually land deposits instead of dying before it can parse them."""
     reference_code = _flex_send_request(flex_token, query_id)
 
-    for attempt in range(20):
+    for attempt in range(_FLEX_POLL_ATTEMPTS):
         time.sleep(6)
         resp2 = requests.get(
             FLEX_GET_URL, params={"t": flex_token, "q": reference_code, "v": 3}, timeout=30,
@@ -119,7 +150,7 @@ def fetch_flex_statement(flex_token: str, query_id: str) -> str:
             raise RuntimeError(f"Flex GetStatement error {code}: {msg or resp2.text[:200]}")
         log.debug("flex_statement_pending", code=code, attempt=attempt)
 
-    raise TimeoutError("Flex statement still generating after polling window (~120s)")
+    raise TimeoutError(f"Flex statement still generating after polling window (~{_FLEX_POLL_ATTEMPTS * 6}s)")
 
 
 def _norm_flex_date(date_str: str) -> str:
