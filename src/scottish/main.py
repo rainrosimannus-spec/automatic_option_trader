@@ -121,6 +121,12 @@ def main() -> int:
                 with sdb.scot_session() as s:
                     sdb.set_state(s, "request_decision", "0")
                 session.decide("manual")
+            with sdb.scot_session() as s:
+                want_weekly = sdb.get_state(s, "request_weekly_review") == "1"      # 2026-12-21: re-run a failed Sunday review by hand
+            if want_weekly and broker.is_connected():
+                with sdb.scot_session() as s:
+                    sdb.set_state(s, "request_weekly_review", "0")
+                session.decide("weekly_review")
         except Exception as e:
             log.warning("scottish_control_poll_failed", error=str(e))
     sched.add_job(control_poll, "interval", seconds=30, id="control", name="Control poll", max_instances=1)

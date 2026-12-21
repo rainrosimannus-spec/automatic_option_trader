@@ -145,3 +145,10 @@ def test_knob_experiment_applies_on_arm_b_and_persists_when_adopted(scot_db, mon
     assert s.knob("watch_max_days") == 10
     cfg_off = cfg.model_copy(update={"experiments": False})
     assert sess_mod.ScottishSession(cfg_off, FakeBroker()).knob("watch_max_days") == 7
+
+
+def test_strict_tools_stay_few():
+    """2026-12-20 22:00 UTC: the Sunday review failed with 'compiled grammar is too large' at 9 strict tools. Only the two
+    final tools may be strict; the read tools validate their own inputs."""
+    strict = [t["name"] for t in TOOLS if t.get("strict")]
+    assert strict == ["submit_plan"]          # measured 12-21: submit_plan + no_action both strict still exceeds the grammar limit
