@@ -107,6 +107,32 @@ class ScottishSession:
                           gross_stock_notional=gross)
 
     # ── briefing ───────────────────────────────────────────────────────────────────────────
+    def vix_term(self, vix: Optional[float]) -> Optional[dict]:
+        """2026-12-21 (owner's change): the VIX term structure — 9-day, 30-day, 3-month, 6-month implied vol of the S&P.
+        The slope is the one public regime gauge short-premium traders have: contango (short end below long end)
+        is the normal state in which variance premium has historically been collectable; backwardation (short end
+        above) marks stress, when a short-put book is already losing and selling more is how accounts die.
+        Delayed CBOE prints (no subscription needed), fail-soft."""
+        pts = {}
+        for sym in ("VIX9D", "VIX3M", "VIX6M"):
+            try:
+                v = self.broker.index_level(sym)
+            except Exception:
+                v = None
+            if v:
+                pts[sym] = round(float(v), 2)
+        if vix:
+            pts["VIX"] = round(float(vix), 2)
+        if "VIX" not in pts or "VIX3M" not in pts:
+            return pts or None
+        r = pts["VIX"] / pts["VIX3M"]
+        shape = "backwardation" if r > 1.0 else ("flat" if r > 0.95 else "contango")
+        out = {"VIX9D": pts.get("VIX9D"), "VIX": pts["VIX"], "VIX3M": pts["VIX3M"], "VIX6M": pts.get("VIX6M"),
+               "vix_over_vix3m": round(r, 3), "shape": shape}
+        if pts.get("VIX9D"):
+            out["vix9d_over_vix"] = round(pts["VIX9D"] / pts["VIX"], 3)
+        return out
+
     def market_snapshot(self) -> dict:
         snap: dict = {}
         for sym in ("SPY", "QQQ", "IWM", "TLT", "GLD"):
@@ -129,6 +155,9 @@ class ScottishSession:
         vix = self.broker.index_level("VIX")
         if vix:
             snap["VIX"] = round(vix, 2)
+        term = self.vix_term(vix)
+        if term:
+            snap["vix_term"] = term
         xsp = self.broker.index_level("XSP")          # 2026-12-09: the trader's index-option underlying
         if xsp:
             snap["XSP"] = round(xsp, 2)
@@ -641,7 +670,15 @@ class ScottishSession:
     def decide(self, trigger: str = "scheduled", dry: bool = False, model: Optional[str] = None) -> int:
         """Run one brain session and act on it. Returns the Decision id. `model` overrides cfg.model
         for this session only (the 09:45 Fable session)."""
-        cfg = self.cfg.model_copy(update={"model": model}) if model and model != self.cfg.model else self.cfg
+        upd: dict = {}
+        if model and model != self.cfg.model:
+            upd["model"] = model
+        if trigger == "weekly_review":                                   # 2026-12-21: strongest model, deepest effort for the review
+            if self.cfg.weekly_review_model:
+                upd["model"] = self.cfg.weekly_review_model
+            if self.cfg.weekly_review_effort:
+                upd["effort"] = self.cfg.weekly_review_effort
+        cfg = self.cfg.model_copy(update=upd) if upd else self.cfg
         briefing, ctx, brief = self.build_briefing(trigger)
         with sdb.scot_session() as s:
             d = sdb.Decision(trigger="dry" if dry else trigger, model=cfg.model, briefing=briefing, nlv_at=ctx.nlv)

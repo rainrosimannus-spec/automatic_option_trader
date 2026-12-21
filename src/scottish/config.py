@@ -53,7 +53,12 @@ class ScottishConfig(BaseModel):
     # day, so it gets the strongest judgment; the later sessions mostly manage it (Claude's call, 2026-12-05;
     # ~+$8/month ≈ 1%/yr on $10k). Event/manual sessions use `model`.
     decision_models: dict[str, str] = Field(default_factory=dict)
-    effort: Literal["low", "medium", "high", "max"] = "high"
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    # 2026-12-21 (owner's change): the Sunday self-review is the one session that rewrites the playbook, promotes
+    # principles and designs experiments — one call a week, so it gets the strongest model at the deepest effort
+    # (≈ $0.70/week). Empty = use `model` / `effort`.
+    weekly_review_model: str = "claude-fable-5-2"
+    weekly_review_effort: Literal["", "low", "medium", "high", "xhigh", "max"] = "xhigh"
     max_tool_calls: int = 18                     # stage 2: four more senses (vol surface, greeks, news, filings)
     max_tokens: int = 16000
     api_timeout_secs: float = 240.0
