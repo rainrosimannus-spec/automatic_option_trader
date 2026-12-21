@@ -81,7 +81,7 @@ def _page_data() -> dict:
         all_pts = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv, sdb.Snapshot.spy).order_by(sdb.Snapshot.id.asc())).all())
         all_fills = list(s.scalars(select(sdb.Order).where(sdb.Order.status.in_(("filled", "partial")))).all())
         all_decisions = list(s.execute(select(sdb.Decision.id, sdb.Decision.tactic)).all())
-        all_snaps = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv, sdb.Snapshot.spy).order_by(sdb.Snapshot.id.asc())).all())
+        all_snaps = list(s.execute(select(sdb.Snapshot.ts, sdb.Snapshot.nlv, sdb.Snapshot.spy, sdb.Snapshot.delta_usd).order_by(sdb.Snapshot.id.asc())).all())
         # 2026-12-20 feedback loop + heartbeat
         reviews = list(s.scalars(select(sdb.Review).order_by(sdb.Review.id.desc()).limit(30)).all())
         all_reviews = list(s.scalars(select(sdb.Review)).all())
@@ -110,7 +110,7 @@ def _page_data() -> dict:
     from types import SimpleNamespace as _NS
     from src.scottish.scorecard import realized_by_tactic, vs_spy
     scorecard = realized_by_tactic(all_fills, [_NS(id=i, tactic=t) for i, t in all_decisions])
-    bench = vs_spy([_NS(ts=t, nlv=n, spy=sp) for t, n, sp in all_snaps])
+    bench = vs_spy([_NS(ts=t, nlv=n, spy=sp, delta_usd=du) for t, n, sp, du in all_snaps])
     return {
         "cfg": cfg, "armed": cfg.armed, "last": last, "positions": _j(last.positions_json, []) if last else [],
         "series": series, "perf": perf, "decisions": dec_rows, "orders": orders, "rules": rules, "journal": journal, "state": state,
@@ -124,7 +124,7 @@ def _page_data() -> dict:
         "reviews": [(r, review_theses.get(r.decision_id)) for r in reviews], "calibration": calibration(all_reviews),
         "principles": principles, "heartbeat": hb.status(hb_state, datetime.utcnow()),
         "sizing": sorted(((t, f) for t, f in cred.factors(all_reviews, TACTICS).items()), key=lambda kv: (-kv[1]["factor"], kv[0])),
-        "curve": account_curve([_NS(ts=t, nlv=n) for t, n, _sp in all_snaps]),
+        "curve": account_curve([_NS(ts=t, nlv=n) for t, n, _sp, _du in all_snaps]),
         "now": datetime.utcnow(),
     }
 

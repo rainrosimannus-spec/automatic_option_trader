@@ -36,7 +36,9 @@ def test_vs_spy_uses_the_first_snapshot_with_a_level():
     snaps = [NS(ts=datetime(2027, 1, 4), nlv=10000, spy=0.0), NS(ts=datetime(2027, 1, 5), nlv=10100, spy=700.0),
              NS(ts=datetime(2027, 1, 9), nlv=10300, spy=714.0), NS(ts=datetime(2027, 1, 10), nlv=0.0, spy=720.0)]
     b = vs_spy(snaps)
-    assert b == {"since": "2027-01-05", "to": "2027-01-09", "account_pct": 1.98, "spy_pct": 2.0, "diff_pct": -0.02}
+    assert {k: b[k] for k in ("since", "to", "account_pct", "spy_pct", "diff_pct")} == \
+        {"since": "2027-01-05", "to": "2027-01-09", "account_pct": 1.98, "spy_pct": 2.0, "diff_pct": -0.02}
+    assert b["beta_spy_pct"] is None            # no measured delta → no beta-matched line (2026-12-21)
     assert vs_spy(snaps[:2]) is None
 
 

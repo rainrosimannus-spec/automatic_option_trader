@@ -615,6 +615,19 @@ class ScottishSession:
         q = self.broker.snapshot_quote(self.broker._contract(u))
         return float(getattr(q, "mid", None) or getattr(q, "last", None) or 0.0)
 
+    def _book_delta_usd(self, holdings) -> Optional[float]:
+        """2026-12-21: the book's $-delta for the snapshot (beta-matched benchmark). Uses the position marks IBKR
+        already sent (no option quotes) and one spot per underlying; an empty book is 0.0; a failure is None
+        (= not measured, never mistaken for flat)."""
+        if not holdings:
+            return 0.0
+        try:
+            g = senses.holdings_greeks(holdings, lambda *a, **k: None, self._spot_of)
+            return float(g["book"]["delta_usd"])
+        except Exception as e:
+            log.warning("scottish_book_delta_failed", error=str(e))
+            return None
+
     def book_greeks(self, holdings=None) -> dict:
         """Stage 2: Greeks of the held book from live quotes (fail-soft)."""
         try:
@@ -1078,11 +1091,12 @@ class ScottishSession:
         nums = self.broker.account_numbers()
         holdings = self.broker.holdings()
         spy = self._spy_level()
+        delta_usd = self._book_delta_usd(holdings)
         with sdb.scot_session() as s:
             state, reason, peak, day_start = self._bookkeep(s, nums.nlv)
             s.add(sdb.Snapshot(nlv=nums.nlv, cash=nums.cash, buying_power=nums.buying_power, maint_margin=nums.maint_margin,
                                excess_liquidity=nums.excess_liquidity, unrealized=nums.unrealized, realized_day=nums.realized_day,
-                               positions_json=sdb.dumps([asdict(h) for h in holdings]), account_state=state, spy=spy))
+                               positions_json=sdb.dumps([asdict(h) for h in holdings]), account_state=state, spy=spy, delta_usd=delta_usd))
             rules = sdb.active_rules(s)
             want_decision = sdb.get_state(s, "request_decision") == "1"
             if want_decision:

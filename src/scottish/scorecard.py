@@ -60,13 +60,38 @@ def realized_by_tactic(orders: Iterable, decisions: Iterable) -> dict[str, dict]
 
 
 def vs_spy(snapshots: Iterable) -> Optional[dict]:
-    """Account return vs SPY from the first snapshot with a SPY level to the last. None when < 2 usable points."""
-    pts = [(sn.ts, float(sn.nlv), float(sn.spy)) for sn in snapshots if (sn.nlv or 0) > 0 and (getattr(sn, "spy", 0) or 0) > 0]
+    """Account return vs SPY from the first snapshot with a SPY level to the last. None when < 2 usable points.
+
+    2026-12-21 (Rain: "you are not beating the spy; just notice"): also the BETA-MATCHED SPY return — what the
+    same market exposure would have earned with no selection at all. Each snapshot carries the book's $-delta;
+    beta_t = delta_usd_t / nlv_t is held over the interval to the next snapshot, and the benchmark compounds
+    beta_t × SPY's move over that interval. Snapshots without a measured delta (NULL, pre-feature) borrow the
+    mean of the measured betas; beta_coverage_pct says how much of the window was actually measured.
+    alpha_pct = account − beta-matched SPY is the only part that is the trader's own."""
+    pts = [(sn.ts, float(sn.nlv), float(sn.spy), getattr(sn, "delta_usd", None)) for sn in snapshots
+           if (sn.nlv or 0) > 0 and (getattr(sn, "spy", 0) or 0) > 0]
     if len(pts) < 2:
         return None
     pts.sort(key=lambda x: x[0])
-    (t0, n0, s0), (t1, n1, s1) = pts[0], pts[-1]
+    (t0, n0, s0, _), (t1, n1, s1, _) = pts[0], pts[-1]
     acct = n1 / n0 - 1
     spy = s1 / s0 - 1
-    return {"since": t0.strftime("%Y-%m-%d"), "to": t1.strftime("%Y-%m-%d"), "account_pct": round(acct * 100, 2),
-            "spy_pct": round(spy * 100, 2), "diff_pct": round((acct - spy) * 100, 2)}
+    out = {"since": t0.strftime("%Y-%m-%d"), "to": t1.strftime("%Y-%m-%d"), "account_pct": round(acct * 100, 2),
+           "spy_pct": round(spy * 100, 2), "diff_pct": round((acct - spy) * 100, 2)}
+    betas = [(d / n) for _, n, _, d in pts[:-1] if d is not None and n > 0]
+    if not betas:
+        out.update({"beta_now": None, "beta_avg": None, "beta_spy_pct": None, "alpha_pct": None, "beta_coverage_pct": 0.0})
+        return out
+    fill = sum(betas) / len(betas)
+    growth, covered = 1.0, 0
+    for (_, n, s_a, d), (_, _, s_b, _) in zip(pts[:-1], pts[1:]):
+        b = (d / n) if d is not None and n > 0 else fill
+        covered += d is not None
+        growth *= 1.0 + b * (s_b / s_a - 1.0)
+    beta_spy = growth - 1.0
+    last_d, last_n = pts[-1][3], pts[-1][1]
+    out.update({"beta_now": round(last_d / last_n, 2) if last_d is not None and last_n > 0 else None,
+                "beta_avg": round(fill, 2), "beta_spy_pct": round(beta_spy * 100, 2),
+                "alpha_pct": round((acct - beta_spy) * 100, 2),
+                "beta_coverage_pct": round(100.0 * covered / (len(pts) - 1), 1)})
+    return out

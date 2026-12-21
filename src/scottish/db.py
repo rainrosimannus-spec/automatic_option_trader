@@ -41,6 +41,7 @@ class Snapshot(ScotBase):
     positions_json: Mapped[str] = mapped_column(Text, default="[]")
     account_state: Mapped[str] = mapped_column(String(16), default="ok")   # ok | day_halt | halt | paused
     spy: Mapped[float] = mapped_column(Float, default=0.0)                 # 2026-12-10: SPY at snapshot time → "vs SPY since start"
+    delta_usd: Mapped[Optional[float]] = mapped_column(Float, nullable=True)  # 2026-12-21: book $-delta at snapshot time (NULL = not measured) → beta-matched SPY
 
 
 class Decision(ScotBase):
